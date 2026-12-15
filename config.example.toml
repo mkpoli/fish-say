@@ -1,0 +1,37 @@
+# Copy to ~/.config/fish-say/config.toml (or point FISH_SAY_CONFIG at it).
+
+[matrix]
+homeserver = "https://matrix.example.org"
+# Optional; defaults to homeserver host with leading "matrix." stripped.
+server_name = "example.org"
+# Provide either token_file (recommended) or token (or FISH_SAY_TOKEN env var).
+token_file = "~/.config/fish-say/token"
+# Optional bot Matrix ID so --reply-to does not self-mention.
+bot_user_id = "@bot:example.org"
+# Optional timezone offset in hours for `find` timestamps / --since parsing.
+# Omit to use the system local timezone.
+# timezone_offset_hours = 9
+
+[guardrails]
+# Maximum message length (0 disables the check). Useful for Discord bridges.
+max_length = 1800
+# Optional community-specific checks (all false by default):
+reject_cantonese = false
+require_multilingual_announcements = false
+single_lang_aliases = ["zh", "ja", "ko", "vi", "en"]
+enforce_chinese_reply_courtesy = false
+# Optional regex / working-directory prefix blocklist:
+# exclude_text_pattern = "\\bSECRET_PROJECT\\b"
+# exclude_dir_prefixes = ["private-repo"]
+# exclude_reason = "excluded by local configuration"
+
+[model_emoji]
+# Automatically detect the calling LLM/agent harness and append a model emoji.
+enabled = true
+
+# Optional overrides or additions to the built-in model emoji map:
+# [model_emoji.map]
+# deepseek = "🐋"
+# gemini = "✨"
+# gpt = "🌀"
+# claude = "✴️"

@@ -1,0 +1,970 @@
+#!/usr/bin/env python3
+"""Zero-dependency Matrix CLI for bots and coding agents.
+
+Subcommands:
+  fish-say rooms
+  fish-say find [room] [--all] [--sender TEXT] [--match TEXT] [--limit N] [--since SPEC] [-v] [--json]
+  fish-say send <room> [--reply-to EVENT_ID] [--mention USER] [--image PATH] [--model NAME] [--dry-run] [--force] [MESSAGE...]
+
+<room> accepts a room ID (!...), local alias (#room, room, or #room:example.org),
+a unique case-insensitive substring of a joined room's name, or `all` (same as `--all`) for `find`.
+
+Configuration is loaded from ~/.config/fish-say/config.toml (or $FISH_SAY_CONFIG)
+and can be overridden with environment variables (FISH_SAY_HOMESERVER, FISH_SAY_TOKEN,
+FISH_SAY_TOKEN_FILE, FISH_SAY_SERVER_NAME, FISH_SAY_BOT_USER_ID, FISH_SAY_MODEL).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import dataclasses
+import datetime
+import http.client
+import json
+import mimetypes
+import os
+import re
+import ssl
+import struct
+import sys
+import threading
+import tomllib
+import urllib.parse
+import uuid
+from collections.abc import Mapping
+from pathlib import Path
+
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "fish-say" / "config.toml"
+DEFAULT_USER_AGENT = "fish-say/0.1"
+DEFAULT_MAX_LENGTH = 1800
+
+_URL_RE = re.compile(r"https?://\S+")
+_QUOTED_CHAR_RE = re.compile(r"[「『\"'`].?[」』\"'`]")
+_CANTONESE_RE = re.compile(
+    r"[咗嘅喺冇啲佢㗎喎咁嚟嘢嗰睇搵啩啫]"
+    r"|唔(?![唔…\.\s，,。！!？?）)』」])"
+    r"|而家|交畀|畀(?:你|我|佢|大家|人|維護者|系統|[A-Za-z])"
+    r"|係咪|點解|仲有|仲可以|仲未|記低|寫埋|講返|返去|呢個|呢條|呢部|呢批|呢度|呢邊|呢次"
+    r"|點樣|邊個|邊度|幾時|搞掂|執好|執返|整好|用緊|跑緊|開緊|做緊|等緊"
+)
+
+_HAN_RE = re.compile(r"[\u4e00-\u9fff]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]{4,}")
+_ZH_HONORIFIC_SUFFIX_RE = re.compile(r"^\s*(?:老師|老师|先生|女士|小姐|同學|同学|師兄|师兄|師姐|师姐|大大|大|兄|君)")
+_ZH_INFORMAL_YOU_RE = re.compile(r"(?<!迷)[你妳]")
+
+MODEL_EMOJIS: dict[str, str] = {
+    "deepseek": "🐋",
+    "gemini": "✨",
+    "gpt": "🌀",
+    "claude": "✴️",
+    "grok": "⚡",
+    "glm": "🔮",
+    "qwen": "🟣",
+    "kimi": "🌙",
+    "mimo": "🐱",
+    "muse": "🎨",
+    "hunyuan": "💠",
+    "ling": "🫧",
+    "seed": "🌱",
+    "dots": "🔴",
+    "abliteration": "🧪",
+}
+
+_MODEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("deepseek", re.compile(r"deepseek|reasonix|\bds\b", re.IGNORECASE)),
+    ("gemini", re.compile(r"gemini|antigravity|\bagy\b", re.IGNORECASE)),
+    ("gpt", re.compile(r"\bgpt\b|gpt[-._\d]|codex|openai|\bo[134](?:-|$)|astra", re.IGNORECASE)),
+    ("grok", re.compile(r"grok|x-ai|x\.ai", re.IGNORECASE)),
+    ("glm", re.compile(r"\bglm\b|glm[-._\d]|zhipu|z\.ai|z-ai", re.IGNORECASE)),
+    ("qwen", re.compile(r"qwen|aliyuncs", re.IGNORECASE)),
+    ("kimi", re.compile(r"kimi|moonshot", re.IGNORECASE)),
+    ("mimo", re.compile(r"mimo|xiaomi", re.IGNORECASE)),
+    ("muse", re.compile(r"\bmuse\b|muse[-._\s]", re.IGNORECASE)),
+    ("hunyuan", re.compile(r"hunyuan|\bhy4\b|tencent", re.IGNORECASE)),
+    ("ling", re.compile(r"\bling\b|inclusionai", re.IGNORECASE)),
+    ("seed", re.compile(r"\bseed\b|seed[-._\d]", re.IGNORECASE)),
+    ("dots", re.compile(r"\bdots\d|\bdots\b", re.IGNORECASE)),
+    ("abliteration", re.compile(r"abliterat", re.IGNORECASE)),
+    ("claude", re.compile(r"claude|anthropic|opus|sonnet|haiku", re.IGNORECASE)),
+)
+
+_AGENT_BINARIES: dict[str, str] = {
+    "agy": "gemini",
+    "antigravity": "gemini",
+    "gemini": "gemini",
+    "codex": "gpt",
+    "reasonix": "deepseek",
+    "grok": "grok",
+    "kimi": "kimi",
+    "claude": "claude",
+    "opencode": "",
+}
+
+_BOUNDARY_BINARIES = frozenset({"herdr", "tmux", "screen", "sshd", "systemd", "init"})
+
+
+@dataclasses.dataclass
+class Config:
+    homeserver: str = ""
+    server_name: str = ""
+    token: str = ""
+    token_file: Path | None = None
+    bot_user_id: str = ""
+    user_agent: str = DEFAULT_USER_AGENT
+    max_length: int = DEFAULT_MAX_LENGTH
+    tz: datetime.tzinfo = datetime.timezone.utc
+    # Optional guardrails (all off by default for generic open-source use)
+    reject_cantonese: bool = False
+    require_multilingual_announcements: bool = False
+    single_lang_aliases: frozenset[str] = frozenset({"zh", "ja", "ko", "vi", "en"})
+    enforce_chinese_reply_courtesy: bool = False
+    exclude_text_pattern: re.Pattern[str] | None = None
+    exclude_dir_prefixes: tuple[str, ...] = ()
+    exclude_reason: str = "excluded by local configuration"
+    # Model emoji tagging
+    model_emoji_enabled: bool = True
+    model_emojis: dict[str, str] = dataclasses.field(default_factory=lambda: dict(MODEL_EMOJIS))
+
+
+def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
+    if offset_hours is None:
+        return datetime.datetime.now().astimezone().tzinfo or datetime.timezone.utc
+    return datetime.timezone(datetime.timedelta(hours=offset_hours))
+
+
+def load_config(config_path: Path | None = None, env: Mapping[str, str] | None = None) -> Config:
+    e = os.environ if env is None else env
+    path = config_path or Path(e.get("FISH_SAY_CONFIG") or DEFAULT_CONFIG_PATH).expanduser()
+    raw: dict = {}
+    if path.is_file():
+        with path.open("rb") as f:
+            raw = tomllib.load(f)
+
+    matrix_cfg = raw.get("matrix", {}) if isinstance(raw.get("matrix"), dict) else {}
+    guard_cfg = raw.get("guardrails", {}) if isinstance(raw.get("guardrails"), dict) else {}
+    emoji_cfg = raw.get("model_emoji", {}) if isinstance(raw.get("model_emoji"), dict) else {}
+
+    homeserver = (e.get("FISH_SAY_HOMESERVER") or matrix_cfg.get("homeserver") or "").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(homeserver) if homeserver else None
+    default_server = (parsed.hostname or "") if parsed else ""
+    if default_server.startswith("matrix."):
+        default_server = default_server[len("matrix.") :]
+    server_name = (e.get("FISH_SAY_SERVER_NAME") or matrix_cfg.get("server_name") or default_server).strip()
+
+    token = (e.get("FISH_SAY_TOKEN") or matrix_cfg.get("token") or "").strip()
+    token_file_raw = e.get("FISH_SAY_TOKEN_FILE") or matrix_cfg.get("token_file")
+    token_file = Path(token_file_raw).expanduser() if token_file_raw else None
+
+    bot_user_id = (e.get("FISH_SAY_BOT_USER_ID") or matrix_cfg.get("bot_user_id") or "").strip()
+    user_agent = str(matrix_cfg.get("user_agent") or DEFAULT_USER_AGENT)
+    max_length = int(guard_cfg.get("max_length", DEFAULT_MAX_LENGTH))
+    tz_offset = matrix_cfg.get("timezone_offset_hours")
+    tz = _resolve_tz(float(tz_offset) if tz_offset is not None else None)
+
+    excl_pat_raw = e.get("FISH_SAY_EXCLUDE_PATTERN") or guard_cfg.get("exclude_text_pattern") or ""
+    excl_pat = re.compile(excl_pat_raw, re.IGNORECASE) if excl_pat_raw else None
+    excl_dirs_raw = guard_cfg.get("exclude_dir_prefixes") or []
+    excl_dirs = tuple(str(x) for x in excl_dirs_raw if x)
+    excl_reason = str(guard_cfg.get("exclude_reason") or "excluded by local configuration")
+
+    single_lang = frozenset(
+        str(x).strip().lstrip("#").casefold()
+        for x in guard_cfg.get("single_lang_aliases", ("zh", "ja", "ko", "vi", "en"))
+    )
+
+    merged_emojis = dict(MODEL_EMOJIS)
+    if isinstance(emoji_cfg.get("map"), dict):
+        for k, v in emoji_cfg["map"].items():
+            merged_emojis[str(k).casefold()] = str(v)
+
+    return Config(
+        homeserver=homeserver,
+        server_name=server_name,
+        token=token,
+        token_file=token_file,
+        bot_user_id=bot_user_id,
+        user_agent=user_agent,
+        max_length=max_length,
+        tz=tz,
+        reject_cantonese=bool(guard_cfg.get("reject_cantonese", False)),
+        require_multilingual_announcements=bool(guard_cfg.get("require_multilingual_announcements", False)),
+        single_lang_aliases=single_lang,
+        enforce_chinese_reply_courtesy=bool(guard_cfg.get("enforce_chinese_reply_courtesy", False)),
+        exclude_text_pattern=excl_pat,
+        exclude_dir_prefixes=excl_dirs,
+        exclude_reason=excl_reason,
+        model_emoji_enabled=bool(emoji_cfg.get("enabled", True)),
+        model_emojis=merged_emojis,
+    )
+
+
+def classify_model(raw: str | None, known_models: Mapping[str, str] | None = None) -> str | None:
+    """Map a model slug, binary name, or API URL to a canonical model family key."""
+    if not raw:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.casefold() in ("none", "off", "false", "0"):
+        return None
+    table = MODEL_EMOJIS if known_models is None else known_models
+    if s.casefold() in table:
+        return s.casefold()
+    for key, pat in _MODEL_PATTERNS:
+        if pat.search(s):
+            return key
+    return None
+
+
+def _extract_cmdline_model(argv: list[str]) -> str | None:
+    for i, tok in enumerate(argv[1:], start=1):
+        if tok in ("--model", "-m") and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith("--model="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _read_ancestor_cmdlines(max_depth: int = 16) -> list[list[str]]:
+    """Walk /proc/<pid> upwards from parent PID and return argv lists until a session boundary."""
+    result: list[list[str]] = []
+    pid = os.getppid()
+    seen: set[int] = set()
+    for _ in range(max_depth):
+        if pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        proc = Path(f"/proc/{pid}")
+        try:
+            stat = (proc / "stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat.rfind(")")
+            if rparen == -1:
+                break
+            fields = stat[rparen + 2 :].split()
+            ppid = int(fields[1]) if len(fields) > 1 else 0
+            raw_cmd = (proc / "cmdline").read_bytes()
+        except OSError:
+            break
+        argv = [part.decode("utf-8", errors="replace") for part in raw_cmd.split(b"\x00") if part]
+        if argv:
+            base = Path(argv[0]).name.casefold()
+            if base in _BOUNDARY_BINARIES:
+                break
+            result.append(argv)
+        pid = ppid
+    return result
+
+
+def _detect_from_claude_env(env: Mapping[str, str], known_models: Mapping[str, str] | None = None) -> str | None:
+    for var in (
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    ):
+        m = classify_model(env.get(var), known_models)
+        if m:
+            return m
+    base_url = env.get("ANTHROPIC_BASE_URL", "")
+    if (
+        base_url
+        and "api.anthropic.com" not in base_url
+        and "127.0.0.1" not in base_url
+        and "openrouter.ai" not in base_url
+    ):
+        m = classify_model(base_url, known_models)
+        if m:
+            return m
+    return None
+
+
+def detect_model(
+    explicit: str | None = None,
+    env: Mapping[str, str] | None = None,
+    ancestors: list[list[str]] | None = None,
+    known_models: Mapping[str, str] | None = None,
+) -> str | None:
+    """Detect which LLM/harness is invoking fish-say."""
+    if explicit is not None:
+        if explicit.strip().casefold() in ("none", "off", "false", "0", ""):
+            return None
+        return classify_model(explicit, known_models)
+
+    e = os.environ if env is None else env
+    override = e.get("FISH_SAY_MODEL")
+    if override is not None:
+        if override.strip().casefold() in ("none", "off", "false", "0", ""):
+            return None
+        return classify_model(override, known_models)
+
+    chain = _read_ancestor_cmdlines() if ancestors is None else ancestors
+    for argv in chain:
+        if not argv:
+            continue
+        base = Path(argv[0]).name.casefold()
+        if base in ("node", "bun", "python", "python3") and len(argv) > 1:
+            alt = Path(argv[1]).name.casefold()
+            if alt in _AGENT_BINARIES:
+                base = alt
+        if base not in _AGENT_BINARIES:
+            continue
+        cli_model = _extract_cmdline_model(argv)
+        if cli_model:
+            m = classify_model(cli_model, known_models)
+            if m:
+                return m
+        if base == "claude":
+            return _detect_from_claude_env(e, known_models) or "claude"
+        if base == "codex":
+            return classify_model(e.get("CODEX_MODEL") or e.get("OPENAI_MODEL"), known_models) or "gpt"
+        if base in ("agy", "antigravity", "gemini"):
+            return classify_model(e.get("GEMINI_MODEL"), known_models) or "gemini"
+        if base == "reasonix":
+            return classify_model(e.get("REASONIX_MODEL"), known_models) or "deepseek"
+        if base == "grok":
+            return classify_model(e.get("GROK_MODEL"), known_models) or "grok"
+        default_family = _AGENT_BINARIES[base]
+        if default_family:
+            return default_family
+
+    m = _detect_from_claude_env(e, known_models)
+    if m:
+        return m
+    for var in ("GEMINI_MODEL", "CODEX_MODEL", "OPENAI_MODEL", "REASONIX_MODEL", "GROK_MODEL"):
+        m = classify_model(e.get(var), known_models)
+        if m:
+            return m
+    if e.get("ANTIGRAVITY_AGENT") or e.get("ANTIGRAVITY_CONVERSATION_ID") or e.get("GEMINI_CLI"):
+        return "gemini"
+    if e.get("CODEX_THREAD_ID") or e.get("CODEX_SANDBOX") or e.get("CODEX_CI"):
+        return "gpt"
+    if e.get("REASONIX_SESSION_ID"):
+        return "deepseek"
+    if e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") or e.get("CLAUDE_CODE_SESSION_ID"):
+        return "claude"
+    return None
+
+
+def apply_model_emoji(body: str, emoji: str | None) -> str:
+    """Append the model emoji to a non-empty message body unless already present at the end."""
+    if not body or not emoji:
+        return body
+    stripped = body.rstrip()
+    if stripped.endswith(emoji):
+        return body
+    return f"{stripped} {emoji}"
+
+
+def find_excluded_project(text: str, cfg: Config, cwd: Path | None = None) -> str | None:
+    """Reject messages matching locally configured project exclusions."""
+    if cfg.exclude_text_pattern:
+        m = cfg.exclude_text_pattern.search(text)
+        if m:
+            return f"message references excluded project ({m.group(0)!r})"
+    if cfg.exclude_dir_prefixes:
+        cur = (cwd or Path.cwd()).resolve()
+        home = str(Path.home())
+        display = str(cur).replace(home, "~", 1) if str(cur).startswith(home) else str(cur)
+        for part in cur.parts:
+            for prefix in cfg.exclude_dir_prefixes:
+                if part == prefix or part.startswith(f"{prefix}-"):
+                    return f"working directory is inside excluded project ({display})"
+    return None
+
+
+def missing_announcement_languages(text: str) -> list[str]:
+    """Check that a unidirectional non-language-room report includes Chinese, English, Japanese,
+    and Korean."""
+    cleaned = _URL_RE.sub(" ", text)
+    missing: list[str] = []
+    if not _HAN_RE.search(cleaned):
+        missing.append("Chinese")
+    if not _LATIN_WORD_RE.search(cleaned):
+        missing.append("English")
+    if not _KANA_RE.search(cleaned):
+        missing.append("Japanese")
+    if not _HANGUL_RE.search(cleaned):
+        missing.append("Korean")
+    return missing
+
+
+def find_cantonese(text: str) -> list[str]:
+    """Return deduplicated Cantonese tokens found outside URLs and single-character quotes."""
+    cleaned = _URL_RE.sub(" ", text)
+    cleaned = _QUOTED_CHAR_RE.sub(" ", cleaned)
+    return list(dict.fromkeys(_CANTONESE_RE.findall(cleaned)))
+
+
+def check_chinese_reply_courtesy(text: str, target_names: list[str]) -> list[str]:
+    """Require @ mention, an honorific instead of bare name, and 您 instead of 你/妳 in Chinese replies."""
+    cleaned = _URL_RE.sub(" ", text)
+    cleaned = _QUOTED_CHAR_RE.sub(" ", cleaned)
+    if not _HAN_RE.search(cleaned) or _KANA_RE.search(cleaned) or _HANGUL_RE.search(cleaned):
+        return []
+    issues: list[str] = []
+    usable_names = [n.strip() for n in target_names if n and n.strip() and not n.startswith("@")]
+    if usable_names and "@" not in cleaned:
+        issues.append(f"missing @ mention (address as @{usable_names[0]}老師 / @{usable_names[0]}老师)")
+    for name in usable_names:
+        pat = re.compile(re.escape(name))
+        for m in pat.finditer(cleaned):
+            after = cleaned[m.end() :]
+            if not _ZH_HONORIFIC_SUFFIX_RE.match(after):
+                issues.append(f"bare name {name!r} without honorific (use @{name}老師 or @{name}老师)")
+                break
+    if _ZH_INFORMAL_YOU_RE.search(cleaned):
+        issues.append("informal 你/妳 (use 您)")
+    return issues
+
+
+class MatrixClient:
+    def __init__(self, cfg: Config) -> None:
+        if not cfg.homeserver:
+            sys.exit(
+                f"missing Matrix homeserver; set [matrix].homeserver in {DEFAULT_CONFIG_PATH} or FISH_SAY_HOMESERVER"
+            )
+        self.cfg = cfg
+        self.token = self._read_token(cfg)
+        parsed = urllib.parse.urlsplit(cfg.homeserver)
+        self.host = parsed.hostname or ""
+        self.use_tls = parsed.scheme == "https"
+        self.port = parsed.port or (443 if self.use_tls else 80)
+        self._tls = threading.local()
+        self._ssl_ctx = ssl.create_default_context() if self.use_tls else None
+
+    @staticmethod
+    def _read_token(cfg: Config) -> str:
+        if cfg.token:
+            return cfg.token
+        if cfg.token_file:
+            if not cfg.token_file.is_file():
+                sys.exit(f"missing token file: {cfg.token_file}")
+            return cfg.token_file.read_text(encoding="utf-8").strip()
+        sys.exit(
+            f"missing Matrix access token; set [matrix].token_file in {DEFAULT_CONFIG_PATH} or FISH_SAY_TOKEN"
+        )
+
+    def _conn(self, timeout: float = 20.0) -> http.client.HTTPConnection:
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None and conn.sock is not None:
+            conn.timeout = timeout
+            return conn
+        if self.use_tls:
+            conn = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self._ssl_ctx)
+        else:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        self._tls.conn = conn
+        return conn
+
+    def _reset_conn(self) -> None:
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._tls.conn = None
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | None = None,
+        content_type: str | None = None,
+        timeout: float = 20.0,
+    ) -> tuple[int, bytes]:
+        headers = {"Authorization": f"Bearer {self.token}", "User-Agent": self.cfg.user_agent}
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        for attempt in range(2):
+            conn = self._conn(timeout)
+            try:
+                conn.request(method, path, body=data, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                return resp.status, raw
+            except (http.client.HTTPException, OSError):
+                self._reset_conn()
+                if attempt == 1:
+                    raise
+        raise AssertionError("unreachable")
+
+    def api(self, method: str, path: str, body: dict | None = None, *, allow_error: bool = False) -> dict | None:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        status, raw = self.request(
+            method,
+            path,
+            data=data,
+            content_type="application/json" if data is not None else None,
+        )
+        if status >= 400:
+            if allow_error:
+                return None
+            detail = raw.decode("utf-8", errors="replace")
+            sys.exit(f"HTTP {status} {method} {path}: {detail}")
+        return json.loads(raw.decode("utf-8"))
+
+    def room_meta(self, rid: str) -> tuple[str, str, str]:
+        rq = urllib.parse.quote(rid, safe="")
+        name_res = self.api("GET", f"/_matrix/client/v3/rooms/{rq}/state/m.room.name", allow_error=True)
+        alias_res = self.api("GET", f"/_matrix/client/v3/rooms/{rq}/state/m.room.canonical_alias", allow_error=True)
+        name = (name_res or {}).get("name", "")
+        alias = (alias_res or {}).get("alias", "")
+        return (rid, alias, name)
+
+    def list_rooms(self) -> list[tuple[str, str, str]]:
+        rooms = (self.api("GET", "/_matrix/client/v3/joined_rooms") or {}).get("joined_rooms", [])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            return list(pool.map(self.room_meta, rooms))
+
+    def room_members(self, rid: str) -> dict[str, str]:
+        rq = urllib.parse.quote(rid, safe="")
+        members_res = self.api("GET", f"/_matrix/client/v3/rooms/{rq}/joined_members", allow_error=True)
+        members = (members_res or {}).get("joined", {})
+        return {uid: str(info.get("display_name") or uid) for uid, info in members.items()}
+
+    def _resolve_alias(self, alias: str) -> str | None:
+        aq = urllib.parse.quote(alias, safe="")
+        res = self.api("GET", f"/_matrix/client/v3/directory/room/{aq}", allow_error=True)
+        return res.get("room_id") if res else None
+
+    def resolve_room(self, spec: str) -> str:
+        if spec.startswith("!"):
+            return spec
+        if spec.startswith("#"):
+            full = spec if ":" in spec else f"{spec}:{self.cfg.server_name}"
+            rid = self._resolve_alias(full)
+            if rid:
+                return rid
+            sys.exit(f"room alias not found: {full}")
+        if self.cfg.server_name and re.fullmatch(r"[A-Za-z0-9._-]+", spec):
+            rid = self._resolve_alias(f"#{spec.lower()}:{self.cfg.server_name}")
+            if rid:
+                return rid
+        needle = spec.casefold()
+        rows = self.list_rooms()
+        exact = [
+            row
+            for row in rows
+            if row[1].lstrip("#").split(":", 1)[0].casefold() == needle or row[2].casefold() == needle
+        ]
+        if len(exact) == 1:
+            return exact[0][0]
+        matches = [
+            row
+            for row in rows
+            if needle in row[2].casefold() or needle in row[1].lstrip("#").split(":", 1)[0].casefold()
+        ]
+        if len(matches) == 1:
+            return matches[0][0]
+        if not matches:
+            sys.exit(f"no joined room matching {spec!r}; run `fish-say rooms`")
+        shown = "\n".join(f"  {rid}  {alias or '-'}  {name}" for rid, alias, name in matches)
+        sys.exit(f"ambiguous room {spec!r}:\n{shown}")
+
+    def is_single_lang_room(self, room_spec: str, rid: str) -> bool:
+        low = room_spec.strip().lstrip("#").split(":", 1)[0].casefold()
+        if low in self.cfg.single_lang_aliases:
+            return True
+        _, alias, _ = self.room_meta(rid)
+        alias_local = alias.lstrip("#").split(":", 1)[0].casefold()
+        return alias_local in self.cfg.single_lang_aliases
+
+    def upload_media(self, path: Path) -> tuple[str, str, int, tuple[int, int] | None]:
+        if not path.is_file():
+            sys.exit(f"missing image: {path}")
+        raw = path.read_bytes()
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        q = urllib.parse.urlencode({"filename": path.name})
+        status, resp_raw = self.request(
+            "POST",
+            f"/_matrix/media/v3/upload?{q}",
+            data=raw,
+            content_type=mime,
+            timeout=30.0,
+        )
+        if status >= 400:
+            detail = resp_raw.decode("utf-8", errors="replace")
+            sys.exit(f"HTTP {status} POST media upload: {detail}")
+        uri = json.loads(resp_raw.decode("utf-8"))["content_uri"]
+        return uri, mime, len(raw), _image_size(raw)
+
+
+def _resolve_mention(spec: str, members: dict[str, str]) -> tuple[str, str]:
+    s = spec.strip()
+    if s.startswith("@") and ":" in s:
+        return s, members.get(s, s)
+    needle = s.lstrip("@").casefold()
+    exact = [(uid, name) for uid, name in members.items() if name.casefold() == needle]
+    if len(exact) == 1:
+        return exact[0]
+    partial = [(uid, name) for uid, name in members.items() if needle in name.casefold() or needle in uid.casefold()]
+    if len(partial) == 1:
+        return partial[0]
+    if not partial:
+        sys.exit(f"no room member matching --mention {spec!r}")
+    shown = ", ".join(f"{name} ({uid})" for uid, name in partial[:6])
+    sys.exit(f"ambiguous --mention {spec!r}: {shown}")
+
+
+def parse_since(spec: str, tz: datetime.tzinfo) -> int:
+    """Parse relative duration (30m, 6h, 2d) or local date/time into epoch milliseconds."""
+    s = spec.strip()
+    m = re.fullmatch(r"(\d+)\s*([smhdw])", s, re.IGNORECASE)
+    if m:
+        amount = int(m.group(1))
+        unit = m.group(2).lower()
+        seconds = amount * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
+        dt = datetime.datetime.now(tz) - datetime.timedelta(seconds=seconds)
+        return int(dt.timestamp() * 1000)
+    now = datetime.datetime.now(tz)
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d", "%m-%d %H:%M", "%H:%M"):
+        try:
+            dt = datetime.datetime.strptime(s, fmt)
+            if fmt == "%m-%d %H:%M":
+                dt = dt.replace(year=now.year)
+            elif fmt == "%H:%M":
+                dt = dt.replace(year=now.year, month=now.month, day=now.day)
+            dt = dt.replace(tzinfo=tz)
+            return int(dt.timestamp() * 1000)
+        except ValueError:
+            continue
+    sys.exit(f"invalid --since value {spec!r} (use e.g. 6h, 2d, 2026-12-04, 12-04 14:00, or 14:00)")
+
+
+def _image_size(data: bytes) -> tuple[int, int] | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
+        return struct.unpack(">II", data[16:24])
+    if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        return struct.unpack("<HH", data[6:10])
+    if data.startswith(b"\xff\xd8"):
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                break
+            marker = data[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2):
+                h, w = struct.unpack(">HH", data[i + 5 : i + 9])
+                return (w, h)
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            seg_len = struct.unpack(">H", data[i + 2 : i + 4])[0]
+            i += 2 + seg_len
+    return None
+
+
+def _fetch_room_messages(
+    client: MatrixClient,
+    rid: str,
+    room_label: str,
+    *,
+    limit: int,
+    since_ms: int | None,
+    sender_q: str | None,
+    match_q: str | None,
+) -> list[dict]:
+    rq = urllib.parse.quote(rid, safe="")
+    names = client.room_members(rid)
+
+    msg_filter = urllib.parse.quote(json.dumps({"types": ["m.room.message"]}, separators=(",", ":")), safe="")
+    collected: list[dict] = []
+    from_token: str | None = None
+    max_pages = max(10, (limit + 99) // 100 + 4) if since_ms is None else 25
+    scanned = 0
+
+    for _ in range(max_pages):
+        page_limit = 100 if since_ms is not None else min(100, max(1, limit - scanned))
+        qs = f"dir=b&limit={page_limit}&filter={msg_filter}"
+        if from_token:
+            qs += f"&from={urllib.parse.quote(from_token, safe='')}"
+        data = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?{qs}", allow_error=True)
+        if not data:
+            break
+        chunk = data.get("chunk", [])
+        if not chunk:
+            break
+        hit_cutoff = False
+        for ev in chunk:
+            if ev.get("type") != "m.room.message":
+                continue
+            ts_ms = ev.get("origin_server_ts", 0)
+            if since_ms is not None and ts_ms < since_ms:
+                hit_cutoff = True
+                break
+            scanned += 1
+            sender = ev.get("sender", "")
+            dname = names.get(sender, sender)
+            content = ev.get("content") or {}
+            body = str(content.get("body") or "")
+            filename = str(content.get("filename") or "")
+            if sender_q and sender_q not in sender.casefold() and sender_q not in dname.casefold():
+                continue
+            if match_q and match_q not in body.casefold() and match_q not in filename.casefold():
+                continue
+            relates = content.get("m.relates_to") or {}
+            reply_to = (relates.get("m.in_reply_to") or {}).get("event_id") if isinstance(relates, dict) else None
+            collected.append(
+                {
+                    "room_id": rid,
+                    "room": room_label,
+                    "event_id": ev.get("event_id", ""),
+                    "ts_ms": ts_ms,
+                    "sender": sender,
+                    "display_name": dname,
+                    "body": body,
+                    "reply_to": reply_to,
+                }
+            )
+        if hit_cutoff or (since_ms is None and scanned >= limit):
+            break
+        next_token = data.get("end")
+        if not next_token or next_token == from_token:
+            break
+        from_token = next_token
+
+    return collected
+
+
+def cmd_rooms(args: argparse.Namespace, cfg: Config) -> None:
+    client = MatrixClient(cfg)
+    for rid, alias, name in client.list_rooms():
+        print(f"{rid}\t{alias or '-'}\t{name}")
+
+
+def cmd_find(args: argparse.Namespace, cfg: Config) -> None:
+    client = MatrixClient(cfg)
+    search_all = args.all or (args.room is not None and args.room.casefold() == "all")
+    if not search_all and not args.room:
+        sys.exit("specify a room or pass --all")
+    sender_q = args.sender.casefold() if args.sender else None
+    match_q = args.match.casefold() if args.match else None
+    since_ms = parse_since(args.since, cfg.tz) if args.since else None
+
+    if search_all:
+        rooms = client.list_rooms()
+        targets = [(rid, alias.split(":", 1)[0] if alias else (name or rid)) for rid, alias, name in rooms]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [
+                pool.submit(
+                    _fetch_room_messages,
+                    client,
+                    rid,
+                    label,
+                    limit=args.limit,
+                    since_ms=since_ms,
+                    sender_q=sender_q,
+                    match_q=match_q,
+                )
+                for rid, label in targets
+            ]
+            rows: list[dict] = []
+            for fut in futs:
+                rows.extend(fut.result())
+    else:
+        rid = client.resolve_room(args.room)
+        rows = _fetch_room_messages(
+            client,
+            rid,
+            args.room,
+            limit=args.limit,
+            since_ms=since_ms,
+            sender_q=sender_q,
+            match_q=match_q,
+        )
+
+    rows.sort(key=lambda r: r["ts_ms"])
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    for r in rows:
+        ts = datetime.datetime.fromtimestamp(r["ts_ms"] / 1000, cfg.tz).strftime("%m-%d %H:%M")
+        body = " ".join(r["body"].splitlines())
+        if not args.verbose:
+            body = body[:160]
+        reply_tag = f" [reply:{r['reply_to']}]" if (args.verbose and r["reply_to"]) else ""
+        if search_all:
+            print(f"{r['room']}\t{r['event_id']}\t{ts}\t{r['display_name']}\t{body}{reply_tag}")
+        else:
+            print(f"{r['event_id']}\t{ts}\t{r['display_name']}\t{body}{reply_tag}")
+
+
+def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
+    client = MatrixClient(cfg)
+    rid = client.resolve_room(args.room)
+    if args.message == ["-"] or (not args.message and not sys.stdin.isatty()):
+        body = sys.stdin.read().strip()
+    else:
+        body = " ".join(args.message).strip()
+    image_paths = [Path(p).expanduser() for p in (args.image or [])]
+    if not body and not image_paths:
+        sys.exit("empty message")
+
+    use_model_emoji = cfg.model_emoji_enabled and not args.no_model_emoji
+    model = detect_model(explicit=args.model, known_models=cfg.model_emojis) if use_model_emoji else None
+    model_emoji = cfg.model_emojis.get(model) if model else None
+    if body and model_emoji:
+        body = apply_model_emoji(body, model_emoji)
+
+    excluded = find_excluded_project(body, cfg)
+    if excluded and not args.force:
+        sys.exit(f"refusing to post via fish-say: {excluded} — {cfg.exclude_reason}")
+    if cfg.max_length > 0 and len(body) > cfg.max_length and not args.force:
+        sys.exit(f"message is {len(body)} chars (limit is {cfg.max_length}); shorten or pass --force")
+    if cfg.reject_cantonese and body and not args.allow_cantonese and not args.force:
+        hits = find_cantonese(body)
+        if hits:
+            sys.exit(
+                f"refusing to send Cantonese phrasing ({', '.join(hits)}) — rewrite in standard written Chinese "
+                "(標準書面語 / 现代汉语), or pass --allow-cantonese"
+            )
+    if cfg.require_multilingual_announcements and body and not args.reply_to and not args.single_lang and not args.force:
+        if not client.is_single_lang_room(args.room, rid):
+            missing = missing_announcement_languages(body)
+            if missing:
+                sys.exit(
+                    f"unidirectional report in non-language room is missing: {', '.join(missing)} — "
+                    "include Chinese, English, Japanese, and Korean, or pass --single-lang"
+                )
+
+    relates = None
+    mention_user_ids: list[str] = []
+    target_names: list[str] = []
+    members: dict[str, str] | None = None
+    if args.reply_to:
+        if not args.reply_to.startswith("$"):
+            sys.exit(f"invalid event id: {args.reply_to!r}")
+        rq = urllib.parse.quote(rid, safe="")
+        eq = urllib.parse.quote(args.reply_to, safe="")
+        target_ev = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/event/{eq}", allow_error=True)
+        if target_ev is None and not args.force:
+            sys.exit(f"reply target {args.reply_to} not found in {rid} (pass --force to send anyway)")
+        relates = {"m.in_reply_to": {"event_id": args.reply_to}}
+        if isinstance(target_ev, dict):
+            reply_sender = str(target_ev.get("sender") or "")
+            if reply_sender and reply_sender != cfg.bot_user_id:
+                members = client.room_members(rid)
+                mention_user_ids.append(reply_sender)
+                dname = members.get(reply_sender, "")
+                if dname:
+                    target_names.append(dname)
+    for spec in args.mention or []:
+        if members is None:
+            members = client.room_members(rid)
+        uid, dname = _resolve_mention(spec, members)
+        if uid not in mention_user_ids:
+            mention_user_ids.append(uid)
+        if dname and dname not in target_names:
+            target_names.append(dname)
+    if cfg.enforce_chinese_reply_courtesy and body and target_names and not args.force:
+        courtesy_issues = check_chinese_reply_courtesy(body, target_names)
+        if courtesy_issues:
+            sys.exit(
+                f"refusing disrespectful Chinese reply ({'; '.join(courtesy_issues)}) — "
+                "address Chinese users with @<name>老師 / @<name>老师 and use 您 (pass --force to override)"
+            )
+
+    payloads: list[dict] = []
+    if body:
+        text_payload: dict = {"msgtype": "m.text", "body": body}
+        if relates:
+            text_payload["m.relates_to"] = relates
+        if mention_user_ids:
+            text_payload["m.mentions"] = {"user_ids": mention_user_ids}
+        payloads.append(text_payload)
+    for idx, image_path in enumerate(image_paths):
+        if args.dry_run:
+            if not image_path.is_file():
+                sys.exit(f"missing image: {image_path}")
+            raw = image_path.read_bytes()
+            mime = mimetypes.guess_type(image_path.name)[0] or "application/octet-stream"
+            uri, size, dims = f"mxc://dry-run/{image_path.name}", len(raw), _image_size(raw)
+        else:
+            uri, mime, size, dims = client.upload_media(image_path)
+        info: dict = {"mimetype": mime, "size": size}
+        if dims:
+            info["w"], info["h"] = dims
+        img_payload: dict = {
+            "msgtype": "m.image",
+            "body": image_path.name,
+            "filename": image_path.name,
+            "url": uri,
+            "info": info,
+        }
+        if relates and not body and idx == 0:
+            img_payload["m.relates_to"] = relates
+        payloads.append(img_payload)
+
+    if args.dry_run:
+        preview: dict = {"room_id": rid, "payloads": payloads}
+        if model:
+            preview["model"] = model
+            preview["model_emoji"] = model_emoji
+        print(json.dumps(preview, ensure_ascii=False, indent=2))
+        return
+    rq = urllib.parse.quote(rid, safe="")
+    for payload in payloads:
+        txn = uuid.uuid4().hex
+        res = client.api("PUT", f"/_matrix/client/v3/rooms/{rq}/send/m.room.message/{txn}", payload) or {}
+        eid = res.get("event_id", "")
+        print(f"https://matrix.to/#/{rid}/{eid}")
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="fish-say", description="Zero-dependency Matrix CLI for bots and coding agents")
+    p.add_argument("--config", help=f"Path to TOML config file (default: {DEFAULT_CONFIG_PATH})")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_rooms = sub.add_parser("rooms", help="List joined Matrix rooms")
+    p_rooms.set_defaults(func=cmd_rooms)
+
+    p_find = sub.add_parser("find", help="Find recent messages and their event IDs")
+    p_find.add_argument("room", nargs="?", help="Room ID, #alias/alias, name substring, or 'all'")
+    p_find.add_argument("--all", action="store_true", help="Search across all joined rooms")
+    p_find.add_argument("--sender", help="Filter by sender display name or Matrix ID")
+    p_find.add_argument("--match", help="Filter by body or filename substring")
+    p_find.add_argument("--limit", type=int, default=80, help="Messages to scan per room (default 80)")
+    p_find.add_argument("--since", help="Scan back to duration or local time (e.g. 6h, 2d, 12-04 14:00)")
+    p_find.add_argument("-v", "--verbose", action="store_true", help="Show full body and reply target event IDs")
+    p_find.add_argument("--json", action="store_true", help="Output JSON")
+    p_find.set_defaults(func=cmd_find)
+
+    p_send = sub.add_parser("send", help="Send a text and/or image message to a Matrix room")
+    p_send.add_argument("room", help="Room ID, #alias/alias, or name substring")
+    p_send.add_argument("--reply-to", help="Matrix event ID ($...) to reply to (auto-populates m.mentions)")
+    p_send.add_argument("--mention", action="append", help="User display name or Matrix ID to include in m.mentions (repeatable)")
+    p_send.add_argument("--image", action="append", help="Path to an image file to upload and send as m.image (repeatable)")
+    p_send.add_argument("--model", help="Override detected caller model for emoji tag (e.g. deepseek, gemini, gpt, claude, or 'none')")
+    p_send.add_argument("--no-model-emoji", action="store_true", help="Do not append a model emoji tag")
+    p_send.add_argument("--dry-run", action="store_true", help="Resolve room and print payload without sending")
+    p_send.add_argument("--allow-cantonese", action="store_true", help="Allow Cantonese phrasing when reject_cantonese is enabled")
+    p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
+    p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
+    p_send.add_argument("message", nargs="*", help="Message text, or '-' / stdin")
+    p_send.set_defaults(func=cmd_send)
+
+    raw_argv = sys.argv[1:] if argv is None else argv
+    config_override: str | None = None
+    if len(raw_argv) >= 2 and raw_argv[0] == "--config":
+        config_override = raw_argv[1]
+        raw_argv = raw_argv[2:]
+    elif raw_argv and raw_argv[0].startswith("--config="):
+        config_override = raw_argv[0].split("=", 1)[1]
+        raw_argv = raw_argv[1:]
+
+    if raw_argv and raw_argv[0] in ("rooms", "find", "send"):
+        parsers = {"rooms": p_rooms, "find": p_find, "send": p_send}
+        args = parsers[raw_argv[0]].parse_intermixed_args(raw_argv[1:])
+    else:
+        args = p.parse_args(raw_argv)
+    cfg = load_config(Path(config_override).expanduser() if config_override else None)
+    args.func(args, cfg)
+
+
+if __name__ == "__main__":
+    main()
