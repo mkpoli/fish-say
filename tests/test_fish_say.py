@@ -125,6 +125,13 @@ custom = "🦉"
         self.assertEqual(fish_say.find_cantonese("而家搞掂咗"), ["而家", "搞掂", "咗"])
         self.assertEqual(fish_say.find_cantonese("現在已經完成了"), [])
 
+    def test_find_locale_yuxi(self) -> None:
+        self.assertTrue(fish_say.find_locale_yuxi("補齊全10種語系"))
+        self.assertTrue(fish_say.find_locale_yuxi("多語系翻譯與語系檔拆分"))
+        self.assertTrue(fish_say.find_locale_yuxi("支持10种语系"))
+        self.assertEqual(fish_say.find_locale_yuxi("漢藏語系與印歐語系屬於不同語系"), [])
+        self.assertEqual(fish_say.find_locale_yuxi("補齊全10種介面語言與語言版本"), [])
+
     def test_parse_since(self) -> None:
         tz = datetime.timezone.utc
         now_ms = int(datetime.datetime.now(tz).timestamp() * 1000)

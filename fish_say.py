@@ -392,11 +392,32 @@ def missing_announcement_languages(text: str) -> list[str]:
     return missing
 
 
+_YUXI_RE = re.compile(r"(?P<prefix>[\u4e00-\u9fff]{0,4})(?P<term>語系|语系)")
+_YUXI_FAMILY_PREFIX_RE = re.compile(
+    r"(?:漢藏|汉藏|印歐|印欧|南島|南岛|阿爾泰|阿尔泰|烏拉爾|乌拉尔|亞非|亚非|"
+    r"壯侗|壮侗|侗台|侗臺|苗瑤|苗瑶|南亞|南亚|高加索|達羅毗荼|达罗毗荼|"
+    r"尼日爾|尼日尔|剛果|刚果|閃含|闪含|通古斯|突厥|蒙古|日琉|朝鮮|朝鲜|"
+    r"同一|同|不同|親屬|亲属|跨|孤立)$"
+)
+
+
 def find_cantonese(text: str) -> list[str]:
     """Return deduplicated Cantonese tokens found outside URLs and single-character quotes."""
     cleaned = _URL_RE.sub(" ", text)
     cleaned = _QUOTED_CHAR_RE.sub(" ", cleaned)
     return list(dict.fromkeys(_CANTONESE_RE.findall(cleaned)))
+
+
+def find_locale_yuxi(text: str) -> list[str]:
+    """Return deduplicated uses of 語系/语系 that do not name a linguistic language family."""
+    cleaned = _URL_RE.sub(" ", text)
+    cleaned = _QUOTED_CHAR_RE.sub(" ", cleaned)
+    hits: list[str] = []
+    for m in _YUXI_RE.finditer(cleaned):
+        if _YUXI_FAMILY_PREFIX_RE.search(m.group("prefix")):
+            continue
+        hits.append(m.group(0))
+    return list(dict.fromkeys(hits))
 
 
 def check_chinese_reply_courtesy(text: str, target_names: list[str]) -> list[str]:
@@ -823,6 +844,13 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
                 f"refusing to send Cantonese phrasing ({', '.join(hits)}) — rewrite in standard written Chinese "
                 "(標準書面語 / 现代汉语), or pass --allow-cantonese"
             )
+    if body and not args.allow_yuxi and not args.force:
+        yuxi_hits = find_locale_yuxi(body)
+        if yuxi_hits:
+            sys.exit(
+                f"refusing to send 語系/语系 for locale/language ({', '.join(yuxi_hits)}) — "
+                "語系 means language family (e.g. 漢藏語系); use 語言/語種/介面語言/語言版本 instead, or pass --allow-yuxi"
+            )
     if cfg.require_multilingual_announcements and body and not args.reply_to and not args.single_lang and not args.force:
         if not client.is_single_lang_room(args.room, rid):
             missing = missing_announcement_languages(body)
@@ -943,6 +971,7 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--no-model-emoji", action="store_true", help="Do not append a model emoji tag")
     p_send.add_argument("--dry-run", action="store_true", help="Resolve room and print payload without sending")
     p_send.add_argument("--allow-cantonese", action="store_true", help="Allow Cantonese phrasing when reject_cantonese is enabled")
+    p_send.add_argument("--allow-yuxi", action="store_true", help="Allow 語系/语系 when genuinely discussing language families")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
     p_send.add_argument("message", nargs="*", help="Message text, or '-' / stdin")
