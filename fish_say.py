@@ -20,6 +20,7 @@ import argparse
 import concurrent.futures
 import dataclasses
 import datetime
+import html
 import http.client
 import json
 import mimetypes
@@ -32,6 +33,7 @@ import threading
 import tomllib
 import urllib.parse
 import uuid
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -701,6 +703,57 @@ class MatrixClient:
         return uri, mime, len(raw), _image_size(raw)
 
 
+def linked_mentions(body: str, user_ids: list[str], members: Mapping[str, str]) -> str | None:
+    """Link visible @names to the same users allowed by m.mentions."""
+    names = {uid: name.strip().removeprefix("@") for uid, name in members.items()}
+    counts = Counter(names.values())
+    targets = {uid: uid for uid in user_ids}
+    for uid in user_ids:
+        name = names.get(uid)
+        if name and counts[name] == 1 and not re.fullmatch(r"[^\s:]+:\S+", name):
+            targets["@" + name] = uid
+    if not targets:
+        return None
+
+    # Consume longer room names whole, even when ambiguous or outside the recipient list.
+    visible = {label for label in targets if label in body}
+    if not visible:
+        return None
+    visible.update("@" + name for name in counts if name and "@" + name in body)
+    labels = "|".join(re.escape(label) for label in sorted(visible, key=len, reverse=True))
+    pattern = re.compile(r"(?i:https?)://\S+|(?<![\w@])(?P<name>" + labels + r")")
+    parts = []
+    linked = False
+    start = 0
+    for match in pattern.finditer(body):
+        label = match.group()
+        if match["name"]:
+            uid = targets.get(label)
+            if uid is None:
+                continue
+            tail = body[match.end():]
+            if re.match(r"\w|:[\w\[]|[.-]\w", tail) and not _ZH_HONORIFIC_SUFFIX_RE.match(tail):
+                continue
+            href = "https://matrix.to/#/" + urllib.parse.quote(uid, safe="@:")
+            linked = True
+        else:
+            # A pasted Matrix link must never become a second mention.
+            try:
+                host = urllib.parse.urlsplit(label).hostname
+            except ValueError:
+                continue
+            if not host or host.rstrip(".") == "matrix.to":
+                continue
+            href = label
+        parts.append(html.escape(body[start:match.start()]))
+        parts.append(f'<a href="{html.escape(href)}">{html.escape(label)}</a>')
+        start = match.end()
+    if not linked:
+        return None
+    parts.append(html.escape(body[start:]))
+    return "".join(parts).replace("\n", "<br>")
+
+
 def _resolve_mention(spec: str, members: dict[str, str]) -> tuple[str, str]:
     s = spec.strip()
     if s.startswith("@") and ":" in s:
@@ -1004,6 +1057,9 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
             text_payload["m.relates_to"] = relates
         if mention_user_ids:
             text_payload["m.mentions"] = {"user_ids": mention_user_ids}
+            formatted = linked_mentions(body, mention_user_ids, members or {})
+            if formatted:
+                text_payload.update(format="org.matrix.custom.html", formatted_body=formatted)
         payloads.append(text_payload)
     for idx, image_path in enumerate(image_paths):
         if args.dry_run:

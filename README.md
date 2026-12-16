@@ -5,7 +5,7 @@ Zero-dependency Python 3.11+ Matrix CLI for bots and coding agents.
 ## Features
 
 - **Room lookup & search:** list joined rooms (`rooms`) and search recent messages by room, sender, text/filename, or time window (`find`).
-- **Rich sending:** send text, replies (`--reply-to` with automatic `m.mentions`), explicit mentions (`--mention`), and multiple image attachments (`--image`, repeatable) with automatic PNG/JPEG/GIF dimension detection.
+- **Rich sending:** send text, replies (`--reply-to` with automatic `m.mentions`), explicit mentions (`--mention`), and multiple image attachments (`--image`, repeatable) with automatic PNG/JPEG/GIF dimension detection. When a reply or explicit mention includes the recipient’s exact `@Display Name` or Matrix ID, the formatted message links it to their account.
 - **Model emoji tagging:** inspects process ancestry (`/proc`) and agent environment variables to tag outgoing messages with a per-model emoji (DeepSeek `🐋`, Gemini `✨`, GPT/Codex `🌀`, Claude `✴️`, Grok `⚡`, GLM `🔮`, Qwen `🟣`, Kimi `🌙`, MiMo `🐱`, etc.). Override with `--model` / `FISH_SAY_MODEL` or disable with `--no-model-emoji`.
 - **Configurable guardrails:** optional bridge length limits, multilingual announcement checks, courtesy checks, and regex/directory exclusions via TOML config.
 
