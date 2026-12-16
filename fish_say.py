@@ -715,15 +715,22 @@ def linked_mentions(body: str, user_ids: list[str], members: Mapping[str, str]) 
     if not targets:
         return None
 
-    labels = "|".join(re.escape(label) for label in sorted(targets, key=len, reverse=True))
-    pattern = re.compile(r"https?://\S+|(?<![\w@])(?P<name>" + labels + r")")
+    # Consume longer room names whole, even when ambiguous or outside the recipient list.
+    visible = {label for label in targets if label in body}
+    if not visible:
+        return None
+    visible.update("@" + name for name in counts if name and "@" + name in body)
+    labels = "|".join(re.escape(label) for label in sorted(visible, key=len, reverse=True))
+    pattern = re.compile(r"(?i:https?)://\S+|(?<![\w@])(?P<name>" + labels + r")")
     parts = []
     linked = False
     start = 0
     for match in pattern.finditer(body):
         label = match.group()
         if match["name"]:
-            uid = targets[label]
+            uid = targets.get(label)
+            if uid is None:
+                continue
             tail = body[match.end():]
             if re.match(r"\w|:[\w\[]|[.-]\w", tail) and not _ZH_HONORIFIC_SUFFIX_RE.match(tail):
                 continue

@@ -78,3 +78,22 @@ class TestLinkedMentions(unittest.TestCase):
         self.assertEqual(linked,
             '&lt;x&gt; <a href="https://matrix.to/#/@b:example.org">@A&amp;B Jr</a> @C '
             '<a href="https://matrix.to/#/@telegram_1:example.org">@A&amp;B</a>')
+
+    def test_longer_name_blocks_partial_mentions_even_for_a_single_recipient(self):
+        users = {self.member: "Sam", "@b:example.org": "Sam Jr", "@c:example.org": "Sam Jr"}
+        for recipients in ([self.member], list(users)):
+            with self.subTest(recipients=recipients):
+                self.assertIsNone(fish_say.linked_mentions("@Sam Jr", recipients, users))
+                self.assertEqual(fish_say.linked_mentions("@Sam Jr and @Sam", recipients, users),
+                    f'@Sam Jr and <a href="https://matrix.to/#/{self.member}">@Sam</a>')
+        users.pop("@c:example.org")
+        self.assertIsNone(fish_say.linked_mentions("@Sam Jr", [self.member], users))
+
+    def test_mixed_case_url_schemes_keep_mentions_case_sensitive(self):
+        users = {self.member: "Sam"}
+        for scheme in ("HTTPS", "HtTp"):
+            with self.subTest(scheme=scheme):
+                pasted = f"{scheme}://MATRIX.TO/#/{self.member}"
+                self.assertIsNone(fish_say.linked_mentions(pasted, [self.member], users))
+                self.assertEqual(fish_say.linked_mentions(f"@Sam @sam {pasted}", [self.member], users),
+                    f'<a href="https://matrix.to/#/{self.member}">@Sam</a> @sam {pasted}')
