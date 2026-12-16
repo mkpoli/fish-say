@@ -33,6 +33,7 @@ import threading
 import tomllib
 import urllib.parse
 import uuid
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -619,15 +620,13 @@ class MatrixClient:
 
 def linked_mentions(body: str, user_ids: list[str], members: Mapping[str, str]) -> str | None:
     """Link visible @names to the same users allowed by m.mentions."""
-    targets: dict[str, str | None] = {}
+    names = {uid: name.strip().removeprefix("@") for uid, name in members.items()}
+    counts = Counter(names.values())
+    targets = {uid: uid for uid in user_ids}
     for uid in user_ids:
-        name = members.get(uid, "").strip()
-        if not name or ":" in name:
-            continue
-        label = "@" + name.removeprefix("@")
-        if targets.setdefault(label, uid) != uid:
-            targets[label] = None
-    targets.update({uid: uid for uid in user_ids})
+        name = names.get(uid)
+        if name and counts[name] == 1 and not re.fullmatch(r"[^\s:]+:\S+", name):
+            targets["@" + name] = uid
     if not targets:
         return None
 
@@ -641,11 +640,18 @@ def linked_mentions(body: str, user_ids: list[str], members: Mapping[str, str]) 
         if match["name"]:
             uid = targets[label]
             tail = body[match.end():]
-            if not uid or (re.match(r"\w|:[\w\[]|[.-]\w", tail) and not _ZH_HONORIFIC_SUFFIX_RE.match(tail)):
+            if re.match(r"\w|:[\w\[]|[.-]\w", tail) and not _ZH_HONORIFIC_SUFFIX_RE.match(tail):
                 continue
             href = "https://matrix.to/#/" + urllib.parse.quote(uid, safe="@:")
             linked = True
         else:
+            # A pasted Matrix link must never become a second mention.
+            try:
+                host = urllib.parse.urlsplit(label).hostname
+            except ValueError:
+                continue
+            if not host or host.rstrip(".") == "matrix.to":
+                continue
             href = label
         parts.append(html.escape(body[start:match.start()]))
         parts.append(f'<a href="{html.escape(href)}">{html.escape(label)}</a>')

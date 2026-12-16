@@ -55,6 +55,15 @@ class TestLinkedMentions(unittest.TestCase):
         for body in ("me@Sam", "https://example.org/@Sam", "@Sammy", "@@Sam"):
             self.assertIsNone(fish_say.linked_mentions(body, [self.member], users))
         self.assertIsNone(fish_say.linked_mentions("@Sam", list(users), users))
+        self.assertIsNone(fish_say.linked_mentions("@Sam", [self.member], users))
+        self.assertIn("href=", fish_say.linked_mentions(self.member, [self.member], users))
+
+    def test_pasted_matrix_link_never_becomes_a_mention(self):
+        body = "@Jane: Doe, see https://matrix.to/#/@other:example.org"
+        linked = fish_say.linked_mentions(body, [self.member], {self.member: "Jane: Doe"})
+        self.assertEqual(linked,
+            '<a href="https://matrix.to/#/@telegram_1:example.org">@Jane: Doe</a>, see '
+            'https://matrix.to/#/@other:example.org')
 
     def test_literal_matrix_ids_must_match_the_whole_target(self):
         uid = "@sam:example.org"
