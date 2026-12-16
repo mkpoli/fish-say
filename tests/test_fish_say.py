@@ -72,10 +72,43 @@ class TestModelDetection(unittest.TestCase):
             )
         )
 
-    def test_apply_model_emoji_idempotent(self) -> None:
-        self.assertEqual(fish_say.apply_model_emoji("hello 🐳", "✨"), "hello 🐳 ✨")
+    def test_antigravity_transcript_model_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conv_id = "conv-test-123"
+            logs_dir = Path(tmp) / "brain" / conv_id / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            (logs_dir / "transcript.jsonl").write_text(
+                '{"step_index":1,"model":"claude-opus-4-6"}\n',
+                encoding="utf-8",
+            )
+            env = {
+                "ANTIGRAVITY_AGENT": "1",
+                "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                "ANTIGRAVITY_CONVERSATION_ID": conv_id,
+            }
+            self.assertEqual(fish_say.detect_model(env=env, ancestors=[["agy"]]), "claude")
+            self.assertEqual(fish_say.detect_model(env=env, ancestors=[]), "claude")
+
+            (logs_dir / "transcript.jsonl").write_text(
+                '{"step_index":1,"model":"claude-opus-4-6"}\n'
+                '{"step_index":2,"model":"gemini-4-neon-medium"}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(fish_say.detect_model(env=env, ancestors=[["agy"]]), "gemini")
+
+    def test_apply_model_emoji_replaces_trailing_icons(self) -> None:
+        self.assertEqual(fish_say.apply_model_emoji("hello", "✨"), "hello ✨")
         self.assertEqual(fish_say.apply_model_emoji("hello ✨", "✨"), "hello ✨")
+        self.assertEqual(fish_say.apply_model_emoji("hello 🐳", "✨"), "hello ✨")
+        self.assertEqual(fish_say.apply_model_emoji("hello 🐳 ✨", "✨"), "hello ✨")
+        self.assertEqual(fish_say.apply_model_emoji("hello 🐋", "✨"), "hello ✨")
+        self.assertEqual(fish_say.apply_model_emoji("hello ✴️", "🌀"), "hello 🌀")
         self.assertEqual(fish_say.apply_model_emoji("", "✨"), "")
+
+    def test_find_repeated_persona_emoji(self) -> None:
+        self.assertEqual(fish_say.find_repeated_persona_emoji("你好 🐳\nEnglish"), 0)
+        self.assertEqual(fish_say.find_repeated_persona_emoji("你好 🐳\n한국어 🐳\n日本語 🐳\nEN 🐳"), 4)
+        self.assertEqual(fish_say.find_repeated_persona_emoji("引用「🐳」和正文 🐳"), 0)
 
 
 class TestConfigAndGuardrails(unittest.TestCase):
@@ -94,6 +127,9 @@ max_length = 1000
 reject_cantonese = true
 exclude_text_pattern = "\\\\bSECRET\\\\b"
 exclude_dir_prefixes = ["private-proj"]
+
+[guardrails.forbidden_terms]
+"罕用字[圖图図][典集]" = "珍字集覽 / 珍字集覧"
 
 [model_emoji]
 enabled = true
@@ -114,6 +150,14 @@ custom = "🦉"
             self.assertIsNone(fish_say.find_excluded_project("clean text", cfg))
             self.assertIsNotNone(
                 fish_say.find_excluded_project("clean text", cfg, cwd=Path("/tmp/private-proj-branch"))
+            )
+            self.assertEqual(
+                fish_say.find_forbidden_terms("罕用字圖典與罕用字図典已上線", cfg.forbidden_terms),
+                [("罕用字圖典", "珍字集覽 / 珍字集覧"), ("罕用字図典", "珍字集覽 / 珍字集覧")],
+            )
+            self.assertEqual(
+                fish_say.find_forbidden_terms("珍字集覽與珍字集覧已上線", cfg.forbidden_terms),
+                [],
             )
 
     def test_multilingual_and_cantonese_helpers(self) -> None:

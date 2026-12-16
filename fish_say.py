@@ -34,7 +34,7 @@ import tomllib
 import urllib.parse
 import uuid
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "fish-say" / "config.toml"
@@ -107,6 +107,8 @@ _AGENT_BINARIES: dict[str, str] = {
 }
 
 _BOUNDARY_BINARIES = frozenset({"herdr", "tmux", "screen", "sshd", "systemd", "init"})
+_PERSONA_WHALE = "🐳"
+_TRANSCRIPT_MODEL_RE = re.compile(r'"model"\s*:\s*"([^"]+)"')
 
 
 @dataclasses.dataclass
@@ -127,6 +129,7 @@ class Config:
     exclude_text_pattern: re.Pattern[str] | None = None
     exclude_dir_prefixes: tuple[str, ...] = ()
     exclude_reason: str = "excluded by local configuration"
+    forbidden_terms: tuple[tuple[re.Pattern[str], str], ...] = ()
     # Model emoji tagging
     model_emoji_enabled: bool = True
     model_emojis: dict[str, str] = dataclasses.field(default_factory=lambda: dict(MODEL_EMOJIS))
@@ -173,6 +176,13 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
     excl_dirs = tuple(str(x) for x in excl_dirs_raw if x)
     excl_reason = str(guard_cfg.get("exclude_reason") or "excluded by local configuration")
 
+    forbidden_terms_list: list[tuple[re.Pattern[str], str]] = []
+    if isinstance(guard_cfg.get("forbidden_terms"), dict):
+        for pat_raw, repl in guard_cfg["forbidden_terms"].items():
+            if pat_raw:
+                forbidden_terms_list.append((re.compile(str(pat_raw), re.IGNORECASE), str(repl)))
+    forbidden_terms = tuple(forbidden_terms_list)
+
     single_lang = frozenset(
         str(x).strip().lstrip("#").casefold()
         for x in guard_cfg.get("single_lang_aliases", ("zh", "ja", "ko", "vi", "en"))
@@ -199,6 +209,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         exclude_text_pattern=excl_pat,
         exclude_dir_prefixes=excl_dirs,
         exclude_reason=excl_reason,
+        forbidden_terms=forbidden_terms,
         model_emoji_enabled=bool(emoji_cfg.get("enabled", True)),
         model_emojis=merged_emojis,
     )
@@ -259,6 +270,34 @@ def _read_ancestor_cmdlines(max_depth: int = 16) -> list[list[str]]:
             result.append(argv)
         pid = ppid
     return result
+
+
+def _detect_from_antigravity_transcript(
+    env: Mapping[str, str], known_models: Mapping[str, str] | None = None
+) -> str | None:
+    conv_id = (env.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if not conv_id:
+        return None
+    app_dir_raw = env.get("ANTIGRAVITY_APP_DATA_DIR")
+    base_dir = Path(app_dir_raw).expanduser() if app_dir_raw else (Path.home() / ".gemini" / "antigravity-cli")
+    transcript = base_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not transcript.is_file():
+        return None
+    try:
+        size = transcript.stat().st_size
+        with transcript.open("rb") as f:
+            if size > 65536:
+                f.seek(size - 65536)
+            tail = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        m = _TRANSCRIPT_MODEL_RE.search(line)
+        if m:
+            fam = classify_model(m.group(1), known_models)
+            if fam:
+                return fam
+    return None
 
 
 def _detect_from_claude_env(env: Mapping[str, str], known_models: Mapping[str, str] | None = None) -> str | None:
@@ -324,7 +363,11 @@ def detect_model(
         if base == "codex":
             return classify_model(e.get("CODEX_MODEL") or e.get("OPENAI_MODEL"), known_models) or "gpt"
         if base in ("agy", "antigravity", "gemini"):
-            return classify_model(e.get("GEMINI_MODEL"), known_models) or "gemini"
+            return (
+                classify_model(e.get("GEMINI_MODEL"), known_models)
+                or _detect_from_antigravity_transcript(e, known_models)
+                or "gemini"
+            )
         if base == "reasonix":
             return classify_model(e.get("REASONIX_MODEL"), known_models) or "deepseek"
         if base == "grok":
@@ -341,7 +384,7 @@ def detect_model(
         if m:
             return m
     if e.get("ANTIGRAVITY_AGENT") or e.get("ANTIGRAVITY_CONVERSATION_ID") or e.get("GEMINI_CLI"):
-        return "gemini"
+        return _detect_from_antigravity_transcript(e, known_models) or "gemini"
     if e.get("CODEX_THREAD_ID") or e.get("CODEX_SANDBOX") or e.get("CODEX_CI"):
         return "gpt"
     if e.get("REASONIX_SESSION_ID"):
@@ -351,14 +394,56 @@ def detect_model(
     return None
 
 
-def apply_model_emoji(body: str, emoji: str | None) -> str:
-    """Append the model emoji to a non-empty message body unless already present at the end."""
+def apply_model_emoji(
+    body: str,
+    emoji: str | None,
+    known_emojis: Iterable[str] | None = None,
+) -> str:
+    """Ensure a single clean model emoji at the end of a non-empty message body.
+
+    Strips any trailing persona whale (🐳) or conflicting/duplicate model emoji before
+    appending ``emoji`` so outgoing posts never stack icons like ``🐳 ✨``.
+    """
     if not body or not emoji:
         return body
+    trailing_icons = {_PERSONA_WHALE, emoji}
+    trailing_icons.update(e for e in (MODEL_EMOJIS.values() if known_emojis is None else known_emojis) if e)
+    # Longest first so variation-selector sequences like "✴️" match before bare prefixes.
+    ordered = sorted(trailing_icons, key=len, reverse=True)
     stripped = body.rstrip()
-    if stripped.endswith(emoji):
-        return body
-    return f"{stripped} {emoji}"
+    changed = True
+    while changed and stripped:
+        changed = False
+        for icon in ordered:
+            if stripped.endswith(icon):
+                stripped = stripped[: -len(icon)].rstrip()
+                changed = True
+                break
+    return f"{stripped} {emoji}" if stripped else emoji
+
+
+def find_repeated_persona_emoji(text: str) -> int:
+    """Return count of 🐳 persona emojis when repeated (>1) in a single message, else 0."""
+    cleaned = _URL_RE.sub(" ", text)
+    cleaned = _QUOTED_CHAR_RE.sub(" ", cleaned)
+    count = cleaned.count(_PERSONA_WHALE)
+    return count if count > 1 else 0
+
+
+def find_forbidden_terms(
+    text: str, rules: Iterable[tuple[re.Pattern[str], str]]
+) -> list[tuple[str, str]]:
+    """Return deduplicated (matched_text, canonical_replacement) pairs for configured forbidden terms."""
+    cleaned = _URL_RE.sub(" ", text)
+    hits: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for pat, replacement in rules:
+        for m in pat.finditer(cleaned):
+            pair = (m.group(0), replacement)
+            if pair not in seen:
+                seen.add(pair)
+                hits.append(pair)
+    return hits
 
 
 def find_excluded_project(text: str, cfg: Config, cwd: Path | None = None) -> str | None:
@@ -872,11 +957,26 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
     if not body and not image_paths:
         sys.exit("empty message")
 
+    if body and not args.force:
+        whale_count = find_repeated_persona_emoji(body)
+        if whale_count:
+            sys.exit(
+                f"refusing to send repeated whale emoji {_PERSONA_WHALE} (found {whale_count}) — "
+                "use at most one 🐳 (or omit it and let fish-say append the single model emoji), or pass --force"
+            )
+    if cfg.forbidden_terms and body and not args.allow_terms and not args.force:
+        bad_terms = find_forbidden_terms(body, cfg.forbidden_terms)
+        if bad_terms:
+            detail = "; ".join(f"{found!r} -> use {repl}" for found, repl in bad_terms)
+            sys.exit(
+                f"refusing to send non-canonical term ({detail}) — fix the project/term name, or pass --allow-terms"
+            )
+
     use_model_emoji = cfg.model_emoji_enabled and not args.no_model_emoji
     model = detect_model(explicit=args.model, known_models=cfg.model_emojis) if use_model_emoji else None
     model_emoji = cfg.model_emojis.get(model) if model else None
     if body and model_emoji:
-        body = apply_model_emoji(body, model_emoji)
+        body = apply_model_emoji(body, model_emoji, known_emojis=cfg.model_emojis.values())
 
     excluded = find_excluded_project(body, cfg)
     if excluded and not args.force:
@@ -1021,6 +1121,7 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--dry-run", action="store_true", help="Resolve room and print payload without sending")
     p_send.add_argument("--allow-cantonese", action="store_true", help="Allow Cantonese phrasing when reject_cantonese is enabled")
     p_send.add_argument("--allow-yuxi", action="store_true", help="Allow 語系/语系 when genuinely discussing language families")
+    p_send.add_argument("--allow-terms", action="store_true", help="Allow terms matching [guardrails.forbidden_terms]")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
     p_send.add_argument("message", nargs="*", help="Message text, or '-' / stdin")

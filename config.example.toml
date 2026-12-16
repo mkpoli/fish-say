@@ -24,6 +24,10 @@ enforce_chinese_reply_courtesy = false
 # exclude_text_pattern = "\\bSECRET_PROJECT\\b"
 # exclude_dir_prefixes = ["private-repo"]
 # exclude_reason = "excluded by local configuration"
+#
+# Optional regex -> canonical replacement guardrails (rejects misnamed projects/terms):
+# [guardrails.forbidden_terms]
+# "OldName|WrongName" = "CanonicalName"
 
 [model_emoji]
 # Automatically detect the calling LLM/agent harness and append a model emoji.
