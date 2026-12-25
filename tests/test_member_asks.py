@@ -23,7 +23,8 @@ class TestMemberAsks(unittest.TestCase):
 
     def test_cannot(self) -> None:
         self.assertEqual(kinds("我這邊打不開（403）。"), ["cannot"])
-        self.assertEqual(kinds("We cannot change this crop."), ["cannot"])
+        for text in ("We cannot change this crop.", "It cannot be done.", "We could not open the crop.", "我打不開這個頁面。"):
+            self.assertEqual(kinds(text), ["cannot"], text)
 
     def test_questions(self) -> None:
         for text in ("這樣對嗎？有錯請說", "左邊這個偏旁您看是什麼呢？", "Is this one right?", "想请您帮忙核对这批标字。",
@@ -41,6 +42,7 @@ class TestMemberAsks(unittest.TestCase):
             "The old page could not load; it now opens.",
             "請登入後即可在「我的收藏」看到新篩選。",
             "各エラー種別の？ヘルプに説明を追加しました。",
+            "Please log in to see your messages.",
             "Please log in again after today's update.",
             "更新後は再度ログインしてください。",
             "업데이트 후 다시 로그인해 주세요.",

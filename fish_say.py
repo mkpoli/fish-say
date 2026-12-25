@@ -546,15 +546,16 @@ _HANDOVER_RE = re.compile(
 # Signing in to use a feature, or once more after an update, is no work handed over.
 _SIGN_IN_AGAIN_RE = re.compile(
     r"(?:重新|再次|再度)(?:登入|登錄|登录)|(?:登入|登錄|登录)(?:後|后|以後|以后)?(?:即可|就能|就可以|便可)"
-    r"|(?:再度|もう一度)ログイン|다시 ?로그인|\b(?:log|sign) ?in again\b",
+    r"|(?:再度|もう一度)ログイン|다시 ?로그인|\b(?:log|sign) ?in (?:again|to (?:see|view|read|use|try))\b",
     re.IGNORECASE,
 )
 _CANNOT_RE = re.compile(
-    r"(?:我們|我们|我這邊|我这边|本鯨|本鲸|程式|程序|工具(?![欄栏列條条])|目前|暫時|暂时)[^。！？!?\n]{0,12}"
+    r"(?:我們|我们|我|本鯨|本鲸|程式|程序|工具(?![欄栏列條条])|目前|暫時|暂时)[^。！？!?\n]{0,12}"
     r"(?:[改加動动刪删寫写存讀读打看辦办做]不(?:了|到|開|开|進|进|動|动)|無法|无法|沒辦法|没办法)(?![^。！？!?\n]{0,16}的?(?:問題|问题|錯誤|错误))"
     r"|(?:こちら|私たち|現在)[^。！？!?\n]{0,24}(?:できません|開けません)"
     r"|(?:저희|現在|현재)[^.!?\n]{0,24}(?:할 수 없|못 ?합니다)"
-    r"|\b(?:we|I|the publisher|the tool) (?:can(?:'|’)?t|cannot|(?:are|am|is) unable|ha(?:ve|s) no way)\b",
+    r"|\b(?:we|I|the publisher|the tool) (?:can(?:'|’)?t|cannot|could(?:n(?:'|’)?t| not)|(?:are|am|is|was|were) unable|ha(?:ve|s) no way)\b"
+    r"|\bit (?:cannot|can(?:'|’)?t) be (?:done|fixed|changed|opened)\b",
     re.IGNORECASE,
 )
 _QUESTION_RE = re.compile(
