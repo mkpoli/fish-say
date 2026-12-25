@@ -396,7 +396,7 @@ class Composer(unittest.TestCase):
         self.assertFalse(fr.composer_empty(screen("❯\xa0\n  second line of a draft"), "claude"))
         self.assertFalse(fr.composer_empty(screen("❯\xa0\x1b[38:2::0:0:2mdraft"), "claude"))
         self.assertTrue(fr.composer_empty("text\n \n\x1b[1m›\x1b[0m \x1b[2mAsk\x1b[0m  \n  \n model\n keys", "codex"))
-        self.assertTrue(fr.composer_empty("text\n\n\x1b[38;5;12m>\x1b[0m\n\n? for shortcuts", "agy"))
+        self.assertTrue(fr.composer_empty(f"text\n{RULE}\n\x1b[38;5;12m>\x1b[0m\n{RULE}\n? for shortcuts", "agy"))
         for screen_text in ("\n›\n  second line\n\n model", "\n>\nDo you approve? [y/N]", "\n>\n\na\nb\nc", ">"):
             self.assertFalse(fr.composer_empty(screen_text, "codex" if "›" in screen_text else "agy"))
         self.assertFalse(fr.composer_empty(">", "something-new"))

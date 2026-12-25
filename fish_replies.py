@@ -349,9 +349,9 @@ def composer_empty(screen: str, agent: str) -> bool:
     at = found_at[-1]
     if not 0 < at < len(lines) - 1:
         return False
-    if agent == "claude":
+    if agent != "codex":
         return all(_RULE_RE.match(line) for line in (lines[at - 1], lines[at + 1]))
-    # The other boxes are padded by an empty line on each side, with a short status line at the bottom.
+    # Codex's box is padded by an empty line on each side, with a short status line at the bottom.
     below = [line for line in lines[at + 1:] if line.strip()]
     return not lines[at - 1].strip() and not lines[at + 1].strip() and 1 <= len(below) <= 2
 
