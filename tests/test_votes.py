@@ -487,7 +487,7 @@ class Commands(Base):
     def test_asking_posts_and_records(self):
         self.ask()
         self.assertIn("https://github.com/mkpoli/site/pull/8", self.posts[0])
-        self.assertIn("一位說可以就夠了", self.posts[0])
+        self.assertIn("來滿30天的成員，一位說可以就夠了", self.posts[0])
         self.hear(reaction("$x", "👍", to="$new"), message("$y", "可以", to="$new-picture", sender=SECOND))
         self.assertEqual(len(self.votes.votes(2)), 2)
 

@@ -184,13 +184,13 @@ _ASK["multi"] = ("【要不要上線？】{text[0]}\n【公開해도 될까요?�
                  "👍 可以 / 贊成 / はい / yes\n👎 不要 / 反對 / だめ / no\n（請回覆或按表情 · 答狀이나 反應으로 · 返信かリアクションで · reply or react）")
 # Added while one yes is enough.
 _ENOUGH = {
-    "multi": "\n一位贊成就夠，有人反對就先不上線 · 贊成 1人이면 充分, 反對가 있으면 保留 · 賛成1人でOK、反対があれば保留 · One yes is enough, an objection holds it",
-    "zh-Hant": "\n一位說可以就夠了；有人反對就先不上線。",
-    "zh-Hans": "\n一位说可以就够了；有人反对就先不上线。",
-    "ja": "\n賛成は1人で十分。反対があれば、いったん止めるよ。",
-    "ko": "\n찬성은 한 분이면 충분하고, 반대가 있으면 일단 멈춥니다.",
-    "vi": "\nChỉ cần một người đồng ý; nếu có người phản đối thì tạm dừng.",
-    "en": "\nOne yes is enough; an objection puts it on hold.",
+    "multi": "\n來滿{days}天的成員一位贊成就夠，有人反對就先不上線 · {days}日 以上 된 분 1人의 贊成이면 充分, 反對가 있으면 保留 · {days}日以上いる人の賛成1人でOK、反対があれば保留 · One yes from a member of {days} days or more is enough, an objection holds it",
+    "zh-Hant": "\n來滿{days}天的成員，一位說可以就夠了；有人反對就先不上線。",
+    "zh-Hans": "\n来满{days}天的成员，一位说可以就够了；有人反对就先不上线。",
+    "ja": "\n参加{days}日以上の人なら、賛成は1人で十分。反対があれば、いったん止めるよ。",
+    "ko": "\n들어온 지 {days}일이 넘은 분이라면 찬성은 한 분이면 충분하고, 반대가 있으면 일단 멈춥니다.",
+    "vi": "\nChỉ cần một thành viên đã tham gia từ {days} ngày trở lên đồng ý; nếu có người phản đối thì tạm dừng.",
+    "en": "\nOne yes from a member of {days} days or more is enough; an objection puts it on hold.",
 }
 _TO = {"zh-Hant": "@{}老師，", "zh-Hans": "@{}老师，", "ja": "@{}さん、", "ko": "@{}님, ", "vi": "@{} ", "en": "@{} "}
 _LINK = {"multi": "\n🔗 ", "zh-Hant": "\n看看：", "zh-Hans": "\n看看：", "ja": "\n詳細：", "ko": "\n보기: ", "vi": "\nXem: ", "en": "\nSee: "}
@@ -880,7 +880,7 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
         said = texts if multi else (_TO[lang].format(args.to) if args.to else "") + text
         body = _ASK[lang].format(text=said, link=_LINK[lang] + link if link else "")
         if votes.settings.yes_needed == 1:
-            body += _ENOUGH[lang]
+            body += _ENOUGH[lang].format(days=votes.settings.active_days)
         if args.dry_run:
             print(f"would ask in {name or alias} about {repo}#{number} at {pull.head[:8]}:\n{body}")
             return
