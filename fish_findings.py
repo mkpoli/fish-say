@@ -337,7 +337,7 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
 class Findings:
     def __init__(self, store: fr.Store) -> None:
         self.db = store.db
-        self.db.executescript("""
+        fr.make_tables(self.db, """
             CREATE TABLE IF NOT EXISTS findings(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, cause TEXT NOT NULL UNIQUE, title TEXT NOT NULL, repo TEXT NOT NULL,
                 kind TEXT NOT NULL, need INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'new', note TEXT NOT NULL DEFAULT '',
