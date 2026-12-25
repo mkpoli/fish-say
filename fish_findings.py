@@ -113,6 +113,7 @@ _LOG_RULES = tuple((re.compile(p), cause, title, kind, need) for p, cause, title
     (r"blocked hallucinated", "claimed-unsaved", "The bot says it saved a record when no save ran", BUG, 1),
     (r"a promise in .* came to nothing", "promise-lost", "The bot promises to pass something on and no issue is opened", BUG, 1),
     (r"ERROR job given up after", "job-given-up", "The bot gives up part of a request after three tries", BUG, 1),
+    (r"ERROR issue given up after", "issue-given-up", "A member was promised an issue that could not be opened after three tries", BUG, 1),
     (r"ERROR model failing for over", "model-down", "A model has failed for more than an hour", BUG, 1),
     (r"empty say for", "empty-answer", "The bot has no answer and posts its fallback line", BUG, 2),
     (r"call budget reached for", "call-limit", "A member reaches the hourly number of calls", LIMIT, 1),

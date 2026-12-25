@@ -209,6 +209,10 @@ class LogTests(unittest.TestCase):
         text = log("INFO lookup rare_add_record", "INFO lookup rare_search_records", "INFO lookup submit_roadmap_iiif failed: no title")
         self.assertEqual(len(ff.log_hits(text, SETTINGS)[1]), 1)
 
+    def test_an_issue_that_could_not_be_opened_names_the_member_to_tell(self):
+        (hit,) = ff.log_hits(log(f"ERROR issue given up after 3 tries: {ASKED} in {ROOM}: the GitHub token lacks write access to a/b"), SETTINGS)[0]
+        self.assertEqual((hit.cause, hit.kind, hit.need, hit.asked, hit.room_id), ("issue-given-up", "bug", 1, ASKED, ROOM))
+
     def test_jobs_given_up_and_a_model_that_stays_down(self):
         hits = ff.log_hits(log(f"ERROR job given up after 3 tries: 2 of {ASKED} in {ROOM}, 鶴林玉露: no time",
                                "ERROR model failing for over an hour: gemini, since 21:00: 402"), SETTINGS)[0]
