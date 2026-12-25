@@ -127,6 +127,7 @@ class Config:
     single_lang_aliases: frozenset[str] = frozenset({"zh", "ja", "ko", "vi", "en"})
     enforce_chinese_reply_courtesy: bool = False
     check_member_asks: bool = False
+    crop_place_hint: str = ""
     exclude_text_pattern: re.Pattern[str] | None = None
     exclude_dir_prefixes: tuple[str, ...] = ()
     exclude_reason: str = "excluded by local configuration"
@@ -208,6 +209,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         single_lang_aliases=single_lang,
         enforce_chinese_reply_courtesy=bool(guard_cfg.get("enforce_chinese_reply_courtesy", False)),
         check_member_asks=bool(guard_cfg.get("check_member_asks", False)),
+        crop_place_hint=str(guard_cfg.get("crop_place_hint") or "").strip(),
         exclude_text_pattern=excl_pat,
         exclude_dir_prefixes=excl_dirs,
         exclude_reason=excl_reason,
@@ -558,10 +560,11 @@ _CROP_WORD_RE = re.compile(
 )
 _ITEM_RE = re.compile(r"(?m)^[ \t・•\-]*(?:[A-Z]|\d{1,3}|[①-⑳])[ \t]*(?:[.．、:：)）]|號|号)")
 _PLACE_PARTS = (
-    ("book", re.compile(r"[《『][^》』\n]+[》』]")),
+    ("book", re.compile(r"[《『][^》』\n]+[》』]|[\u3400-\u9fff]{2,}[卷冊册]")),
     ("卷", re.compile(r"卷|冊|册|\b(?:juan|vol(?:ume)?)\b", re.IGNORECASE)),
     ("page", re.compile(r"[頁页葉叶]|\b(?:page|pp?\.|folio)", re.IGNORECASE)),
-    ("line", re.compile(r"行|\b(?:line|column)\b", re.IGNORECASE)),
+    # A crop's id finds the character as well as its line does.
+    ("line", re.compile(r"行|\b(?:line|column)\b|\b[a-z]{1,4}\d{4,}\b", re.IGNORECASE)),
     ("link", re.compile(r"https?://")),
 )
 
@@ -592,7 +595,7 @@ def unlocated_crops(text: str) -> list[str]:
     for item in items:
         missing = [
             name for name, pattern in _PLACE_PARTS
-            if not pattern.search(item) and not (name in ("book", "卷") and pattern.search(head))
+            if not pattern.search(item if name == "link" else _URL_RE.sub(" ", item)) and not (name in ("book", "卷") and pattern.search(head))
         ]
         if missing:
             label = item.strip()[:8].split("\n")[0] if starts else "the crop"
@@ -1102,6 +1105,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
                 "not sent, because members cannot look these crops up. Missing: " + "; ".join(unlocated[:8]) + ". "
                 "Give each item its book, 卷, page, line and a link to the page or crop; "
                 "pass --no-location only for a picture that comes from no book"
+                + (f". {cfg.crop_place_hint}" if cfg.crop_place_hint else "")
             )
 
     relates = None

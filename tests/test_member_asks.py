@@ -52,6 +52,18 @@ class TestCropPlaces(unittest.TestCase):
                 "B. 第13頁 https://example.org/b\n")
         self.assertEqual([m.split(": ")[1] for m in fish_say.unlocated_crops(text)], ["line"])
 
+    def test_a_list_from_the_sheet_tool_passes(self) -> None:
+        text = ("請看這兩個標字對不對：\n"
+                "- 88: 免 → 兔\n  - 兩本都有右點\n"
+                "  - 改併五音類聚四聲篇海卷六 · 明成化刊本 · 第223頁 第15行 第2字頭 · 反切：他故切 · https://example.org/pages/p:222\n"
+                "- 96\n"
+                "  - 改併五音類聚四聲篇海卷七 · 第300頁 aq500000 · 釋文：毛可為筆 · https://example.org/pages/p:299\n")
+        self.assertEqual(fish_say.unlocated_crops(text), [])
+
+    def test_a_link_does_not_name_the_page(self) -> None:
+        self.assertEqual(fish_say.unlocated_crops("這個字頭對嗎？ https://example.org/page/aq500000/vol/line"),
+                         ["the crop: book, 卷, page, line"])
+
     def test_other_pictures_are_left_alone(self) -> None:
         self.assertEqual(fish_say.unlocated_crops("新的頁面這樣排可以嗎？"), [])
 
