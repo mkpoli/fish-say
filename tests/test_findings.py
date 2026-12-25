@@ -23,7 +23,7 @@ ASKED = "$askedaskedaskedaskedaskedasked"
 NOW = fr.now_ms()
 SETTINGS = ff.Settings.load({
     "enabled": True, "log_command": ["log", "@{since}"], "bot_repo": "my-bot", "site_hosts": ["example.org"],
-    "areas": {"roadmap": "my-site"}, "owners": {"my-bot": "部首"}, "per_hour": 3})
+    "areas": {"roadmap": "my-site"}, "owners": {"my-bot": "部首"}, "per_hour": 3}, ["✴️", "🐋"])
 
 
 def log(*lines, at=NOW):
@@ -97,6 +97,10 @@ class ChatTests(unittest.TestCase):
     def test_the_bot_says_it_cannot(self):
         self.assertEqual(said("本鯨改不了網站程式，已經記下。"), ["no-tool"])
         self.assertEqual(said("您发的那张图本鲸这边看不到。"), ["no-picture"])
+        for text in ("こちらではページを変更できません。", "저는 페이지를 수정할 수 없습니다.", "I cannot edit that page."):
+            self.assertEqual(said(text), ["no-tool"], text)
+        for text in ("時間になりました。もう一度お呼びください。", "다시 한번 불러 주세요.", "Please call me again to continue."):
+            self.assertEqual(said(text), ["ran-out"], text)
         for fine in ("這張圖切得很好，看不到缺筆。", "本鯨已經改好了，沒有問題。", "《廣韻》時間用得不多，已經入珍。"):
             self.assertEqual(said(fine), [], fine)
 

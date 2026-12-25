@@ -229,7 +229,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         model_emoji_enabled=bool(emoji_cfg.get("enabled", True)),
         model_emojis=merged_emojis,
         replies=fish_replies.Settings.load(raw["replies"] if isinstance(raw.get("replies"), dict) else {}),
-        findings=fish_findings.Settings.load(raw["findings"]) if isinstance(raw.get("findings"), dict) else None,
+        findings=fish_findings.Settings.load(raw["findings"], merged_emojis.values()) if isinstance(raw.get("findings"), dict) else None,
     )
 
 

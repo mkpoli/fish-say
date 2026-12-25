@@ -71,9 +71,11 @@ class Settings:
     site_hosts: tuple[str, ...] = ()
     owners: Mapping[str, str] = dataclasses.field(default_factory=dict)
     areas: tuple[tuple[re.Pattern[str], str], ...] = ()
+    # The emoji that end an agent's post and tell it from the bot's own words.
+    marks: tuple[str, ...] = ()
 
     @classmethod
-    def load(cls, raw: Mapping[str, Any]) -> Settings | None:
+    def load(cls, raw: Mapping[str, Any], marks: Iterable[str] = ()) -> Settings | None:
         if raw.get("enabled") is not True:
             return None
         command, owners, areas = raw.get("log_command") or [], raw.get("owners") or {}, raw.get("areas") or {}
@@ -85,7 +87,8 @@ class Settings:
             raise ValueError(f"[findings.areas]: {error}") from None
         return cls(tuple(str(part) for part in command), max(1.0, float(raw.get("minutes", cls.minutes))),
                    max(1, min(12, int(raw.get("per_hour", cls.per_hour)))), str(raw.get("bot_repo") or ""),
-                   tuple(str(host).lower() for host in raw.get("site_hosts") or []), {str(k): str(v) for k, v in owners.items()}, patterns)
+                   tuple(str(host).lower() for host in raw.get("site_hosts") or []), {str(k): str(v) for k, v in owners.items()}, patterns,
+                   tuple(mark.rstrip("\ufe0f") for mark in marks if mark))
 
 
 # --- the bot's log -------------------------------------------------------------------------------
@@ -209,15 +212,17 @@ def read_log(command: Iterable[str], since_ms: int, run: Callable[..., Any] = su
 
 _RAN_OUT_RE = re.compile(
     r"(?:時間|时间|次[數数])[^。！？\n]{0,4}(?:用完|到頭|到头|到了)|(?:超時|超时)了"
-    r"|(?:再[叫喊]|再@)(?:一下)?(?:本[鯨鲸]|大肥[魚鱼]|我)?一?[聲声次]|ping me (?:again|once more)")
+    r"|(?:再[叫喊]|再@)(?:一下)?(?:本[鯨鲸]|大肥[魚鱼]|我)?一?[聲声次]|(?:ping|call) me (?:again|once more)"
+    r"|もう一度[^。！？\n]{0,8}(?:呼|声)|다시[^.!?\n]{0,8}(?:불러|호출)")
 _CLAIM_RE = re.compile(r"其[實实][沒没]把它[寫写][進进]")
 _NO_TOOL_RE = re.compile(
-    r"(?:本[鯨鲸]|我)[^，,。；;！？\n]{0,14}(?:[改加動动刪删]不(?:了|到|動|动)|[沒没](?:辦法|办法|工具|權限|权限)|做不到)")
+    r"(?:本[鯨鲸]|我)[^，,。；;！？\n]{0,14}(?:[改加動动刪删]不(?:了|到|動|动)|[沒没](?:辦法|办法|工具|權限|权限)|做不到)"
+    r"|(?:こちら|私)[^。！？\n]{0,16}(?:変更|修正|編集|追加)(?:は)?できません|(?:저는|제가|직접)[^.!?\n]{0,16}(?:수정|변경|추가)할 수 없"
+    r"|\bI (?:can(?:'|’)?t|cannot) (?:change|edit|add|delete|fix)\b")
 _NO_PICTURE_RE = re.compile(
     r"(?:看不到|看不見|看不见|[顯显]示不出|[顯显]示成|打不[開开])(?:[您你][剛刚]?[發发貼贴傳传]的?|[這这那])[^，,。；;！？\n]{0,8}(?:[圖图]|画面|畫面)|image not shown"
     r"|[圖图][^，,。；;！？\n]{0,4}(?:本[鯨鲸魚鱼]|我|[這这][邊边輪轮])[^，,。；;！？\n]{0,8}(?:看不到|看不見|看不见|[顯显]示不出|[顯显]示成)"
     r"|[圖图]片?[^，,。；;！？\n]{0,4}未(?:[顯显]示|加[載载])")
-_MODEL_MARK_RE = re.compile("[✴✨🌀🐋⚡🔮🟣🌙🐱]\ufe0f?\\s*$")
 _BROKEN_RE = re.compile(
     r"打不[開开]|用不了|(?<![累嚇吓餓饿笑樂乐忙急氣气高弄])[壞坏]了|[報报出][錯错]了?|有\s?bug|就是bug|bug[。！!]|(?:加[載载]|[顯显]示)不(?:出|了)|[沒没]反[應应]"
     r"|超[時时](?!的?(?:限制|[閾阈]值|[時时][間间]|[設设]))|又[沒没]有?(?:回|看到|[寫写])|咋又|\bbroken\b|\b(?:is|are|does)(?:n't| not) (?:work(?:ing)?|load(?:ing)?)\b|エラー|動かない|開けない|作動しない|表示され(?:ない|ません)|오류|안 ?(?:열려|열립|보여|보입|떠요|뜹)",
@@ -254,7 +259,7 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
                 hits.append(Hit(f"member-report:{key}", "A member says something does not work", repo,
                                 **{**place, "asked": row["event_id"]}))
             continue
-        if _MODEL_MARK_RE.search(body):
+        if body.rstrip().rstrip("\ufe0f").endswith(settings.marks or "\0"):
             if _QUESTION_RE.search(re.sub(r"https?://\S+", " ", body)):
                 # Whether our own data or a second model had the answer takes reading, so these are one entry.
                 hits.append(Hit("agent-question", "Agents ask members questions; check that they tried to answer them first", repo, **place))
