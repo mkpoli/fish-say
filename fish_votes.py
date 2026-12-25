@@ -854,8 +854,9 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
             raise VoteError("this room has no single language: give four quoted sentences, in Chinese, Korean, Japanese and "
                             "English, or address one person with --to")
         text = " ".join(texts)
-        if not 10 <= len(text) <= 500:
-            raise VoteError("say in 10 to 500 characters what changes for a reader")
+        limit = 1000 if multi else 500
+        if not 10 <= len(text) <= limit:
+            raise VoteError(f"say in 10 to {limit} characters what changes for a reader; this is {len(text)}")
         if PRIVATE_RE.search(text) or PRIVATE_RE.search(args.to or ""):
             raise VoteError("the question contains an account, a cost, a local path or a local address")
         image = Path(args.image).expanduser()

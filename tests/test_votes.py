@@ -503,6 +503,8 @@ class Commands(Base):
         self.assertEqual(fish_say.missing_announcement_languages(self.posts[0]), [])
         self.assertTrue(all(part in self.posts[0] for part in four))
         self.hear(message("$u", "？", to="$new"))
+        with self.assertRaisesRegex(SystemExit, "10 to 1000"):
+            self.ask(*(part * 40 for part in four), pr=f"{REPO}#11")
         self.assertEqual(self.client.sent[0][1]["body"], fv._CLARIFY["multi"])
         self.votes.move(2, "merged")
         self.ask(to="allen", lang="zh-Hans", pr=f"{REPO}#9")
