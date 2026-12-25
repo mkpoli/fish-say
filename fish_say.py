@@ -39,10 +39,11 @@ import tomllib
 import urllib.parse
 import uuid
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 import fish_replies
+import fish_votes
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "fish-say" / "config.toml"
 DEFAULT_USER_AGENT = "fish-say/0.1"
@@ -971,8 +972,21 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> None:
     fish_replies.cmd_listen(args, cfg, MatrixClient(cfg))
 
 
-def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
+def cmd_ask_merge(args: argparse.Namespace, cfg: Config) -> None:
     client = MatrixClient(cfg)
+
+    def post(room_id: str, body: str, images: list[str], notify_tab: str | None, sent: Callable[[str], None]) -> None:
+        cmd_send(argparse.Namespace(
+            room=room_id, message=[body], image=images, notify_tab=notify_tab, reply_to=None, mention=None, model=None,
+            no_model_emoji=False, dry_run=False, allow_cantonese=False, allow_yuxi=False, allow_terms=False,
+            single_lang=False, force=False, topic=None, no_notify=False), cfg, client, sent)
+
+    fish_votes.cmd_ask_merge(args, cfg, client, post)
+
+
+def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None = None,
+             sent: Callable[[str], None] | None = None) -> None:
+    client = client or MatrixClient(cfg)
     rid = client.resolve_room(args.room)
     if args.message == ["-"] or (not args.message and not sys.stdin.isatty()):
         body = sys.stdin.read().strip()
@@ -1151,6 +1165,8 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
                 store.add_post(eid, rid, room_name, origin, topic, str(payload["body"]), relay)
             except (OSError, sqlite3.Error) as error:
                 print(f"answers to this post will not be reported: {error}", file=sys.stderr)
+        if sent is not None and eid:
+            sent(eid)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1204,6 +1220,36 @@ def main(argv: list[str] | None = None) -> None:
     p_listen.add_argument("--dry-run", action="store_true", help="One pass that prints what it would do and changes nothing")
     p_listen.set_defaults(func=cmd_listen)
 
+    p_ask = sub.add_parser("ask-merge", help="Ask a room whether a finished pull request should be merged")
+    p_ask.add_argument("room", help="Room ID, #alias/alias, or name substring")
+    p_ask.add_argument("pr", help="Pull request, as owner/repository#number or its link")
+    p_ask.add_argument("--image", required=True, help="One picture of the change (PNG or JPEG)")
+    p_ask.add_argument("--link", help="A page that opens for members (default: the pull request, when it is public)")
+    p_ask.add_argument("--lang", choices=fish_votes.LANGUAGES, help="Language of the question (default: the room's)")
+    p_ask.add_argument("--requested-by", metavar="LINK", help="matrix.to link of the message that asked for the feature")
+    p_ask.add_argument("--notify-tab", metavar="TAB", help="Tell another herdr tab the result")
+    p_ask.add_argument("--dry-run", action="store_true", help="Check everything and print the question without posting")
+    p_ask.add_argument("text", nargs="+", help="What changes for a reader, in one or two plain sentences")
+    p_ask.set_defaults(func=cmd_ask_merge)
+
+    p_asks = sub.add_parser("asks", help="List open merge questions, or show one with its answers")
+    p_asks.add_argument("ask", nargs="?", type=int, metavar="QUESTION")
+    p_asks.add_argument("--all", action="store_true", help="Closed questions too")
+    p_asks.set_defaults(func=fish_votes.cmd_asks)
+
+    p_check = sub.add_parser("merge-check", help="Repeat every condition right before a merge approved by a vote")
+    p_check.add_argument("ask", type=int, metavar="QUESTION")
+    p_check.set_defaults(func=lambda args, cfg: fish_votes.cmd_merge_check(args, cfg, MatrixClient(cfg)))
+
+    p_settle = sub.add_parser("settle", help="Coordinator tab: decide a question the vote could not settle")
+    p_settle.add_argument("ask", type=int, metavar="QUESTION")
+    p_settle.add_argument("answer", choices=("yes", "no"))
+    p_settle.set_defaults(func=lambda args, cfg: fish_votes.cmd_settle(args, cfg, MatrixClient(cfg)))
+
+    p_votes = sub.add_parser("votes", help="Stop or restart voting, or show whether it is on")
+    p_votes.add_argument("action", choices=("stop", "start", "status"))
+    p_votes.set_defaults(func=fish_votes.cmd_votes)
+
     raw_argv = sys.argv[1:] if argv is None else argv
     config_override: str | None = None
     if len(raw_argv) >= 2 and raw_argv[0] == "--config":
@@ -1213,8 +1259,8 @@ def main(argv: list[str] | None = None) -> None:
         config_override = raw_argv[0].split("=", 1)[1]
         raw_argv = raw_argv[1:]
 
-    if raw_argv and raw_argv[0] in ("rooms", "find", "send"):
-        parsers = {"rooms": p_rooms, "find": p_find, "send": p_send}
+    if raw_argv and raw_argv[0] in ("rooms", "find", "send", "ask-merge"):
+        parsers = {"rooms": p_rooms, "find": p_find, "send": p_send, "ask-merge": p_ask}
         args = parsers[raw_argv[0]].parse_intermixed_args(raw_argv[1:])
     else:
         args = p.parse_args(raw_argv)
