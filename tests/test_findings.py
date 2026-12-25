@@ -43,11 +43,39 @@ def said(body, sender=BOT, writes=()):
     return [hit.cause.rpartition(":")[0] or hit.cause for hit in ff.chat_hits([row(body, sender)], list(writes), SETTINGS, BOT)]
 
 
+class WholeReadTests(unittest.TestCase):
+    """Requests are passed once, so a history that was read in part must not count as read."""
+
+    def read(self, *pages, whole=True):
+        client = mock.Mock()
+        client.room_members.return_value = {}
+        client.api.side_effect = [*pages]
+        return fish_say._fetch_room_messages(client, ROOM, "#zh", limit=0, since_ms=0, sender_q=None, match_q=None, whole=whole), client
+
+    def page(self, *events, end="next"):
+        return {"chunk": [{"type": "m.room.message", "event_id": e, "origin_server_ts": NOW, "sender": "@a:example.org",
+                           "content": {"body": e}} for e in events], **({"end": end} if end else {})}
+
+    def test_an_empty_page_in_between_does_not_end_the_history(self):
+        rows, _ = self.read(self.page("$a", end="1"), self.page(end="2"), self.page("$b", end=None))
+        self.assertEqual([row["event_id"] for row in rows], ["$a", "$b"])
+
+    def test_a_failed_page_is_an_error(self):
+        client = mock.Mock()
+        client.list_rooms.return_value = [(ROOM, "#zh:example.org", "")]
+        client.room_members.return_value = {}
+        client.api.side_effect = [self.page("$a"), SystemExit("HTTP 500")]
+        with mock.patch.object(fish_say, "MatrixClient", return_value=client), self.assertRaises(OSError):
+            fish_say._messages_since(mock.Mock())(0)
+        self.assertFalse(client.api.call_args.kwargs["allow_error"])
+
+
 class FalseStatusTests(unittest.TestCase):
     def test_a_member_who_says_it_was_not_done_is_a_report(self):
         for text in ("你没挂啊，大笨鱼", "你没补", "您還沒改呀"):
             self.assertEqual(said(text, "@a:example.org"), ["member-report"], text)
-        self.assertEqual(said("你没事吧", "@a:example.org"), [])
+        for text in ("你没事吧", "你没记错的话是三画", "你没写错", "你没存在感"):
+            self.assertEqual(said(text, "@a:example.org"), [], text)
 
 
 class UnansweredTests(unittest.TestCase):
@@ -75,6 +103,18 @@ class UnansweredTests(unittest.TestCase):
         second = self.after(1, "還有這個", "@a:example.org", "", "$more")
         self.assertEqual(self.left(second, self.after(3, to="$more")), [])
         self.assertEqual(self.left(second, self.after(30, to="$more")), ["$ask"])
+
+    def test_an_answer_to_the_message_before_the_window_counts(self):
+        before = row("鱼", "@a:example.org", "$before", self.T - 60_000, "")
+        rows = [before, row("能不能加上這本書", "@a:example.org", "$ask", self.T, ""), self.after(3, to="$before")]
+        self.assertEqual(ff.unanswered(rows, self.T, self.T + ff.HOUR, BOT), [])
+
+    def test_a_request_is_listed_once_whatever_the_window(self):
+        rows = [row("能不能加上這本書", "@a:example.org", "$ask", self.T, "")]
+        finder = ff.Finder(fr.Store(":memory:"), SETTINGS, lambda since: rows, bot_id=BOT, herdr=FakeHerdr([]))
+        for hours in (1, 5):
+            finder.keep(ff.unanswered(rows, self.T, self.T + hours * ff.HOUR, BOT))
+        self.assertEqual([r["seen"] for r in finder.list.rows()], [1])
 
     def test_talk_and_ignored_senders_are_left_out(self):
         self.assertEqual(self.left(ask="太恐怖了哈哈哈"), [])

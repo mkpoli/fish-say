@@ -930,14 +930,17 @@ def _fetch_room_messages(
     since_ms: int | None,
     sender_q: str | None,
     match_q: str | None,
+    whole: bool = False,
 ) -> list[dict]:
+    """A room's messages, newest first. With `whole`, a page that fails or a history that goes on past every page is an
+    error, where a search takes what it got."""
     rq = urllib.parse.quote(rid, safe="")
     names = client.room_members(rid)
 
     msg_filter = urllib.parse.quote(json.dumps({"types": ["m.room.message"]}, separators=(",", ":")), safe="")
     collected: list[dict] = []
     from_token: str | None = None
-    max_pages = max(10, (limit + 99) // 100 + 4) if since_ms is None else 25
+    max_pages = 500 if whole else max(10, (limit + 99) // 100 + 4) if since_ms is None else 25
     scanned = 0
 
     for _ in range(max_pages):
@@ -945,11 +948,11 @@ def _fetch_room_messages(
         qs = f"dir=b&limit={page_limit}&filter={msg_filter}"
         if from_token:
             qs += f"&from={urllib.parse.quote(from_token, safe='')}"
-        data = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?{qs}", allow_error=True)
+        data = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?{qs}", allow_error=not whole)
         if not data:
             break
         chunk = data.get("chunk", [])
-        if not chunk:
+        if not chunk and not whole:
             break
         hit_cutoff = False
         for ev in chunk:
@@ -989,6 +992,9 @@ def _fetch_room_messages(
         if not next_token or next_token == from_token:
             break
         from_token = next_token
+    else:
+        if whole:
+            sys.exit(f"{room_label} has more messages than one read takes")
 
     return collected
 
@@ -1071,7 +1077,7 @@ def _messages_since(cfg: Config) -> Callable[[int], list[dict]]:
     def read(since_ms: int) -> list[dict]:
         try:
             return [row for rid, alias, name in client.list_rooms()
-                    for row in _fetch_room_messages(client, rid, alias.split(":", 1)[0] if alias else (name or rid), limit=0, since_ms=since_ms, sender_q=None, match_q=None)]
+                    for row in _fetch_room_messages(client, rid, alias.split(":", 1)[0] if alias else (name or rid), limit=0, since_ms=since_ms, sender_q=None, match_q=None, whole=True)]
         except (SystemExit, http.client.HTTPException) as error:
             raise OSError(f"the rooms could not be read: {error}") from None
 

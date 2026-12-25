@@ -37,7 +37,6 @@ AGAIN_HOURS = 48
 # A request counts as unanswered after a day. Requests are gone through twice a day, one finding each time.
 ANSWER_HOURS = 24
 ASKED_EVERY_HOURS = 12
-ASKED_BACK_HOURS = 72
 # An answer to another message of the same member this soon after counts for both.
 NEAR_MS = 10 * 60_000
 # How long a cause seen only in words waits for a reader that is running to judge it.
@@ -235,7 +234,7 @@ _NO_PICTURE_RE = re.compile(
     r"|[圖图]片?[^，,。；;！？\n]{0,4}未(?:[顯显]示|加[載载])")
 _BROKEN_RE = re.compile(
     r"打不[開开]|用不了|(?<![累嚇吓餓饿笑樂乐忙急氣气高弄])[壞坏]了|[報报出][錯错]了?|有\s?bug|就是bug|bug[。！!]|(?:加[載载]|[顯显]示)不(?:出|了)|[沒没]反[應应]"
-    r"|超[時时](?!的?(?:限制|[閾阈]值|[時时][間间]|[設设]))|(?:又|[你您][還还]?)[沒没]有?(?:回|看到|[寫写補补掛挂改記记存])|咋又|\bbroken\b|\b(?:is|are|does)(?:n't| not) (?:work(?:ing)?|load(?:ing)?)\b|エラー|動かない|開けない|作動しない|表示され(?:ない|ません)|오류|안 ?(?:열려|열립|보여|보입|떠요|뜹)",
+    r"|超[時时](?!的?(?:限制|[閾阈]值|[時时][間间]|[設设]))|(?:又|[你您][還还]?)[沒没]有?(?:回|看到|[寫写補补掛挂改記记存](?![错錯在]))|咋又|\bbroken\b|\b(?:is|are|does)(?:n't| not) (?:work(?:ing)?|load(?:ing)?)\b|エラー|動かない|開けない|作動しない|表示され(?:ない|ません)|오류|안 ?(?:열려|열립|보여|보입|떠요|뜹)",
     re.IGNORECASE)
 _AGENT_GAVE_UP_RE = re.compile(
     r"(?:請|请|麻煩|麻烦|哪位)[^。！？\n]{0,16}(?:登入|登錄|登录|手動|手动)"
@@ -263,7 +262,7 @@ def _bridge_echo(body: str) -> bool:
 
 def unanswered(rows: Iterable[Mapping[str, Any]], since: int, until: int, bot_id: str, ignored: Iterable[str] = ()) -> list[Hit]:
     """Requests sent from `since` up to `until` that the bot's account left without an answer for a day. `rows` must
-    reach a day past `until`. Another member's reply does not count: it may be a joke, and the reader sees the thread."""
+    reach a day past `until`, and back before `since`: an answer may be to the message before the request. Another member's reply does not count: it may be a joke, and the reader sees the thread."""
     skip = {*ignored, bot_id}
     ordered = sorted(rows, key=lambda row: row["ts_ms"])
     sender = {row["event_id"]: row["sender"] for row in ordered}
@@ -471,7 +470,7 @@ class Finder:
         # A write is up to five minutes older than the message it explains, so the log is read further back.
         log = self._since("findings_log", now) - 10 * 60_000
         ripe = now - ANSWER_HOURS * HOUR
-        asked = max(int(self.store.setting("findings_asked") or ripe - ASKED_EVERY_HOURS * HOUR), ripe - ASKED_BACK_HOURS * HOUR)
+        asked = int(self.store.setting("findings_asked") or ripe - ASKED_EVERY_HOURS * HOUR)
         requests = (asked, ripe) if ripe - asked >= ASKED_EVERY_HOURS * HOUR else None
         self._thread = threading.Thread(target=self._look, args=(chat, log, now, requests), daemon=True)
         self._thread.start()
@@ -489,7 +488,7 @@ class Finder:
             hits, error = self.look(chat, log)
             asked = 0
             if requests:
-                hits += unanswered(self.rooms(requests[0]), *requests, self.bot_id, self.ignored)
+                hits += unanswered(self.rooms(requests[0] - ANSWER_HOURS * HOUR), *requests, self.bot_id, self.ignored)
                 asked = requests[1]
             self._read = (until, hits, error, asked)
         except Exception as error:
@@ -514,7 +513,11 @@ class Finder:
             votes = {row[0] for row in self.store.db.execute(
                 "SELECT event_id FROM ask_posts UNION SELECT event_id FROM asks UNION "
                 "SELECT event_id FROM links WHERE post_id IN (SELECT event_id FROM ask_posts UNION SELECT event_id FROM asks)")}
-        self.list.add(hit for hit in hits if not {hit.event, hit.asked} & votes)
+        # A look that was cut short, or a scan by hand, may have listed a request under another time.
+        listed = {row[0] for row in self.store.db.execute(
+            "SELECT s.event FROM sightings s JOIN findings f ON f.id=s.finding WHERE f.cause LIKE 'unanswered:%'")}
+        self.list.add(hit for hit in hits if not {hit.event, hit.asked} & votes
+                      and not (hit.cause.startswith("unanswered:") and hit.event in listed))
 
     def tell(self) -> None:
         hour = str(fr.now_ms() // HOUR)
@@ -614,7 +617,7 @@ def cmd_findings(args: Any, cfg: Any, rooms: Callable[[int], list[Mapping[str, A
         try:
             hits, log_error = finder.look(back, back)
             if back < now - ANSWER_HOURS * HOUR:
-                hits += unanswered(rooms(back), back, now - ANSWER_HOURS * HOUR, finder.bot_id, finder.ignored)
+                hits += unanswered(rooms(back - ANSWER_HOURS * HOUR), back, now - ANSWER_HOURS * HOUR, finder.bot_id, finder.ignored)
         except (OSError, ValueError) as error:
             sys.exit(f"scan stopped: {error}")
         finder.keep(hits)
