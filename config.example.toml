@@ -20,6 +20,9 @@ reject_cantonese = false
 require_multilingual_announcements = false
 single_lang_aliases = ["zh", "ja", "ko", "vi", "en"]
 enforce_chinese_reply_courtesy = false
+# Hold back posts that hand work to members, say something cannot be done or ask a question, until
+# --checked says what was tried; and questions about pictured crops without book, 卷, page, line, link.
+check_member_asks = false
 # Optional regex / working-directory prefix blocklist:
 # exclude_text_pattern = "\\bSECRET_PROJECT\\b"
 # exclude_dir_prefixes = ["private-repo"]

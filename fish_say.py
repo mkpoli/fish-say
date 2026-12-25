@@ -126,6 +126,7 @@ class Config:
     require_multilingual_announcements: bool = False
     single_lang_aliases: frozenset[str] = frozenset({"zh", "ja", "ko", "vi", "en"})
     enforce_chinese_reply_courtesy: bool = False
+    check_member_asks: bool = False
     exclude_text_pattern: re.Pattern[str] | None = None
     exclude_dir_prefixes: tuple[str, ...] = ()
     exclude_reason: str = "excluded by local configuration"
@@ -206,6 +207,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         require_multilingual_announcements=bool(guard_cfg.get("require_multilingual_announcements", False)),
         single_lang_aliases=single_lang,
         enforce_chinese_reply_courtesy=bool(guard_cfg.get("enforce_chinese_reply_courtesy", False)),
+        check_member_asks=bool(guard_cfg.get("check_member_asks", False)),
         exclude_text_pattern=excl_pat,
         exclude_dir_prefixes=excl_dirs,
         exclude_reason=excl_reason,
@@ -527,6 +529,75 @@ def check_chinese_reply_courtesy(text: str, target_names: list[str]) -> list[str
     if _ZH_INFORMAL_YOU_RE.search(cleaned):
         issues.append("informal 你/妳 (use 您)")
     return issues
+
+
+# A post that hands work to chat members, says it cannot be done, or asks them something.
+_HANDOVER_RE = re.compile(
+    r"(?:請|请|麻煩|麻烦|有勞|有劳|拜託|拜托|哪位)[^。！？!?\n]{0,16}(?:登入|登錄|登录|手動|手动)"
+    r"|ログイン[^。！？!?\n]{0,24}(?:ください|お願い|いただけ)"
+    r"|(?:どなたか|手動で)[^。！？!?\n]{0,30}(?:ください|お願い|いただけ)"
+    r"|(?:로그인|수동|手動)[^.!?\n]{0,25}(?:주세요|부탁|주시)"
+    r"|\b(?:please|(?:could|can|would) (?:you|someone|somebody|anyone|a \w+|any \w+))\b[^.!?\n]{0,80}"
+    r"\b(?:log(?:ging)? ?in|sign(?:ing)? ?in|by hand|manually|clear the flag)\b",
+    re.IGNORECASE,
+)
+_CANNOT_RE = re.compile(
+    r"(?:我們|我们|我這邊|我这边|本鯨|本鲸|程式|程序|工具(?![欄栏])|目前|暫時|暂时)[^。！？!?\n]{0,12}"
+    r"(?:[改加動动刪删寫写存讀读打看辦办做]不(?:了|到|開|开|進|进|動|动)|無法|无法|沒辦法|没办法)"
+    r"|(?:こちら|私たち|現在)[^。！？!?\n]{0,24}(?:できません|開けません)"
+    r"|(?:저희|現在|현재)[^.!?\n]{0,24}(?:할 수 없|못 ?합니다)"
+    r"|\b(?:we|I|the publisher|the tool) (?:can(?:'|’)?t|cannot|(?:are|am|is) unable|ha(?:ve|s) no way)\b",
+    re.IGNORECASE,
+)
+_QUESTION_RE = re.compile(
+    r"[嗎吗呢][？?]|(?<![「『（(\"'\s])[？?](?=\s|$)"
+    r"|(?:請|请)(?:您|各位|大家|老師|老师)?[^。！？!?\n]{0,6}(?:核對|核对|確認一下|确认一下|看看|認一|认一)",
+)
+_CROP_WORD_RE = re.compile(
+    r"標字|标字|字頭|字头|切圖|切图|裁切|切框|切字|紅框|红框|書影|书影|切り抜き|\bcrops?\b", re.IGNORECASE
+)
+_ITEM_RE = re.compile(r"(?m)^[ \t・•\-]*(?:[A-Z]|\d{1,3}|[①-⑳])[ \t]*(?:[.．、:：)）]|號|号)")
+_PLACE_PARTS = (
+    ("book", re.compile(r"[《『][^》』\n]+[》』]")),
+    ("卷", re.compile(r"卷|冊|册|\b(?:juan|vol(?:ume)?)\b", re.IGNORECASE)),
+    ("page", re.compile(r"[頁页葉叶]|\b(?:page|pp?\.|folio)", re.IGNORECASE)),
+    ("line", re.compile(r"行|\b(?:line|column)\b", re.IGNORECASE)),
+    ("link", re.compile(r"https?://")),
+)
+
+
+def find_member_asks(text: str) -> list[tuple[str, str]]:
+    """Return (kind, matched text) for what a post asks of chat members or says cannot be done."""
+    cleaned = _URL_RE.sub(" ", text)
+    found = []
+    for kind, pattern in (("handover", _HANDOVER_RE), ("cannot", _CANNOT_RE), ("question", _QUESTION_RE)):
+        match = pattern.search(cleaned)
+        if match:
+            start = max(0, match.start() - 12) if kind == "question" else match.start()
+            found.append((kind, " ".join(cleaned[start : match.end()].split())))
+    return found
+
+
+def unlocated_crops(text: str) -> list[str]:
+    """For a question about pictured crops, say which items lack a book, 卷, page, line or link.
+
+    The book and its 卷 may stand once above a list. Page, line and link belong to each item."""
+    if not _CROP_WORD_RE.search(_URL_RE.sub(" ", text)):
+        return []
+    starts = [m.start() for m in _ITEM_RE.finditer(text)]
+    head = text[: starts[0]] if starts else ""
+    ends = [*starts[1:], len(text)]
+    items = [text[a:b] for a, b in zip(starts, ends, strict=True)] if starts else [text]
+    out = []
+    for item in items:
+        missing = [
+            name for name, pattern in _PLACE_PARTS
+            if not pattern.search(item) and not (name in ("book", "卷") and pattern.search(head))
+        ]
+        if missing:
+            label = item.strip()[:8].split("\n")[0] if starts else "the crop"
+            out.append(f"{label}: {', '.join(missing)}")
+    return out
 
 
 class MatrixClient:
@@ -1013,6 +1084,26 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
                     "include Chinese, English, Japanese, and Korean, or pass --single-lang"
                 )
 
+    if cfg.check_member_asks and body and not (args.checked or "").strip():
+        asks = find_member_asks(body)
+        if asks:
+            detail = "; ".join(f"{kind}: {found!r}" for kind, found in asks)
+            sys.exit(
+                f"not sent, because it leaves work or a question to chat members ({detail}). "
+                "Try to do or answer it yourself first: use the project's own API, publisher or data, and fix the tool "
+                "if it refuses. Before a question, let two other models answer it and check each other. Then post what "
+                'was done, or pass --checked "what was tried and what stays open"'
+            )
+    if (cfg.check_member_asks and body and image_paths and not args.no_location
+            and any(kind == "question" for kind, _ in find_member_asks(body))):
+        unlocated = unlocated_crops(body)
+        if unlocated:
+            sys.exit(
+                "not sent, because members cannot look these crops up. Missing: " + "; ".join(unlocated[:8]) + ". "
+                "Give each item its book, 卷, page, line and a link to the page or crop; "
+                "pass --no-location only for a picture that comes from no book"
+            )
+
     relates = None
     mention_user_ids: list[str] = []
     target_names: list[str] = []
@@ -1129,6 +1220,8 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--allow-cantonese", action="store_true", help="Allow Cantonese phrasing when reject_cantonese is enabled")
     p_send.add_argument("--allow-yuxi", action="store_true", help="Allow 語系/语系 when genuinely discussing language families")
     p_send.add_argument("--allow-terms", action="store_true", help="Allow terms matching [guardrails.forbidden_terms]")
+    p_send.add_argument("--checked", metavar="TEXT", help="What was tried before asking members or saying it cannot be done (not posted)")
+    p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
     p_send.add_argument("message", nargs="*", help="Message text, or '-' / stdin")

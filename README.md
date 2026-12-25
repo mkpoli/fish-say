@@ -9,6 +9,8 @@ Zero-dependency Python 3.11+ Matrix CLI for bots and coding agents.
 - **Model emoji tagging:** inspects process ancestry (`/proc`) and agent environment variables to tag outgoing messages with a per-model emoji (DeepSeek `🐋`, Gemini `✨`, GPT/Codex `🌀`, Claude `✴️`, Grok `⚡`, GLM `🔮`, Qwen `🟣`, Kimi `🌙`, MiMo `🐱`, etc.). Override with `--model` / `FISH_SAY_MODEL` or disable with `--no-model-emoji`.
 - **Configurable guardrails:** optional bridge length limits, multilingual announcement checks, courtesy checks, and regex/directory exclusions via TOML config.
 
+- **Member asks:** with `check_member_asks`, a post that asks members to log in and do something, says it cannot be done, or asks a question is held until `--checked "what was tried"` is given. A question about pictured crops also needs the book, 卷, page, line and link of each item (`--no-location` for a picture from no book).
+
 ## Setup
 
 Copy [config.example.toml](config.example.toml) to `~/.config/fish-say/config.toml` and configure your Matrix homeserver and access token file (or pass `FISH_SAY_HOMESERVER` and `FISH_SAY_TOKEN` / `FISH_SAY_TOKEN_FILE`).
