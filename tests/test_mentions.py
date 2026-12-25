@@ -6,6 +6,8 @@ from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 
+import state_folder  # noqa: F401
+
 import fish_say
 
 
