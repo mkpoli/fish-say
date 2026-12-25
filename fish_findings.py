@@ -499,12 +499,13 @@ class Finder:
     def look(self, chat: int, log: int) -> tuple[list[Hit], str]:
         """Read both sources without touching the store. A log that cannot be read leaves the rooms."""
         hits: list[Hit] = []
-        writes: list[int] | None = None
+        writes: list[int] | None = []
         error = ""
         if self.settings.log_command:
             try:
                 hits, writes = log_hits(read_log(self.settings.log_command, log, self.run), self.settings)
             except (OSError, ValueError, subprocess.SubprocessError) as failed:
+                writes = None
                 error = f"the log could not be read: {type(failed).__name__}: {fr.clean_line(str(failed), 120)}"
         return hits + chat_hits(self.rooms(chat), writes, self.settings, self.bot_id, self.ignored), error
 

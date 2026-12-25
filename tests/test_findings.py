@@ -43,6 +43,13 @@ def said(body, sender=BOT, writes=()):
     return [hit.cause.rpartition(":")[0] or hit.cause for hit in ff.chat_hits([row(body, sender)], list(writes), SETTINGS, BOT)]
 
 
+class WithoutLogTests(unittest.TestCase):
+    def test_running_out_of_time_shows_without_a_log_command(self):
+        settings = ff.Settings.load({"enabled": True, "bot_repo": "my-bot"})
+        finder = ff.Finder(fr.Store(":memory:"), settings, lambda since: [row("這一輪的時間到了，請您再叫本鯨一次。")], bot_id=BOT, herdr=FakeHerdr([]))
+        self.assertEqual([hit.cause for hit in finder.look(0, 0)[0]], ["ran-out"])
+
+
 class WholeReadTests(unittest.TestCase):
     """Requests are passed once, so a history that was read in part must not count as read."""
 
