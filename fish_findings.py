@@ -13,6 +13,7 @@ Limits that protect people (rights, private files, money) are kept in the list a
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
 import hashlib
@@ -22,6 +23,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
@@ -64,7 +66,7 @@ class Hit:
 class Settings:
     log_command: tuple[str, ...] = ()
     minutes: float = 15.0
-    per_hour: int = 3
+    per_hour: int = 2
     bot_repo: str = ""
     site_hosts: tuple[str, ...] = ()
     owners: Mapping[str, str] = dataclasses.field(default_factory=dict)
@@ -90,7 +92,7 @@ class Settings:
 
 _LINE_RE = re.compile(r"^(\d{4}-\d\d-\d\d[T ][\d:]+(?:[.,]\d+)?(?:[+-]\d\d:?\d\d|Z)?) (?:\S+ \S+?: )?(.*)$")
 _INNER_TIME_RE = re.compile(r"^\d{4}-\d\d-\d\d [\d:,]+ ")
-_IN_ROOM_RE = re.compile(r"(\$[\w\-+/=]{20,})|(![\w\-+/=]{20,})")
+_IN_ROOM_RE = re.compile(r"(\$[\w\-+/=]{20,})|(!(?:[\w\-+/=.]+:[\w.\-]+|[\w\-+/=]{20,}))")
 _TOOL_FAILED_RE = re.compile(r"INFO lookup (\w+) failed: (.*)$")
 _TOOL_RAN_RE = re.compile(r"INFO lookup (\w+)$")
 _HOST_RE = re.compile(r"https?://([^/ :]+)")
@@ -116,6 +118,8 @@ def _sign(text: str) -> str:
     text = re.sub(r"\{.*", "", text)
     text = re.sub(r"[$!@][\w\-+/=:.]{8,}|mxc://\S+", "ID", text)
     text = re.sub(r"['\"「『].*?['\"」』]", "TEXT", text)
+    # A word outside plain ASCII is what was asked for, and no part of the error's own wording.
+    text = " ".join("X" if re.search(r"[^\x00-\x7f]", word) else word for word in text.split())
     return re.sub(r"\d+", "N", text)[:90].strip()
 
 
@@ -215,8 +219,8 @@ _NO_PICTURE_RE = re.compile(
     r"|[圖图]片?[^，,。；;！？\n]{0,4}未(?:[顯显]示|加[載载])")
 _MODEL_MARK_RE = re.compile("[✴✨🌀🐋⚡🔮🟣🌙🐱]\ufe0f?\\s*$")
 _BROKEN_RE = re.compile(
-    r"打不[開开]|[壞坏]了|[報报][錯错]|有\s?bug|就是bug|bug[。！!]|(?:加[載载]|[顯显]示)不(?:出|了)|[沒没]反[應应]"
-    r"|超[時时](?!的?(?:限制|[閾阈]值|[時时][間间]|[設设]))|又[沒没]有?(?:回|看到|[寫写])|咋又|\bbroken\b|not work|doesn'?t (?:work|load)|動かない|開けない|作動しない|안 ?(?:열려|돼요|됩니다)",
+    r"打不[開开]|用不了|(?<![累嚇吓餓饿笑樂乐忙急氣气高弄])[壞坏]了|[報报出][錯错]了?|有\s?bug|就是bug|bug[。！!]|(?:加[載载]|[顯显]示)不(?:出|了)|[沒没]反[應应]"
+    r"|超[時时](?!的?(?:限制|[閾阈]值|[時时][間间]|[設设]))|又[沒没]有?(?:回|看到|[寫写])|咋又|\bbroken\b|\b(?:is|are|does)(?:n't| not) (?:work(?:ing)?|load(?:ing)?)\b|エラー|動かない|開けない|作動しない|表示され(?:ない|ません)|오류|안 ?(?:열려|열립|보여|보입|떠요|뜹)",
     re.IGNORECASE)
 _AGENT_GAVE_UP_RE = re.compile(
     r"(?:請|请|麻煩|麻烦|哪位)[^。！？\n]{0,16}(?:登入|登錄|登录|手動|手动)"
@@ -232,9 +236,9 @@ def _bridge_echo(body: str) -> bool:
     return body.startswith("* ")
 
 
-def chat_hits(rows: list[Mapping[str, Any]], writes: list[int], settings: Settings, bot_id: str,
+def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings: Settings, bot_id: str,
               ignored: Iterable[str] = ()) -> list[Hit]:
-    """Causes that show in messages. Rows need ts_ms, room, room_id, event_id, sender, body and reply_to."""
+    """Causes that show in messages. `writes` is None when the log could not be read. Rows need ts_ms, room, room_id, event_id, sender, body and reply_to."""
     hits: list[Hit] = []
     skip = set(ignored)
     for row in sorted(rows, key=lambda row: row["ts_ms"]):
@@ -259,10 +263,10 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int], settings: Settin
                 hits.append(Hit(f"agent-gave-up:{key}", "An agent hands work to members or says it cannot do it", repo, **place))
             continue
         if _RAN_OUT_RE.search(body):
-            saved = any(0 <= row["ts_ms"] - ts < 300_000 for ts in writes)
+            saved = any(0 <= row["ts_ms"] - ts < 300_000 for ts in writes or ())
             title = "The bot runs out of time and asks to be called again"
             hits.append(Hit("ran-out" if not saved else "ran-out-partly",
-                            title + (" with nothing saved" if not saved else " with part of the work saved"),
+                            title + (" with part of the work saved" if saved else ""),
                             settings.bot_repo, **place))
         if _CLAIM_RE.search(body):
             hits.append(Hit("claimed-unsaved", "The bot says it saved a record when no save ran", settings.bot_repo,
@@ -285,7 +289,7 @@ class Findings:
             CREATE TABLE IF NOT EXISTS findings(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, cause TEXT NOT NULL UNIQUE, title TEXT NOT NULL, repo TEXT NOT NULL,
                 kind TEXT NOT NULL, need INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'new', note TEXT NOT NULL DEFAULT '',
-                issue TEXT NOT NULL DEFAULT '', live_ts INTEGER NOT NULL DEFAULT 0, told_ts INTEGER NOT NULL DEFAULT 0, back INTEGER NOT NULL DEFAULT 0);
+                issue TEXT NOT NULL DEFAULT '', live_ts INTEGER NOT NULL DEFAULT 0, told_ts INTEGER NOT NULL DEFAULT 0, again INTEGER NOT NULL DEFAULT 0, back INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS sightings(
                 finding INTEGER NOT NULL, mark TEXT NOT NULL, ts INTEGER NOT NULL, room TEXT NOT NULL, room_id TEXT NOT NULL,
                 event TEXT NOT NULL, asked TEXT NOT NULL, text TEXT NOT NULL, verdict TEXT NOT NULL, PRIMARY KEY(finding, mark));
@@ -303,7 +307,7 @@ class Findings:
                     row["id"], mark, hit.ts, fr.clean_line(hit.room), hit.room_id, hit.event, hit.asked,
                     fr.clean_text(hit.text, TEXT), "" if hit.words else "real")).rowcount
                 if fresh and row["state"] in ("live", "done") and hit.ts > row["live_ts"]:
-                    self.db.execute("UPDATE findings SET state='new', back=back+1 WHERE id=?", (row["id"],))
+                    self.db.execute("UPDATE findings SET state='new', back=back+1, again=0 WHERE id=?", (row["id"],))
 
     def judge(self, number: int, mark: str, verdict: str) -> None:
         """A reader's answer on one sighting: `real`, `not`, or empty when it cannot tell."""
@@ -331,9 +335,9 @@ class Findings:
             (now - READER_HOURS * HOUR if waits else now + HOUR,)).fetchall()
 
     def left(self) -> list[sqlite3.Row]:
-        """Causes told once and not taken up since."""
+        """Causes told once and not taken up since. They are told a second time and then left in the list."""
         return self.db.execute(
-            "SELECT f.*, count(*) AS seen FROM findings f JOIN sightings s ON s.finding=f.id WHERE f.state='told' AND f.told_ts<? "
+            "SELECT f.*, count(*) AS seen FROM findings f JOIN sightings s ON s.finding=f.id WHERE f.state='told' AND f.again=0 AND f.told_ts<? "
             "GROUP BY f.id ORDER BY f.told_ts", (fr.now_ms() - AGAIN_HOURS * HOUR,)).fetchall()
 
     def rows(self, everything: bool = False) -> list[sqlite3.Row]:
@@ -371,33 +375,82 @@ class Finder:
         self.dry_run, self.run, self.say = dry_run, run, say
         self.list = Findings(store)
         self._next = 0.0
+        self._thread: threading.Thread | None = None
+        self._read: tuple[int, list[Hit], str] | None = None
 
     def tick(self) -> None:
+        """Called from the listener's loop. Reading happens in a thread, and no error leaves here: a slow
+        or failed look must not hold up replies or votes."""
+        try:
+            self._tick()
+        except Exception as error:
+            self.say(f"findings: {type(error).__name__}: {fr.clean_line(str(error), 120)}")
+
+    def _tick(self) -> None:
+        if self._thread is not None:
+            if self._thread.is_alive():
+                return
+            self._thread = None
+            if self._read is None:
+                return
+            until, hits, log_error = self._read
+            self._read = None
+            self.keep(hits)
+            self.store.set(findings_read=str(until))
+            if not log_error:
+                self.store.set(findings_log=str(until))
+            else:
+                self.say(f"findings: {log_error}")
+            self.tell()
+            self.list.prune()
+            return
         if time.monotonic() < self._next:
             return
         self._next = time.monotonic() + self.settings.minutes * 60
         now = fr.now_ms()
-        since = int(self.store.setting("findings_read") or 0)
-        if not since:
+        if not self.store.setting("findings_read"):
             # The first start begins at the present; `fish-say findings --scan 7d` reads back.
-            self.store.set(findings_read=str(now))
+            self.store.set(findings_read=str(now), findings_log=str(now))
             return
-        try:
-            # A write a little before the last read still explains a message after it.
-            self.scan(max(since - 10 * 60_000, now - 24 * HOUR))
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            self.say(f"findings: {error}")
-            return
-        self.store.set(findings_read=str(now))
-        self.tell()
-        self.list.prune()
+        chat = self._since("findings_read", now)
+        log = self._since("findings_log", now)
+        self._thread = threading.Thread(target=self._look, args=(chat, log, now), daemon=True)
+        self._thread.start()
 
-    def scan(self, since_ms: int) -> None:
+    def _since(self, name: str, now: int) -> int:
+        since = int(self.store.setting(name) or now)
+        if since < now - 24 * HOUR:
+            self.say(f"findings: more than a day was not read; fish-say findings --scan reads {(now - since) // HOUR} hours back")
+            since = now - 24 * HOUR
+        # A write a little before the last read still explains a message after it.
+        return since - 10 * 60_000
+
+    def _look(self, chat: int, log: int, until: int) -> None:
+        try:
+            self._read = (until, *self.look(chat, log))
+        except Exception as error:
+            self.say(f"findings: {type(error).__name__}: {fr.clean_line(str(error), 120)}")
+
+    def look(self, chat: int, log: int) -> tuple[list[Hit], str]:
+        """Read both sources without touching the store. A log that cannot be read leaves the rooms."""
         hits: list[Hit] = []
-        writes: list[int] = []
+        writes: list[int] | None = None
+        error = ""
         if self.settings.log_command:
-            hits, writes = log_hits(read_log(self.settings.log_command, since_ms, self.run), self.settings)
-        self.list.add(hits + chat_hits(self.rooms(since_ms), writes, self.settings, self.bot_id, self.ignored))
+            try:
+                hits, writes = log_hits(read_log(self.settings.log_command, log, self.run), self.settings)
+            except (OSError, ValueError, subprocess.SubprocessError) as failed:
+                error = f"the log could not be read: {type(failed).__name__}: {fr.clean_line(str(failed), 120)}"
+        return hits + chat_hits(self.rooms(chat), writes, self.settings, self.bot_id, self.ignored), error
+
+    def keep(self, hits: list[Hit]) -> None:
+        """Add what was found, except merge questions and their answers, which belong to the vote."""
+        votes: set[str] = set()
+        with contextlib.suppress(sqlite3.OperationalError):
+            votes = {row[0] for row in self.store.db.execute(
+                "SELECT event_id FROM ask_posts UNION SELECT event_id FROM asks UNION "
+                "SELECT event_id FROM links WHERE post_id IN (SELECT event_id FROM ask_posts UNION SELECT event_id FROM asks)")}
+        self.list.add(hit for hit in hits if not {hit.event, hit.asked} & votes)
 
     def tell(self) -> None:
         hour = str(fr.now_ms() // HOUR)
@@ -406,7 +459,7 @@ class Finder:
         waiting = [(row, False) for row in self.list.due()] + [(row, True) for row in self.list.left()]
         for row, again in waiting[: max(0, self.settings.per_hour - count)]:
             self._notice(row, again)
-            self.list.move(row["id"], "told", told_ts=fr.now_ms())
+            self.list.move(row["id"], "told", told_ts=fr.now_ms(), again=int(again))
             count += 1
         self.store.set(findings_told=f"{hour}:{count}")
 
@@ -488,10 +541,14 @@ def cmd_findings(args: Any, cfg: Any, rooms: Callable[[int], list[Mapping[str, A
         if cfg.findings is None:
             sys.exit("[findings] is off in the configuration")
         finder = Finder(store, cfg.findings, rooms, bot_id=cfg.bot_user_id, ignored=cfg.replies.ignored_senders)
+        back = since(args.scan)
         try:
-            finder.scan(since(args.scan))
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            hits, log_error = finder.look(back, back)
+        except (OSError, ValueError) as error:
             sys.exit(f"scan stopped: {error}")
+        finder.keep(hits)
+        if log_error:
+            print(log_error, file=sys.stderr)
     if args.finding is None:
         rows = found.rows(args.all)
         if args.json:

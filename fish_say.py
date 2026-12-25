@@ -1071,7 +1071,7 @@ def _messages_since(cfg: Config) -> Callable[[int], list[dict]]:
     def read(since_ms: int) -> list[dict]:
         try:
             return [row for rid, alias, name in client.list_rooms()
-                    for row in _fetch_room_messages(client, rid, alias.split(":", 1)[0] if alias else (name or rid), limit=0, since_ms=since_ms)]
+                    for row in _fetch_room_messages(client, rid, alias.split(":", 1)[0] if alias else (name or rid), limit=0, since_ms=since_ms, sender_q=None, match_q=None)]
         except (SystemExit, http.client.HTTPException) as error:
             raise OSError(f"the rooms could not be read: {error}") from None
 

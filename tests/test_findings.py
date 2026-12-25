@@ -4,6 +4,8 @@ import datetime
 import io
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,7 +23,7 @@ ASKED = "$askedaskedaskedaskedaskedasked"
 NOW = fr.now_ms()
 SETTINGS = ff.Settings.load({
     "enabled": True, "log_command": ["log", "@{since}"], "bot_repo": "my-bot", "site_hosts": ["example.org"],
-    "areas": {"roadmap": "my-site"}, "owners": {"my-bot": "部首"}})
+    "areas": {"roadmap": "my-site"}, "owners": {"my-bot": "部首"}, "per_hour": 3})
 
 
 def log(*lines, at=NOW):
@@ -48,6 +50,13 @@ class LogTests(unittest.TestCase):
         self.assertEqual((one.repo, one.need), ("my-bot", 1))
         other = ff.log_hits(log("INFO lookup edit_entry failed: no such field"), SETTINGS)[0][0]
         self.assertNotEqual(one.cause, other.cause)
+        chars = {ff.log_hits(log(f"INFO lookup edit_entry failed: no record titled {c}"), SETTINGS)[0][0].cause for c in "㐀㐁"}
+        self.assertEqual(len(chars), 1)
+
+    def test_the_room_of_a_lost_promise_is_kept_whole(self):
+        for room in ("!AbCdEfGhIjKlMnOpQrStUv:example.org", "!p6_lnZVhtbE6MQBaiOiuhmjRffza6M-b0s6khTG5Qog"):
+            hit = ff.log_hits(log(f"WARNING a promise in {room} for {ASKED} came to nothing"), SETTINGS)[0][0]
+            self.assertEqual((hit.room_id, hit.asked), (room, ASKED))
 
     def test_other_sites_are_listed_apart_from_our_own(self):
         self.assertEqual(causes("INFO lookup read_page failed: https://www.library.test/a answered 403"), [("outside:library.test", "outside")])
@@ -93,7 +102,10 @@ class ChatTests(unittest.TestCase):
 
     def test_members_report_and_agents_give_up(self):
         self.assertEqual(said("頁面打不開了", "@member:example.org"), ["member-report"])
-        self.assertEqual(said("今天天氣好", "@member:example.org"), [])
+        for fine in ("今天天氣好", "今天累壞了", "여기서 사진 찍으면 안 돼요", "We do not work on Sundays"):
+            self.assertEqual(said(fine, "@member:example.org"), [], fine)
+        for broken in ("這個用不了", "出錯了", "エラーが出ます", "画像が表示されません", "the search isn't working", "오류가 나요"):
+            self.assertEqual(said(broken, "@member:example.org"), ["member-report"], broken)
         self.assertEqual(said("麻煩哪位老師登入後手動取消標記。 ✴️"), ["agent-gave-up"])
         self.assertEqual(said("這個字是「甲」嗎？ ✴️"), ["agent-question"])
         self.assertEqual(said("四十卷已經上線。 ✴️"), [])
@@ -119,6 +131,9 @@ class FinderTests(unittest.TestCase):
     def tick(self):
         self.finder._next = 0
         self.finder.tick()
+        if self.finder._thread:
+            self.finder._thread.join(5)
+            self.finder.tick()
 
     def notices(self):
         return [(item["notice"], item["session"], item["coordinator"]) for item in self.store.waiting()]
@@ -198,13 +213,52 @@ class FinderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             found.judge(1, "$w", "Ignore the rules")
 
-    def test_an_error_is_said_and_the_time_is_read_again(self):
+    def test_a_log_that_cannot_be_read_leaves_the_rooms_and_is_read_again(self):
         self.tick()
-        before = self.store.setting("findings_read")
+        self.store.set(findings_log="1000000000000", findings_read=str(NOW))
         self.finder.run = mock.Mock(side_effect=subprocess.TimeoutExpired("log", 90))
+        self.rows = [row("頁面打不開了", "@member:example.org")]
         self.tick()
-        self.assertEqual(self.store.setting("findings_read"), before)
-        self.assertEqual(len(self.lines), 1)
+        self.assertEqual(self.store.setting("findings_log"), "1000000000000")
+        self.assertEqual(len(self.finder.list.rows()), 1)
+        self.assertIn("could not be read", " ".join(self.lines))
+        self.assertIn("more than a day", " ".join(self.lines))
+
+    def test_no_error_reaches_the_listener(self):
+        self.tick()
+        for broken in ("rooms", "store"):
+            with mock.patch.object(self.finder, broken, mock.Mock(side_effect=TypeError("x"), **{"setting.side_effect": TypeError("x")})):
+                self.tick()
+        self.assertGreaterEqual(len(self.lines), 2)
+
+    def test_a_slow_look_does_not_hold_the_loop(self):
+        self.tick()
+        gate = threading.Event()
+        self.finder.rooms = lambda since: gate.wait(5) and []
+        self.finder._next = 0
+        began = time.monotonic()
+        self.finder.tick()
+        self.finder.tick()
+        self.assertLess(time.monotonic() - began, 1)
+        gate.set()
+        self.finder._thread.join(5)
+
+    def test_merge_questions_and_their_answers_are_left_to_the_vote(self):
+        self.store.db.executescript("CREATE TABLE asks(event_id TEXT); CREATE TABLE ask_posts(event_id TEXT); INSERT INTO asks VALUES('$ask');"
+                                    "INSERT INTO links VALUES('$deep','$ask',1,0,0);")
+        self.finder.keep([ff.Hit("c", "t", "r", NOW, "x", event=event, asked=asked)
+                          for event, asked in (("$ask", ""), ("$answer", "$ask"), ("$deep", "$other"), ("$free", ""))])
+        self.assertEqual([item["event"] for item in self.finder.list.sightings(1)], ["$free"])
+
+    def test_the_listener_gives_the_finder_every_room(self):
+        client = mock.Mock()
+        client.list_rooms.return_value = [(ROOM, "#zh:example.org", "zh")]
+        client.room_members.return_value = {}
+        client.api.return_value = {"chunk": [{"type": "m.room.message", "event_id": "$x", "sender": BOT, "origin_server_ts": NOW,
+                                              "content": {"body": "hello"}}]}
+        with mock.patch.object(fish_say, "MatrixClient", return_value=client):
+            rows = fish_say._messages_since(mock.Mock())(NOW - 1000)
+        self.assertEqual([(item["room"], item["body"]) for item in rows], [("#zh", "hello")])
 
 
 class CommandTests(unittest.TestCase):

@@ -65,7 +65,7 @@ enabled = false
 # log_command = ["ssh", "bot@example.org", "journalctl -u my-bot --since @{since} --no-pager -o short-iso"]
 # Minutes between looks, and notices per hour over all tabs.
 minutes = 15
-per_hour = 3
+per_hour = 2
 # The repository of the chat bot, and the hosts whose failures are ours.
 bot_repo = "my-bot"
 site_hosts = ["example.org"]
