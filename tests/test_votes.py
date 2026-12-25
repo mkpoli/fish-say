@@ -521,6 +521,32 @@ class Commands(Base):
             self.ask()
         self.assertEqual(self.posts, [])
 
+    def test_the_whole_way_to_the_room_as_a_reply(self):
+        sent = []
+
+        def api(method, path, body=None, *, allow_error=False):
+            if method == "PUT":
+                sent.append(body)
+                return {"event_id": f"$real{len(sent)}"}
+            return {"sender": BOT, "content": {"body": "old question"}}
+        self.client.api = api
+        self.client.upload_media = lambda path: ("mxc://example.org/x", "image/png", 8, None)
+        self.client.room_members = lambda room: {MEMBER: "NGWU YOH"}
+        cfg = fish_say.Config(homeserver="https://matrix.example.org", token="x", bot_user_id=BOT, check_member_asks=True,
+                              enforce_chinese_reply_courtesy=True, model_emoji_enabled=False)
+        args = argparse.Namespace(room="zh", pr=f"{REPO}#8", image=str(self.image), link=None, lang=None, notify_tab=None, to="NGWU YOH",
+                                  reply_to="$old", dry_run=False, text=["謝謝您的指正，已經上線了。樂譜頁新增五個字。"])
+        with (mock.patch.object(fish_say, "MatrixClient", return_value=self.client),
+              mock.patch.object(fr, "Store", lambda path: self.store)):
+            self.run_as(SESSION, fish_say.cmd_ask_merge, args, cfg)
+        question, picture = sent
+        self.assertEqual(question["m.relates_to"], {"m.in_reply_to": {"event_id": "$old"}})
+        self.assertEqual(question["m.mentions"], {"user_ids": [MEMBER]})
+        self.assertTrue(question["body"].startswith("【要不要上線？】@NGWU YOH老師，謝謝您"))
+        self.assertEqual((picture["msgtype"], question[fr.RELAY_KEY]), ("m.image", True))
+        self.hear(message("$x", "可以", to="$real1"), reaction("$y", "👎", to="$real2", sender=SECOND))
+        self.assertEqual([v["value"] for v in self.votes.votes(2)], ["yes", "no"])
+
     def test_a_question_that_could_not_be_posted_leaves_no_trace(self):
         def post(*_):
             sys_exit = SystemExit("refused")
