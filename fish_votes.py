@@ -515,15 +515,30 @@ class Votes:
 
     def replay(self) -> None:
         """Hear the kept events whose question or answer is known by now. Runs before a sync is recorded as read."""
-        kept = []
-        for early in list(self._early):
-            marks = ",".join("?" * len(early[1]))
-            if self.db.execute(f"SELECT 1 FROM ask_posts WHERE event_id IN ({marks}) UNION SELECT 1 FROM votes "
-                               f"WHERE event_id IN ({marks})", (*early[1], *early[1])).fetchone():
-                self.hear(*early[2:])
-            elif fr.now_ms() - early[0] < 600_000:
-                kept.append(early)
-        self._early = kept
+        again = True
+        while again:
+            again, pending = False, self._early
+            self._early = []
+            try:
+                for early in pending:
+                    marks = ",".join("?" * len(early[1]))
+                    if self.db.execute(f"SELECT 1 FROM ask_posts WHERE event_id IN ({marks}) UNION SELECT 1 FROM votes "
+                                       f"WHERE event_id IN ({marks})", (*early[1], *early[1])).fetchone():
+                        held = len(self._early)
+                        try:
+                            self.hear(*early[2:])
+                        except (KeyError, TypeError, ValueError, AttributeError) as error:
+                            self.say(f"skipped an event: {type(error).__name__}")
+                        if len(self._early) == held:
+                            # An answer now known may be what a kept edit or removal waits for.
+                            again = True
+                            continue
+                        del self._early[held:]
+                    if fr.now_ms() - early[0] < 600_000:
+                        self._early.append(early)
+            except sqlite3.Error:
+                self._early = pending
+                raise
 
     def _edited(self, sender: str, target: str, content: Mapping[str, Any]) -> str:
         vote = self.db.execute("SELECT * FROM votes WHERE event_id=? AND account=?", (target, sender)).fetchone()
@@ -536,7 +551,7 @@ class Votes:
         if value == "yes" and not vote["may_agree"]:
             value = "unclear"
         text = fr.clean_text(fr.split_quote(body)[1])
-        if value != vote["value"] or (value != "yes" and text != vote["text"]):
+        if value != vote["value"] or value != "yes":
             with self.db:
                 # A rewritten objection stands again after the coordinator overruled the earlier wording.
                 self.db.execute("UPDATE votes SET value=?, text=?, ts=?, removed=CASE removed WHEN 2 THEN 0 ELSE removed END "
@@ -863,8 +878,8 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
             raise VoteError("the link does not open for members; leave it out or give a page that does")
         requester = _requester(votes, args.requested_by) if args.requested_by else ""
         codes = [part.strip().lstrip("#").split(":", 1)[0].casefold() for part in (args.room, alias)]
-        code = next((part for part in codes if part in ("zh", *LANGUAGES)), "")
-        lang = "multi" if multi else args.lang or {"zh": "zh-Hant"}.get(code, code)
+        known = {"zh": "zh-Hant", **{language.casefold(): language for language in LANGUAGES}}
+        lang = "multi" if multi else args.lang or next((known[part] for part in codes if part in known), "")
         if not lang:
             raise VoteError("name the person's language with --lang")
         said = texts if multi else (_TO[lang].format(args.to) if args.to else "") + text

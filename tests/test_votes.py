@@ -302,6 +302,18 @@ class Hearing(Base):
         self.votes.replay()
         self.assertEqual({who: entry[0] for who, entry in self.votes.standing(2).items()}, {MEMBER: "no", SECOND: "no"})
 
+    def test_a_removal_kept_before_its_answer_still_applies(self):
+        self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=8, head=HEAD, base="main", diff="d", text="x",
+                           lang="zh-Hant", requester="", session=SESSION, tab="", pane="w1:p1", asked=self.now)
+        in_thread = message("$t", "不要", to="$known", sender=SECOND)
+        in_thread["content"]["m.relates_to"].update(rel_type="m.thread", event_id="$late")
+        self.hear(reaction("$known", "👍"), removal("$c", sender=OWNER), reaction("$c", "👍", to="$late", sender=OWNER), in_thread)
+        self.votes.replay()
+        self.votes.posted(2, "$late")
+        self.votes.replay()
+        self.assertEqual({who: entry[0] for who, entry in self.votes.standing(2).items()}, {SECOND: "no"})
+        self.assertEqual(self.votes._early, [])
+
     def test_misshapen_relations_are_survived(self):
         for relates in ({"m.in_reply_to": "bad"}, {"rel_type": "m.annotation", "event_id": ["x"]}, "x", {"rel_type": 3}):
             event = message("$z", "不要")
