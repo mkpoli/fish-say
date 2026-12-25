@@ -26,7 +26,8 @@ class TestMemberAsks(unittest.TestCase):
         self.assertEqual(kinds("We cannot change this crop."), ["cannot"])
 
     def test_questions(self) -> None:
-        for text in ("這樣對嗎？有錯請說", "左邊這個偏旁您看是什麼呢？", "Is this one right?", "想请您帮忙核对这批标字。"):
+        for text in ("這樣對嗎？有錯請說", "左邊這個偏旁您看是什麼呢？", "Is this one right?", "想请您帮忙核对这批标字。",
+                     "這個偏旁是「月」還是「舟」？謝謝。", "左の偏はどちらでしょうか。", "請看這兩個標字對不對："):
             self.assertEqual(kinds(text), ["question"], text)
 
     def test_announcements_pass(self) -> None:
@@ -38,6 +39,13 @@ class TestMemberAsks(unittest.TestCase):
             "Each issue card's ? help popover explains the types. https://example.org/a?b=c",
             "在探索往下翻、工具栏看不到时，「选择」按钮会停在右下角。",
             "The old page could not load; it now opens.",
+            "請登入後即可在「我的收藏」看到新篩選。",
+            "各エラー種別の？ヘルプに説明を追加しました。",
+            "Please log in again after today's update.",
+            "更新後は再度ログインしてください。",
+            "업데이트 후 다시 로그인해 주세요.",
+            "修正了目前手機上無法捲動的問題。",
+            "已修好：工具列看不到時，「選擇」按鈕會停在右下角。",
         ):
             self.assertEqual(kinds(text), [], text)
 
@@ -59,6 +67,19 @@ class TestCropPlaces(unittest.TestCase):
                 "- 96\n"
                 "  - 改併五音類聚四聲篇海卷七 · 第300頁 aq500000 · 釋文：毛可為筆 · https://example.org/pages/p:299\n")
         self.assertEqual(fish_say.unlocated_crops(text), [])
+
+    def test_everyday_words_name_no_place(self) -> None:
+        self.assertEqual(fish_say.unlocated_crops("請看這卷書影，紅框裡的字頭跟頁面上一行的不同（img12345），您看對嗎？ https://example.org/crop.png"),
+                         ["the crop: book, 卷, page, line"])
+
+    def test_every_kind_of_list_is_split(self) -> None:
+        text = "《篇海》卷三，請看標字對嗎？\n{} 第12頁第3行 https://example.org/a\n{} 右邊那個"
+        for marks in (("（1）", "（2）"), ("(1)", "(2)"), ("①", "②"), ("* 1.", "* 2."), ("A.", "B.")):
+            self.assertEqual([m.split(": ")[1] for m in fish_say.unlocated_crops(text.format(*marks))], ["page, line, link"], marks)
+
+    def test_a_bare_number_starts_an_item(self) -> None:
+        text = "請看標字：\n- 88: 免\n  - 篇海卷六 第2頁 第5行 https://example.org/a\n- 96\n  - 出處待查"
+        self.assertEqual(fish_say.unlocated_crops(text), ["- 96: book, 卷, page, line, link"])
 
     def test_a_link_does_not_name_the_page(self) -> None:
         self.assertEqual(fish_say.unlocated_crops("這個字頭對嗎？ https://example.org/page/aq500000/vol/line"),

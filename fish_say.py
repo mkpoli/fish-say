@@ -543,28 +543,39 @@ _HANDOVER_RE = re.compile(
     r"\b(?:log(?:ging)? ?in|sign(?:ing)? ?in|by hand|manually|clear the flag)\b",
     re.IGNORECASE,
 )
+# Signing in to use a feature, or once more after an update, is no work handed over.
+_SIGN_IN_AGAIN_RE = re.compile(
+    r"(?:重新|再次|再度)(?:登入|登錄|登录)|(?:登入|登錄|登录)(?:後|后|以後|以后)?(?:即可|就能|就可以|便可)"
+    r"|(?:再度|もう一度)ログイン|다시 ?로그인|\b(?:log|sign) ?in again\b",
+    re.IGNORECASE,
+)
 _CANNOT_RE = re.compile(
-    r"(?:我們|我们|我這邊|我这边|本鯨|本鲸|程式|程序|工具(?![欄栏])|目前|暫時|暂时)[^。！？!?\n]{0,12}"
-    r"(?:[改加動动刪删寫写存讀读打看辦办做]不(?:了|到|開|开|進|进|動|动)|無法|无法|沒辦法|没办法)"
+    r"(?:我們|我们|我這邊|我这边|本鯨|本鲸|程式|程序|工具(?![欄栏列條条])|目前|暫時|暂时)[^。！？!?\n]{0,12}"
+    r"(?:[改加動动刪删寫写存讀读打看辦办做]不(?:了|到|開|开|進|进|動|动)|無法|无法|沒辦法|没办法)(?![^。！？!?\n]{0,16}的?(?:問題|问题|錯誤|错误))"
     r"|(?:こちら|私たち|現在)[^。！？!?\n]{0,24}(?:できません|開けません)"
     r"|(?:저희|現在|현재)[^.!?\n]{0,24}(?:할 수 없|못 ?합니다)"
     r"|\b(?:we|I|the publisher|the tool) (?:can(?:'|’)?t|cannot|(?:are|am|is) unable|ha(?:ve|s) no way)\b",
     re.IGNORECASE,
 )
 _QUESTION_RE = re.compile(
-    r"[嗎吗呢][？?]|(?<![「『（(\"'\s])[？?](?=\s|$)"
+    r"[嗎吗呢][？?]|(?<![「『（(\"'\s])(?:？(?![」』）)\"']|ヘルプ|アイコン|マーク)|\?(?=\s|$))|(?:でしょう|です|ます)か[。\s]"
+    r"|(?:對不對|对不对|是不是|好不好|可不可以)[：:。\s]*$"
     r"|(?:請|请)(?:您|各位|大家|老師|老师)?[^。！？!?\n]{0,6}(?:核對|核对|確認一下|确认一下|看看|認一|认一)",
 )
 _CROP_WORD_RE = re.compile(
     r"標字|标字|字頭|字头|切圖|切图|裁切|切框|切字|紅框|红框|書影|书影|切り抜き|\bcrops?\b", re.IGNORECASE
 )
-_ITEM_RE = re.compile(r"(?m)^[ \t・•\-]*(?:[A-Z]|\d{1,3}|[①-⑳])[ \t]*(?:[.．、:：)）]|號|号)")
+_ITEM_RE = re.compile(
+    r"(?m)^[ \t・•*\-]*(?:(?:[A-Z]|\d{1,4}|[①-⑳])[ \t]*(?:[.．、:：)）]|號|号)|[（(](?:[A-Z]|\d{1,3})[)）]|[①-⑳])"
+    r"|(?m:^[ \t]*[・•*\-][ \t]*\d{1,4}[ \t]*$)"
+)
+_COUNT = r"[\d〇零一二三四五六七八九十百千]+"
 _PLACE_PARTS = (
-    ("book", re.compile(r"[《『][^》』\n]+[》』]|[\u3400-\u9fff]{2,}[卷冊册]")),
-    ("卷", re.compile(r"卷|冊|册|\b(?:juan|vol(?:ume)?)\b", re.IGNORECASE)),
-    ("page", re.compile(r"[頁页葉叶]|\b(?:page|pp?\.|folio)", re.IGNORECASE)),
+    ("book", re.compile(r"[《『][^》』\n]+[》』]|[\u3400-\u9fff]{2,}(?<![這这那哪本每各該该整一])[卷冊册]")),
+    ("卷", re.compile(rf"[卷冊册]\s*(?:{_COUNT}|[上中下首末])|{_COUNT}\s*[卷冊册]|不分卷|\b(?:juan|vol(?:ume)?)\b\.?\s*\w", re.IGNORECASE)),
+    ("page", re.compile(rf"{_COUNT}\s*[頁页葉叶]|[頁页葉叶]\s*\d|\b(?:pages?|pp?\.|folio|f\.)\s*\d", re.IGNORECASE)),
     # A crop's id finds the character as well as its line does.
-    ("line", re.compile(r"行|\b(?:line|column)\b|\b[a-z]{1,4}\d{4,}\b", re.IGNORECASE)),
+    ("line", re.compile(rf"第\s*{_COUNT}\s*[行列]|\d\s*行|\b(?:line|column)\s*\d|\b(?!img|dsc)[a-z]{{1,4}}\d{{4,}}\b", re.IGNORECASE)),
     ("link", re.compile(r"https?://")),
 )
 
@@ -572,12 +583,14 @@ _PLACE_PARTS = (
 def find_member_asks(text: str) -> list[tuple[str, str]]:
     """Return (kind, matched text) for what a post asks of chat members or says cannot be done."""
     cleaned = _URL_RE.sub(" ", text)
+    asked = _SIGN_IN_AGAIN_RE.sub(" ", cleaned)
     found = []
     for kind, pattern in (("handover", _HANDOVER_RE), ("cannot", _CANNOT_RE), ("question", _QUESTION_RE)):
-        match = pattern.search(cleaned)
+        source = asked if kind == "handover" else cleaned
+        match = pattern.search(source)
         if match:
             start = max(0, match.start() - 12) if kind == "question" else match.start()
-            found.append((kind, " ".join(cleaned[start : match.end()].split())))
+            found.append((kind, " ".join(source[start : match.end()].split())))
     return found
 
 
