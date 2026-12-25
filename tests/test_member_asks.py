@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import tempfile
@@ -113,6 +114,17 @@ class TestSend(unittest.TestCase):
         self.assertIn("not sent", self.send("--force", "請哪位登入後幫忙補上釋文"))
         self.assertIn("not sent", self.send("--checked", " ", "這樣對嗎？"))
         self.assertEqual(self.send("--checked", "two models disagree on the left part", "這樣對嗎？"), "sent")
+
+    def test_a_post_from_another_command_is_not_held(self) -> None:
+        client = mock.Mock()
+        client.resolve_room.return_value = "!r:example.org"
+        cfg = fish_say.Config(homeserver="https://matrix.example.org", token="x", check_member_asks=True, model_emoji_enabled=False)
+        args = argparse.Namespace(room="zh", message=["下面這個更新可以上線嗎？"], image=None, reply_to=None, mention=None, model=None,
+                                  no_model_emoji=False, dry_run=True, allow_cantonese=False, allow_yuxi=False, allow_terms=False,
+                                  single_lang=True, force=False)
+        with (mock.patch.object(fish_say, "MatrixClient", return_value=client), contextlib.redirect_stdout(io.StringIO()) as out):
+            fish_say.cmd_send(args, cfg)
+        self.assertIn("可以上線嗎", out.getvalue())
 
     def test_checked_does_not_excuse_a_missing_place(self) -> None:
         ask = ("--checked", "two models disagree", "--image", "IMAGE")

@@ -572,7 +572,7 @@ _ITEM_RE = re.compile(
 )
 _COUNT = r"[\d〇零一二三四五六七八九十百千]+"
 _PLACE_PARTS = (
-    ("book", re.compile(r"[《『][^》』\n]+[》』]|[\u3400-\u9fff]{2,}(?<![這这那哪本每各該该整一])[卷冊册]")),
+    ("book", re.compile(r"[《『“][^》』”\n]+[》』”]|[\u3400-\u9fff]{2,}(?<![這这那哪本每各該该整一])[卷冊册]")),
     ("卷", re.compile(rf"[卷冊册]\s*(?:{_COUNT}|[上中下首末])|{_COUNT}\s*[卷冊册]|不分卷|\b(?:juan|vol(?:ume)?)\b\.?\s*\w", re.IGNORECASE)),
     ("page", re.compile(rf"{_COUNT}\s*[頁页葉叶]|[頁页葉叶]\s*\d|\b(?:pages?|pp?\.|folio|f\.)\s*\d", re.IGNORECASE)),
     # A crop's id finds the character as well as its line does.
@@ -1101,7 +1101,9 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
                     "include Chinese, English, Japanese, and Korean, or pass --single-lang"
                 )
 
-    if cfg.check_member_asks and body and not (args.checked or "").strip():
+    # A post written by another command, such as a merge question, has no --checked and is not held.
+    guarded = cfg.check_member_asks and body and hasattr(args, "checked")
+    if guarded and not (args.checked or "").strip():
         asks = find_member_asks(body)
         if asks:
             detail = "; ".join(f"{kind}: {found!r}" for kind, found in asks)
@@ -1111,7 +1113,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
                 "if it refuses. Before a question, let two other models answer it and check each other. Then post what "
                 'was done, or pass --checked "what was tried and what stays open"'
             )
-    if (cfg.check_member_asks and body and image_paths and not args.no_location
+    if (guarded and image_paths and not args.no_location
             and any(kind == "question" for kind, _ in find_member_asks(body))):
         unlocated = unlocated_crops(body)
         if unlocated:
