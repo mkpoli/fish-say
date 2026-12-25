@@ -139,6 +139,21 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+class SchemaError(ValueError):
+    """The record file was made by another version of this program."""
+
+
+def make_tables(db: sqlite3.Connection, script: str) -> None:
+    """Create the tables a script names, and refuse a file whose tables lack one of its columns."""
+    db.executescript(script)
+    with contextlib.closing(sqlite3.connect(":memory:")) as fresh:
+        fresh.executescript(script)
+        for (table,) in fresh.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall():
+            wanted, have = ({row[1] for row in base.execute(f"PRAGMA table_info({table})")} for base in (fresh, db))
+            if wanted - have:
+                raise SchemaError(f"the record file is from another version: table {table} lacks {', '.join(sorted(wanted - have))}")
+
+
 class Store:
     """Posts, the messages in their threads, and the answers waiting for a tab.
 
@@ -154,7 +169,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         if path != ":memory:":
             self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript("""
+        make_tables(self.db, """
             CREATE TABLE IF NOT EXISTS posts(
                 event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, room TEXT NOT NULL, ts INTEGER NOT NULL,
                 pane TEXT NOT NULL, session TEXT NOT NULL, tab TEXT NOT NULL, topic TEXT NOT NULL,

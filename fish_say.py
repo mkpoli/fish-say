@@ -1384,7 +1384,12 @@ def main(argv: list[str] | None = None) -> None:
     else:
         args = p.parse_args(raw_argv)
     cfg = load_config(Path(config_override).expanduser() if config_override else None)
-    args.func(args, cfg)
+    try:
+        args.func(args, cfg)
+    except fish_replies.SchemaError as error:
+        # The service is set not to restart after this status.
+        print(error, file=sys.stderr)
+        sys.exit(78)
 
 
 if __name__ == "__main__":
