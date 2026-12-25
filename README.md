@@ -42,6 +42,10 @@ fish-say send general --reply-to '$EVENT_ID' \
   --image shot1.png --image shot2.png \
   "Deployed!"
 
+# Keep the source of every item on a review sheet with the picture, from the list the sheet was drawn from:
+# [{"n": "88", "places": [{"page": "book:222", "line": 15, "nth": 2, "id": "crop id", "reading": "…", "gloss": "…"}]}]
+fish-say send general --image sheet-1.png --places items.json "Which of these is right?"
+
 # Override or suppress the detected model emoji
 fish-say send general --model claude "Hello"
 fish-say send general --no-model-emoji "Hello"

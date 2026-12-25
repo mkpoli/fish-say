@@ -1114,6 +1114,37 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Config) -> None:
     fish_votes.cmd_ask_merge(args, cfg, client, post)
 
 
+PLACES_KEY = "io.github.mkpoli.fish_say.places"
+PLACE_FIELDS = ("page", "line", "nth", "id", "reading", "gloss")
+MAX_PLACE_ITEMS = 64
+MAX_PLACES_BYTES = 40_000  # a Matrix event may hold 64 KiB
+
+
+def read_places(path: Path) -> list[dict]:
+    """The sources of a picture's items, from the list the review sheet was drawn from, with only what says where
+    each character stands. Raises ValueError when a reader could not be told the place of an item."""
+    try:
+        listed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{path}: {error}") from None
+    if not isinstance(listed, list) or not listed:
+        raise ValueError(f"{path}: expected a list of items")
+    if len(listed) > MAX_PLACE_ITEMS:
+        raise ValueError(f"{path}: {len(listed)} items; at most {MAX_PLACE_ITEMS} fit in one post, so send the sheets separately")
+    items = []
+    for item in listed:
+        places = item.get("places") if isinstance(item, dict) else None
+        if not isinstance(places, list) or not places or item.get("n") is None:
+            raise ValueError(f"{path}: every item needs its label `n` and its `places`")
+        kept = [{key: place[key] for key in PLACE_FIELDS if place.get(key)} if isinstance(place, dict) else {} for place in places]
+        if not all(place.get("page") or place.get("id") for place in kept):
+            raise ValueError(f"{path}: item {item['n']} has a place with neither a page nor a crop id")
+        items.append({"n": str(item["n"]), "places": kept})
+    if len(json.dumps(items, ensure_ascii=False).encode()) > MAX_PLACES_BYTES:
+        raise ValueError(f"{path}: too long for one post; send the sheets separately")
+    return items
+
+
 def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None = None,
              sent: Callable[[str], None] | None = None) -> None:
     client = client or MatrixClient(cfg)
@@ -1125,6 +1156,14 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
     image_paths = [Path(p).expanduser() for p in (args.image or [])]
     if not body and not image_paths:
         sys.exit("empty message")
+    places: list[dict] = []
+    if getattr(args, "places", None):
+        if not image_paths:
+            sys.exit("--places describes a picture; pass it with --image")
+        try:
+            places = read_places(Path(args.places).expanduser())
+        except ValueError as error:
+            sys.exit(str(error))
 
     if body and not args.force:
         whale_count = find_repeated_persona_emoji(body)
@@ -1265,6 +1304,8 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
             "url": uri,
             "info": info,
         }
+        if places:
+            img_payload[PLACES_KEY] = places
         if relates and not body and idx == 0:
             img_payload["m.relates_to"] = relates
         payloads.append(img_payload)
@@ -1346,6 +1387,8 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--reply-to", help="Matrix event ID ($...) to reply to (auto-populates m.mentions)")
     p_send.add_argument("--mention", action="append", help="User display name or Matrix ID to include in m.mentions (repeatable)")
     p_send.add_argument("--image", action="append", help="Path to an image file to upload and send as m.image (repeatable)")
+    p_send.add_argument("--places", metavar="ITEMS_JSON", help="The items of the picture with their page, line, crop id, 反切 and 釋文, "
+                        "kept in the post so that the bot can say where an item comes from")
     p_send.add_argument("--model", help="Override detected caller model for emoji tag (e.g. deepseek, gemini, gpt, claude, or 'none')")
     p_send.add_argument("--no-model-emoji", action="store_true", help="Do not append a model emoji tag")
     p_send.add_argument("--dry-run", action="store_true", help="Resolve room and print payload without sending")
