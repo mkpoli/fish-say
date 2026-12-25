@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import state_folder  # noqa: F401
 import fish_replies as fr
 import fish_say
 

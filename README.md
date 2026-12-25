@@ -77,6 +77,28 @@ systemctl --user daemon-reload
 systemctl --user enable --now fish-say-replies
 ```
 
+## Asking members about a merge
+
+`fish-say ask-merge` posts one question with a picture, and the listener counts the answers. It needs a running listener with receipts on and a settings file, see [votes.example.toml](votes.example.toml).
+
+```sh
+fish-say ask-merge zh owner/site#12 --image before-after.png "What changes for a reader, in plain words"
+fish-say asks                # open questions; `asks 3` shows one with its answers
+fish-say merge-check 3       # right before the merge: repeats every condition and names the commit
+fish-say settle 3 yes        # coordinator tab only: what the vote could not settle
+fish-say votes stop          # stops the whole thing; `votes start` resumes
+```
+
+- **Language:** the room's own. A room without one language takes four quoted sentences, in Chinese, Korean, Japanese and English. `--to NAME --lang ja` addresses one member in one language.
+- **What counts:** a reply or a 👍 / 👎 reaction to the question or its picture, by account. Fixed phrases are read as yes, no or yes with a change; anything else is unclear and is asked about once. No language model takes part.
+- **Yes:** one member who has been in the rooms for 30 days (`yes_needed`, `active_days`), with no open objection, half an hour after the first yes. An objection stays until its writer takes it back. An owner's answer decides at once.
+- **The version:** the vote belongs to the commit shown. Merging the main branch keeps it; any other commit needs a new question.
+- **The pull request:** open, from the same repository, without conflicts, checks passed, review comments resolved, and reviewed by another account or by an author's comment such as `Independent review: Gemini, commit 1a2b3c4d, findings fixed`.
+- **Outside a vote:** repositories not listed, and paths about sign-in, permissions, secrets, billing, licences, migrations, deployment settings, CI or the chat bots.
+- **Silence:** one reminder after a day, then the coordinator tab.
+
+Decisions are logged in `~/.local/state/fish-say/votes.jsonl`.
+
 ## Testing
 
 ```sh

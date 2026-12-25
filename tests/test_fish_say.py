@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import state_folder  # noqa: F401
+
 import fish_say
 
 
