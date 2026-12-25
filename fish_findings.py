@@ -229,13 +229,22 @@ _NO_TOOL_RE = re.compile(
     r"(?:本[鯨鲸]|我)[^，,。；;！？\n]{0,14}(?:[改加動动刪删]不(?:了|到|動|动)|[沒没](?:辦法|办法|工具|權限|权限)|做不到)"
     r"|(?:こちら|私)[^。！？\n]{0,16}(?:変更|修正|編集|追加)(?:は)?できません|(?:저는|제가|직접)[^.!?\n]{0,16}(?:수정|변경|추가)할 수 없"
     r"|\bI (?:can(?:'|’)?t|cannot) (?:change|edit|add|delete|fix)\b")
+# A page, scan or picture the bot was given and could not read. An agent with a browser or a reader often can.
+_CANNOT_READ_RE = re.compile(
+    r"[沒没]有文字[層层][^。！？\n]{0,40}(?:不敢|只能|[認认]不)|(?:眼力|[視视]力|目力|眼睛|眼神)[^。！？\n]{0,24}(?:[認认]不(?:了|出)|不敢[^。！？\n]{0,8}猜)"
+    r"|(?:[連链][結结接]|[網网][頁页站址]|知乎|[這这][篇份][^。！？\n]{0,12})[^。！？\n]{0,24}(?:[開开]不了|[點点打]不[開开]|40[136]|[沒没]能[讀读])"
+    r"|(?:[圖图]像|[圖图]片?)[^，,。；;！？\n]{0,4}[沒没][顯显]示")
+# An answer that turned out wrong, in the words of whoever corrects it.
+_CORRECTED_RE = re.compile(
+    r"(?:大肥[魚鱼]|本[鯨鲸]|[剛刚]才|前面)(?:(?![沒没][說说答看搞]|不敢)[^。！？\n]){0,16}?(?:[誤误][報报]|[說说答看搞][錯错岔]|看漏|瞎[寫写編编說说])|[說说答]反了")
+_WRONG_RE = re.compile(r"幻[覺觉]|[開开]什[麼么]玩笑|(?:又|在)[亂乱胡瞎][說说編编扯]|明明(?:就)?(?:有|是)[^。！？\n]{0,20}$|[說说答][錯错]了[吧啊呀]?$")
 _NO_PICTURE_RE = re.compile(
     r"(?:看不到|看不見|看不见|[顯显]示不出|[顯显]示成|打不[開开])(?:[您你][剛刚]?[發发貼贴傳传]的?|[這这那])[^，,。；;！？\n]{0,8}(?:[圖图]|画面|畫面)|image not shown"
     r"|[圖图][^，,。；;！？\n]{0,4}(?:本[鯨鲸魚鱼]|我|[這这][邊边輪轮])[^，,。；;！？\n]{0,8}(?:看不到|看不見|看不见|[顯显]示不出|[顯显]示成)"
     r"|[圖图]片?[^，,。；;！？\n]{0,4}未(?:[顯显]示|加[載载])")
 _BROKEN_RE = re.compile(
     r"打不[開开]|用不了|(?<![累嚇吓餓饿笑樂乐忙急氣气高弄])[壞坏]了|[報报出][錯错]了?|有\s?bug|就是bug|bug[。！!]|(?:加[載载]|[顯显]示)不(?:出|了)|[沒没]反[應应]"
-    r"|超[時时](?!的?(?:限制|[閾阈]值|[時时][間间]|[設设]))|(?:又|[你您][還还]?)[沒没]有?(?:回|看到|[寫写補补掛挂改記记存](?![错錯在]))|咋又|\bbroken\b|\b(?:is|are|does)(?:n't| not) (?:work(?:ing)?|load(?:ing)?)\b|エラー|動かない|開けない|作動しない|表示され(?:ない|ません)|오류|안 ?(?:열려|열립|보여|보입|떠요|뜹)",
+    r"|超[時时](?!的?(?:限制|[閾阈]值|[時时][間间]|[設设]))|(?:又|[你您][還还]?)[沒没]有?(?:回|看到|[寫写補补掛挂改記记存](?![错錯在]))|咋又|\bbroken\b|\b(?:is|are|does)(?:n't| not) (?:work(?:ing)?|load(?:ing)?)\b|エラー|動かない|開けない|作動しない|不理(?:我|人)|表示され(?:ない|ません)|오류|안 ?(?:열려|열립|보여|보입|떠요|뜹)",
     re.IGNORECASE)
 _AGENT_GAVE_UP_RE = re.compile(
     r"(?:請|请|麻煩|麻烦|哪位)[^。！？\n]{0,16}(?:登入|登錄|登录|手動|手动)"
@@ -296,6 +305,7 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
     is left out, since what was saved is unknown. Rows need ts_ms, room, room_id, event_id, sender, body and reply_to."""
     hits: list[Hit] = []
     skip = set(ignored)
+    by = {row["event_id"]: row["sender"] for row in rows}
     for row in sorted(rows, key=lambda row: row["ts_ms"]):
         quoted, body = fr.split_quote(str(row["body"]))
         if row["sender"] in skip or not body or _bridge_echo(body):
@@ -308,7 +318,12 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
                 key = hashlib.sha256(str(row["event_id"]).encode()).hexdigest()[:8]
                 hits.append(Hit(f"member-report:{key}", "A member says something does not work", repo,
                                 **{**place, "asked": row["event_id"]}))
+            elif _WRONG_RE.search(body) and len(body) < 120 and (
+                    by.get(row.get("reply_to") or "") == bot_id or re.search(r"[魚鱼鯨鲸]", body)):
+                hits.append(Hit("wrong-answer", "The bot gave a wrong answer, by the words of a member or its own correction", settings.bot_repo, **place))
             continue
+        if _CORRECTED_RE.search(body):
+            hits.append(Hit("wrong-answer", "The bot gave a wrong answer, by the words of a member or its own correction", settings.bot_repo, **place))
         if body.rstrip().rstrip("\ufe0f").endswith(settings.marks or "\0"):
             if _QUESTION_RE.search(re.sub(r"https?://\S+", " ", body)):
                 # Whether our own data or a second model had the answer takes reading, so these are one entry.
@@ -328,6 +343,8 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
                             **{**place, "words": False}))
         if _NO_PICTURE_RE.search(body):
             hits.append(Hit("no-picture", "The bot cannot see a picture a member posted", settings.bot_repo, need=2, **place))
+        elif _CANNOT_READ_RE.search(body):
+            hits.append(Hit("cannot-read", "The bot cannot open or read what a member gave it", settings.bot_repo, need=2, **place))
         elif _NO_TOOL_RE.search(body):
             hits.append(Hit(f"no-tool:{repo}", f"The bot has no way to change something in {repo or 'its project'}",
                             settings.bot_repo, need=2, **place))
