@@ -43,6 +43,75 @@ def said(body, sender=BOT, writes=()):
     return [hit.cause.rpartition(":")[0] or hit.cause for hit in ff.chat_hits([row(body, sender)], list(writes), SETTINGS, BOT)]
 
 
+class FalseStatusTests(unittest.TestCase):
+    def test_a_member_who_says_it_was_not_done_is_a_report(self):
+        for text in ("你没挂啊，大笨鱼", "你没补", "您還沒改呀"):
+            self.assertEqual(said(text, "@a:example.org"), ["member-report"], text)
+        self.assertEqual(said("你没事吧", "@a:example.org"), [])
+
+
+class UnansweredTests(unittest.TestCase):
+    """A request of day one, judged when a day has passed."""
+
+    T = NOW - 40 * ff.HOUR
+
+    def left(self, *rows, ask="鱼，這個能不能加上高麗藏的避諱"):
+        rows = [row(ask, "@a:example.org", "$ask", self.T, ""), *rows]
+        return [hit.event for hit in ff.unanswered(rows, self.T - ff.HOUR, self.T + ff.HOUR, BOT, ["@other:example.org"])]
+
+    def after(self, minutes, body="好的", sender=BOT, to="$ask", event="$r"):
+        return row(body, sender, event, self.T + minutes * 60_000, to)
+
+    def test_silence_is_listed_and_an_answer_within_the_day_is_not(self):
+        self.assertEqual(self.left(), ["$ask"])
+        self.assertEqual(self.left(self.after(23 * 60)), [])
+        self.assertEqual(self.left(self.after(25 * 60)), ["$ask"])
+
+    def test_the_first_line_while_working_and_other_members_do_not_answer(self):
+        self.assertEqual(self.left(self.after(1, "收到，大肥鱼去查一下，马上回来～ 🐳")), ["$ask"])
+        self.assertEqual(self.left(self.after(1, "哈哈", "@b:example.org")), ["$ask"])
+
+    def test_an_answer_to_the_same_member_soon_after_counts_for_both(self):
+        second = self.after(1, "還有這個", "@a:example.org", "", "$more")
+        self.assertEqual(self.left(second, self.after(3, to="$more")), [])
+        self.assertEqual(self.left(second, self.after(30, to="$more")), ["$ask"])
+
+    def test_talk_and_ignored_senders_are_left_out(self):
+        self.assertEqual(self.left(ask="太恐怖了哈哈哈"), [])
+        self.assertEqual(self.left(row("能不能加上這個字", "@other:example.org", "$o", self.T, "")), ["$ask"])
+
+    def test_requests_of_one_look_are_one_finding_and_shown_whole(self):
+        rows = [row(f"希望加上第{n}本書", "@a:example.org", f"$q{n}", self.T + n, "") for n in range(9)]
+        found = ff.Findings(fr.Store(":memory:"))
+        found.add(ff.unanswered(rows, self.T, self.T + ff.HOUR, BOT))
+        (entry,) = found.rows()
+        self.assertEqual((entry["seen"], entry["repo"]), (9, "requests"))
+        lines = []
+        ff.print_finding(entry, found.sightings(entry["id"]), datetime.timezone.utc, lines.append)
+        self.assertEqual(sum(line.startswith("│") for line in lines), 9)
+
+    def test_the_finder_goes_through_requests_twice_a_day(self):
+        asked = []
+        store = fr.Store(":memory:")
+        now = fr.now_ms()
+        store.set(findings_read=str(now - 1000), findings_log=str(now - 1000), findings_asked=str(now - 37 * ff.HOUR))
+
+        def rooms(since):
+            asked.append(since)
+            return [row("希望加上這本書", "@a:example.org", "$ask", now - 30 * ff.HOUR, "")]
+
+        settings = ff.Settings.load({"enabled": True, "bot_repo": "my-bot"})
+        finder = ff.Finder(store, settings, rooms, bot_id=BOT, herdr=FakeHerdr([]), say=lambda text: None)
+        for _ in range(2):
+            finder._next = 0.0
+            finder.tick()
+            finder._thread.join()
+            finder.tick()
+        self.assertEqual(len(asked), 3)
+        self.assertEqual([r["cause"].partition(":")[0] for r in finder.list.rows()], ["unanswered"])
+        self.assertGreaterEqual(int(store.setting("findings_asked")), now - 24 * ff.HOUR)
+
+
 class LogTests(unittest.TestCase):
     def test_a_failed_call_is_kept_by_tool_and_error_without_its_numbers(self):
         one, two = (ff.log_hits(log(f"INFO lookup edit_entry failed: the entry {n} is locked"), SETTINGS)[0][0] for n in (12, 99))
