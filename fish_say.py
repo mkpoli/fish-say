@@ -1232,7 +1232,6 @@ def main(argv: list[str] | None = None) -> None:
     p_ask.add_argument("--link", help="A page that opens for members (default: the pull request, when it is public)")
     p_ask.add_argument("--lang", choices=fish_votes.LANGUAGES, help="Language of the question (default: the room's)")
     p_ask.add_argument("--to", metavar="NAME", help="Address one member, in their language only (others may still answer)")
-    p_ask.add_argument("--requested-by", metavar="LINK", help="matrix.to link of the message that asked for the feature")
     p_ask.add_argument("--notify-tab", metavar="TAB", help="Tell another herdr tab the result")
     p_ask.add_argument("--dry-run", action="store_true", help="Check everything and print the question without posting")
     p_ask.add_argument("text", nargs="+", help="What changes for a reader, in one or two plain sentences; in a room without one language, "

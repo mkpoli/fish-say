@@ -115,9 +115,9 @@ class Base(unittest.TestCase):
             ignored_senders=frozenset({IDS}), bot_names=("大肥魚",), coordinator="coord", receipts=True), self.herdr,
             say=lambda line: None, votes=self.votes)
 
-    def question(self, event_id, number=7, requester="", diff="diff"):
+    def question(self, event_id, number=7, diff="diff"):
         ask = self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=number, head=HEAD, base="main", diff=diff,
-                                 text="新的頁面", lang="zh-Hant", requester=requester, session=SESSION, tab="部首",
+                                 text="新的頁面", lang="zh-Hant", session=SESSION, tab="部首",
                                  pane="w1:p1", asked=self.now)
         self.store.add_post(event_id, ROOM, "中文", fr.Origin("w1:p1", SESSION, "部首"), "", "新的頁面", True)
         self.votes.posted(ask, event_id)
@@ -174,37 +174,42 @@ class Reading(unittest.TestCase):
 
 
 class Counting(Base):
-    def test_two_yes_votes_and_half_an_hour(self):
-        self.hear(message("$a", "可以", to="$q"), reaction("$b", "👍", sender=SECOND))
-        self.assertEqual(self.tick(), "open")
-        self.assertEqual(self.tick(31), "approved")
+    def test_one_yes_and_half_an_hour(self):
+        self.hear(message("$a", "可以", to="$q"))
+        self.assertEqual(self.tick(29), "open")
+        self.assertEqual(self.tick(2), "approved")
         self.assertIn(f"fish-say merge-check {self.q}", self.notices()[0])
 
-    def test_one_yes_or_silence_is_not_enough(self):
+    def test_silence_or_an_unclear_answer_is_not_a_yes(self):
         self.assertEqual(self.tick(60), "open")
-        self.hear(reaction("$a", "👍"))
+        self.hear(message("$a", "看起來不錯", to="$q"), message("$b", "可以嗎", to="$q", sender=SECOND))
         self.assertEqual(self.tick(600), "open")
 
-    def test_one_yes_from_the_requester_is_enough(self):
-        self.store.db.execute("UPDATE asks SET requester=?", (MEMBER,))
+    def test_more_votes_can_be_required(self):
+        self.make(yes_needed=2)
         self.hear(reaction("$a", "👍"))
-        self.assertEqual(self.tick(31), "approved")
+        self.assertEqual(self.tick(600), "open")
+        self.hear(reaction("$b", "👍", sender=SECOND))
+        self.assertEqual(self.tick(), "approved")
 
     def test_the_same_account_counts_once(self):
+        self.make(yes_needed=2)
         self.hear(message("$a", "可以", to="$q"), message("$b", "好", to="$q"), reaction("$c", "👍"), reaction("$c", "👍"))
         self.assertEqual(self.verdict(), "open")
 
     def test_known_accounts_of_one_person_count_once(self):
-        self.make(people=(frozenset({MEMBER, SECOND}),))
+        self.make(yes_needed=2, people=(frozenset({MEMBER, SECOND}),))
         self.hear(reaction("$a", "👍"), reaction("$b", "👍", sender=SECOND))
         self.assertEqual(self.verdict(), "open")
 
     def test_one_name_on_two_platforms_counts_once(self):
+        self.make(yes_needed=2)
         self.client.answers = {MEMBER: "小明", SECOND: "小明"}
         self.hear(reaction("$a", "👍"), reaction("$b", "👍", sender=SECOND))
         self.assertEqual(self.verdict(), "open")
 
     def test_two_people_with_one_name_on_one_platform_count_twice(self):
+        self.make(yes_needed=2)
         other = "@qq_333:example.org"
         self.client.answers = {MEMBER: "小明", other: "小明"}
         self.hear(reaction("$a", "👍"), reaction("$b", "👍", sender=other))
@@ -213,16 +218,17 @@ class Counting(Base):
     def test_the_owners_name_gives_no_power(self):
         self.client.answers = {MEMBER: "mkpoli", OWNER: "mkpoli"}
         self.hear(reaction("$a", "👍"))
-        self.assertEqual(self.verdict(), "open")
+        self.assertNotIn("owner", self.votes.tally(self.votes.ask(self.q))[1])
+        self.assertEqual(self.tick(), "open")
 
     def test_newcomers_bots_and_other_servers_do_not_count(self):
         new, named, away = "@qq_9:example.org", "@qq_8:example.org", "@x:elsewhere.org"
         self.client.first[new] = self.now - 5 * fv.DAY
         self.client.answers = {named: "helper [bot]"}
-        self.hear(reaction("$a", "👍"), reaction("$b", "👍", sender=new), reaction("$c", "👍", sender=named),
+        self.hear(reaction("$b", "👍", sender=new), reaction("$c", "👍", sender=named),
                   reaction("$d", "👍", sender=away), reaction("$e", "👍", sender=IDS), reaction("$f", "👍", sender=BOT))
-        self.assertEqual(self.verdict(), "open")
-        self.assertEqual(len(self.votes.votes(self.q)), 2)
+        self.assertEqual(self.tick(60), "open")
+        self.assertEqual(len(self.votes.votes(self.q)), 1)
 
     def test_an_unreachable_server_delays_the_decision(self):
         self.hear(reaction("$a", "👍"), reaction("$b", "👍", sender=SECOND))
@@ -262,6 +268,8 @@ class Counting(Base):
         self.hear(edit("$b", "不要", sender=SECOND))
         self.assertEqual(self.verdict(), "no")
         self.hear(edit("$b", "可以", sender=SECOND), removal("$a"))
+        self.assertEqual(self.verdict(), "yes")
+        self.hear(removal("$b", sender=SECOND))
         self.assertEqual(self.verdict(), "open")
 
     def test_a_late_objection_stops_an_approved_merge(self):
@@ -293,7 +301,7 @@ class Hearing(Base):
 
     def test_an_answer_that_overtakes_the_record_is_counted(self):
         self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=8, head=HEAD, base="main", diff="d", text="x",
-                           lang="zh-Hant", requester="", session=SESSION, tab="", pane="w1:p1", asked=self.now)
+                           lang="zh-Hant", session=SESSION, tab="", pane="w1:p1", asked=self.now)
         self.hear(message("$a", "可以", to="$late"), edit("$a", "不要"), reaction("$b", "👎", to="$late-picture", sender=SECOND),
                   reaction("$c", "👍", to="$late", sender=OWNER), removal("$c", sender=OWNER))
         self.votes.posted(2, "$late")
@@ -304,7 +312,7 @@ class Hearing(Base):
 
     def test_a_removal_kept_before_its_answer_still_applies(self):
         self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=8, head=HEAD, base="main", diff="d", text="x",
-                           lang="zh-Hant", requester="", session=SESSION, tab="", pane="w1:p1", asked=self.now)
+                           lang="zh-Hant", session=SESSION, tab="", pane="w1:p1", asked=self.now)
         in_thread = message("$t", "不要", to="$known", sender=SECOND)
         in_thread["content"]["m.relates_to"].update(rel_type="m.thread", event_id="$late")
         self.hear(reaction("$known", "👍"), removal("$c", sender=OWNER), reaction("$c", "👍", to="$late", sender=OWNER), in_thread)
@@ -470,7 +478,7 @@ class Commands(Base):
             sent(event)
             sent(event + "-picture")
         args = argparse.Namespace(room="zh" if self.single else "atlas", pr=pr, image=str(image or self.image), link=None, lang=lang, notify_tab=None,
-                                  requested_by=None, dry_run=False, to=to, text=list(text) or ["新的頁面列出五百個字"])
+                                  dry_run=False, to=to, text=list(text) or ["新的頁面列出五百個字"])
         return self.run_as(SESSION, fv.cmd_ask_merge, args, self.cfg, self.client, post)
 
     def check(self):
@@ -479,6 +487,7 @@ class Commands(Base):
     def test_asking_posts_and_records(self):
         self.ask()
         self.assertIn("https://github.com/mkpoli/site/pull/8", self.posts[0])
+        self.assertIn("一位說可以就夠了", self.posts[0])
         self.hear(reaction("$x", "👍", to="$new"), message("$y", "可以", to="$new-picture", sender=SECOND))
         self.assertEqual(len(self.votes.votes(2)), 2)
 
@@ -515,7 +524,7 @@ class Commands(Base):
             sys_exit = SystemExit("refused")
             raise sys_exit
         args = argparse.Namespace(room="zh", pr=f"{REPO}#8", image=str(self.image), link=None, lang=None, notify_tab=None,
-                                  requested_by=None, dry_run=False, to=None, text=["新的頁面列出五百個字"])
+                                  dry_run=False, to=None, text=["新的頁面列出五百個字"])
         with self.assertRaises(SystemExit):
             self.run_as(SESSION, fv.cmd_ask_merge, args, self.cfg, self.client, post)
         self.assertIsNone(self.votes.ask(2))
@@ -657,7 +666,7 @@ class SettingsFile(unittest.TestCase):
     def test_loading(self):
         self.assertIsNone(fv.Settings.load(Path("/nonexistent/votes.toml")))
         self.assertIsNone(self.load('enabled = false\nserver = "x"'))
-        self.assertEqual(self.load('server = "x"\nrepos = ["a/b"]').yes_needed, 2)
+        self.assertEqual(self.load('server = "x"\nrepos = ["a/b"]').yes_needed, 1)
         for bad in ('repos = ["a/b"]', 'server = "x"\nyes_neded = 1', 'server = "x"\nyes_needed = 0', 'server = "x"\nrepos = "a/b"'):
             with self.subTest(bad), self.assertRaises(ValueError):
                 self.load(bad)

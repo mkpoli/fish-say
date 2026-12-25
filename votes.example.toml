@@ -17,7 +17,8 @@ blocked_paths = []
 # Accounts that belong to one person and count as one vote.
 people = []
 
-yes_needed = 2
+# Yes votes needed, from members first seen in the rooms active_days ago. Any open objection holds the merge.
+yes_needed = 1
 active_days = 30
 objection_minutes = 30
 open_per_room = 3

@@ -74,7 +74,7 @@ class Settings:
     blocked_paths: tuple[str, ...] = ()
     held: frozenset[str] = frozenset()
     people: tuple[frozenset[str], ...] = ()
-    yes_needed: int = 2
+    yes_needed: int = 1
     active_days: int = 30
     objection_minutes: float = 30
     open_per_room: int = 3
@@ -182,6 +182,16 @@ LANGUAGES = tuple(_ASK)
 # A room without one language gets Chinese, Korean, Japanese and English, one line each.
 _ASK["multi"] = ("【要不要上線？】{text[0]}\n【公開해도 될까요?】{text[1]}\n【公開していいですか？】{text[2]}\n[Should this go live?] {text[3]}{link}\n\n"
                  "👍 可以 / 贊成 / はい / yes\n👎 不要 / 反對 / だめ / no\n（請回覆或按表情 · 答狀이나 反應으로 · 返信かリアクションで · reply or react）")
+# Added while one yes is enough.
+_ENOUGH = {
+    "multi": "\n一位贊成就夠，有人反對就先不上線 · 贊成 1人이면 充分, 反對가 있으면 保留 · 賛成1人でOK、反対があれば保留 · One yes is enough, an objection holds it",
+    "zh-Hant": "\n一位說可以就夠了；有人反對就先不上線。",
+    "zh-Hans": "\n一位说可以就够了；有人反对就先不上线。",
+    "ja": "\n賛成は1人で十分。反対があれば、いったん止めるよ。",
+    "ko": "\n찬성은 한 분이면 충분하고, 반대가 있으면 일단 멈춥니다.",
+    "vi": "\nChỉ cần một người đồng ý; nếu có người phản đối thì tạm dừng.",
+    "en": "\nOne yes is enough; an objection puts it on hold.",
+}
 _TO = {"zh-Hant": "@{}老師，", "zh-Hans": "@{}老师，", "ja": "@{}さん、", "ko": "@{}님, ", "vi": "@{} ", "en": "@{} "}
 _LINK = {"multi": "\n🔗 ", "zh-Hant": "\n看看：", "zh-Hans": "\n看看：", "ja": "\n詳細：", "ko": "\n보기: ", "vi": "\nXem: ", "en": "\nSee: "}
 _CLARIFY = {
@@ -339,7 +349,7 @@ class Votes:
             CREATE TABLE IF NOT EXISTS asks(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, room TEXT NOT NULL, repo TEXT NOT NULL,
                 number INTEGER NOT NULL, head TEXT NOT NULL, base TEXT NOT NULL, diff TEXT NOT NULL, text TEXT NOT NULL,
-                lang TEXT NOT NULL, requester TEXT NOT NULL, session TEXT NOT NULL, tab TEXT NOT NULL, pane TEXT NOT NULL,
+                lang TEXT NOT NULL, session TEXT NOT NULL, tab TEXT NOT NULL, pane TEXT NOT NULL,
                 event_id TEXT NOT NULL DEFAULT '', asked INTEGER NOT NULL, reminded INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'asking', result TEXT NOT NULL DEFAULT '', decided INTEGER NOT NULL DEFAULT 0,
                 told TEXT NOT NULL DEFAULT '');
@@ -683,11 +693,9 @@ class Votes:
         if against:
             return "no", f"{len(against)} open objection{'s' if len(against) > 1 else ''}", 0
         counted: list[tuple[str, int, set[str], set[str]]] = []
-        by_requester = False
-        for person, entry in sorted(standing.items(), key=lambda item: item[1][1]):
+        for entry in sorted(standing.values(), key=lambda entry: entry[1]):
             if entry[0] != "yes" or not any(self.settled_member(account) for account in entry[2]):
                 continue
-            by_requester |= bool(ask["requester"]) and person == self.settings.person(ask["requester"])
             # One name on two platforms is most likely one person, so it does not make a second vote.
             platforms = {account.split("_", 1)[0] if "_" in account else "@" for account in entry[2]}
             if any(entry[3] & other[3] and platforms.isdisjoint(
@@ -695,9 +703,9 @@ class Votes:
                 continue
             counted.append(entry)
         first = min((entry[1] for entry in counted), default=0)
-        if by_requester or len(counted) >= self.settings.yes_needed:
-            return "yes", f"{len(counted)} yes" + (", one from the person who asked for it" if by_requester else ""), first
-        return "open", f"{len(counted)} of {self.settings.yes_needed} yes votes", first
+        if len(counted) >= self.settings.yes_needed:
+            return "yes", f"{len(counted)} yes, no open objection", first
+        return "open", f"{len(counted)} of {self.settings.yes_needed} yes needed", first
 
     def same_version(self, ask: sqlite3.Row, pull: Pull) -> bool:
         return pull.head == ask["head"] or (pull.diff == ask["diff"] and pull.base == ask["base"]
@@ -827,18 +835,6 @@ def opens_for_members(url: str) -> bool:
         return False
 
 
-def _requester(votes: Votes, link: str) -> str:
-    """The account behind the message that asked for the feature, given its matrix.to link."""
-    found = re.search(r"(![^/?\s]+)/(\$[^/?\s]+)", urllib.parse.unquote(link))
-    if not found:
-        raise VoteError("--requested-by takes the matrix.to link of the message that asked for it")
-    room, event = (urllib.parse.quote(part, safe="") for part in found.groups())
-    sender = str(votes._read(f"/_matrix/client/v3/rooms/{room}/event/{event}").get("sender") or "")
-    if not votes._human(sender):
-        raise VoteError("the message in --requested-by was not written by a member")
-    return sender
-
-
 def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callable[..., list[str]]) -> None:
     votes = _open(cfg, client)
     try:
@@ -876,7 +872,6 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
         link = args.link or (f"https://github.com/{repo}/pull/{number}" if pull.public else "")
         if link and not opens_for_members(link):
             raise VoteError("the link does not open for members; leave it out or give a page that does")
-        requester = _requester(votes, args.requested_by) if args.requested_by else ""
         codes = [part.strip().lstrip("#").split(":", 1)[0].casefold() for part in (args.room, alias)]
         known = {"zh": "zh-Hant", **{language.casefold(): language for language in LANGUAGES}}
         lang = "multi" if multi else args.lang or next((known[part] for part in codes if part in known), "")
@@ -884,11 +879,13 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
             raise VoteError("name the person's language with --lang")
         said = texts if multi else (_TO[lang].format(args.to) if args.to else "") + text
         body = _ASK[lang].format(text=said, link=_LINK[lang] + link if link else "")
+        if votes.settings.yes_needed == 1:
+            body += _ENOUGH[lang]
         if args.dry_run:
             print(f"would ask in {name or alias} about {repo}#{number} at {pull.head[:8]}:\n{body}")
             return
         ask = votes.reserve(room_id=room_id, room=fr.clean_line(name or alias), repo=repo, number=number, head=pull.head,
-                            base=pull.base, diff=pull.diff, text=text, lang=lang, requester=requester, session=origin.session,
+                            base=pull.base, diff=pull.diff, text=text, lang=lang, session=origin.session,
                             tab=origin.tab, pane=origin.pane, asked=fr.now_ms())
     except (VoteError, NotYet, ValueError) as error:
         sys.exit(f"not asked: {error}")
