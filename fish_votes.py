@@ -45,14 +45,14 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 REVIEW_NOTE_RE = re.compile(r"^\W*independent review\b[^\n]*?\b([0-9a-f]{7,40})\b", re.IGNORECASE | re.MULTILINE)
 # What must not appear in a public question.
 PRIVATE_RE = re.compile(
-    r"/home/|/Users/|(?<!\S)~/|\blocalhost\b|\b127\.0\.0\.1\b|\.ts\.net\b|\$\s?\d|\bUSD\b"
-    r"|@[^\s:@]+:[a-z0-9-]+\.[a-z]|\b(?:qq|discord|telegram|irc)_[A-Za-z0-9]{3,}", re.IGNORECASE)
+    r"/home/|/Users/|(?<![\w/])~/|\blocalhost\b|\b(?:127|10)(?:\.\d{1,3}){3}\b|\b192\.168\.|\b172\.(?:1[6-9]|2\d|3[01])\.|\b0\.0\.0\.0\b|\[::1\]|\.ts\.net\b|\$\s?\d|\bUSD\b"
+    r"|@[^\s:@]+:[a-z0-9-]+[.:][a-z0-9]|(?<![A-Za-z0-9])(?:qq|discord|telegram|irc|wecom|wechat|signal|whatsapp|slack)_[A-Za-z0-9]{3,}", re.IGNORECASE)
 # Blocked in every repository, whatever the settings add: the reach of a vote ends here.
 ALWAYS_BLOCKED = (
     ".github/*", "*/.github/*", "*migrations/*", "*.sql", "*licen[cs]e*", "*copying*", "*notice*", "*.env*",
     "*secret*", "*credential*", "*token*", "*password*", "*auth*", "*login*", "*signin*", "*session*", "*oauth*",
     "*permission*", "*moderator*", "*access*", "*billing*", "*payment*", "*wrangler*", "*fish*bot*", "*fish*say*",
-    "*ids-bot*", "*bridge*", "*codeowners*", "claude.md", "agents.md", "*/claude.md", "*/agents.md", ".claude/*",
+    "*ids-bot*", "*bridge*", "*codeowners*", "claude.md", "agents.md", "*/claude.md", "*/agents.md", ".claude/*", "*/.claude/*",
 )
 NEVER_REPOS = re.compile(r"/(?:fish-|.*bridge|.*secrets?$|\.github$)", re.IGNORECASE)
 HOLD_LABEL_RE = re.compile(r"hold|rework|do.not.merge|blocked|wip|needs.(?:user|owner|spec)", re.IGNORECASE)
@@ -127,8 +127,8 @@ _YES = frozenset("""可以 可 好 好的 行 同意 贊成 赞成 支持 合 �
     네 예 좋아 좋아요 좋습니다 찬성 찬성합니다 được đồngý ok的 okok""".split())
 _THANKS = frozenset("""謝謝 谢谢 多謝 多谢 辛苦 辛苦了 很好 真好 不錯 不错 厲害 厉害 太好了 棒 很棒 讚 赞 thanks thankyou thx great nice good
     goodwork ありがとう ありがとうございます お疲れ様 감사합니다 고마워요 cảmơn 🐳 🎉 🙏 😄 😊""".split())
-_NO = re.compile(r"不要(?!緊|紧)|不可以|不行|不好|不同意|不贊成|不赞成|不支持|不合|不是|不能|不想|不該|不该|(?<![特分區区識识類类性個个])[別别](?!的)|先等|等等|暫緩|暂缓|反對|反对|勿"
-                 r"|👎|\bno\b|\bnope\b|\bnot\b|\bdon.?t\b|\bwait\b|\bnever\b|だめ|ダメ|駄目|反対|やめ|しない|안돼|안\s돼|반대|아니|không", re.IGNORECASE)
+_NO = re.compile(r"^\W*[不否]\W*$|不要(?!緊|紧)|不用|不必|不了|先停|暫停|暂停|停止|駁回|驳回|異議|异议|否決|否决|拒絕|拒绝|不可以|不行|不好|不同意|不贊成|不赞成|不支持|不合|不是|不能|不想|不該|不该|(?<![特分區区識识類类性個个])[別别](?!的)|先等|等等|暫緩|暂缓|反對|反对|勿"
+                 r"|[👎❌🛑⛔🚫🙅✋]|\bno\b|\bnope\b|\bnot\b|\bdon.?t\b|\bwait\b|\bnever\b|\bhold\b|\bstop\b|\breject|\bveto|\bpause\b|\bcan.?t\b|\bcannot\b|\bwon.?t\b|\bagainst\b|\bobject\b|いいえ|待って|ストップ|いらない|だめ|ダメ|駄目|反対|やめ|しない|안돼|안\s돼|반대|보류|중단|아뇨|dừng|chờ|đừng|아니|không", re.IGNORECASE)
 _NOT_NO = re.compile(r"不錯|不错|不是問題|不是问题|\bno problem\b|\bwhy not\b", re.IGNORECASE)
 _CHANGE = re.compile(r"但|不過|不过|只是|如果|除非|改|換|换|先|建議|建议|希望|應該|应该|\bbut\b|\bif\b|\bafter\b|\bchange\b|\bexcept\b"
                      r"|\bunless\b|\bshould\b|けど|ただ|直し|変え|하지만|지만|바꿔", re.IGNORECASE)
@@ -165,7 +165,7 @@ def read_answer(text: str, names: tuple[str, ...] = ()) -> str:
 
 def read_reaction(key: str) -> str:
     plain = re.sub(r"[\ufe00-\ufe0f\U0001f3fb-\U0001f3ff]", "", key)
-    return {"👍": "yes", "👎": "no"}.get(plain, "")
+    return {"👍": "yes", **dict.fromkeys("👎❌🛑⛔🚫🙅✋", "no")}.get(plain, "")
 
 
 # --- what is said in the room --------------------------------------------------------------------
@@ -286,11 +286,11 @@ class GitHub:
     def _reviewed(self, repo: str, number: int, head: str, found: Mapping[str, Any]) -> None:
         if found.get("reviewDecision") == "CHANGES_REQUESTED":
             raise VoteError("a review asks for changes")
-        author = found["author"]["login"]
-        by_others = any(review["author"]["login"] != author and review["state"] in ("APPROVED", "COMMENTED")
+        author = (found["author"] or {}).get("login")
+        by_others = any((review["author"] or {}).get("login") not in (None, author) and review["state"] in ("APPROVED", "COMMENTED")
                         for review in found["reviews"])
-        commits = {match[1] for item in [*found["comments"], *found["reviews"]] if item["author"]["login"] == author
-                   for match in REVIEW_NOTE_RE.finditer(item["body"])}
+        commits = {match[1] for item in [*found["comments"], *found["reviews"]] if (item["author"] or {}).get("login") == author
+                   for match in REVIEW_NOTE_RE.finditer(item["body"] or "")}
         if not by_others and not any(head.startswith(commit) for commit in commits):
             raise VoteError("no independent review is recorded: add a pull request comment such as "
                             f"'Independent review: Gemini, commit {head[:8]}, findings fixed'")
@@ -354,9 +354,12 @@ class Votes:
             return
         line = {"at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "event": what, "ask": ask, **more}
         path = self.folder / "votes.jsonl"
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as file:
-            file.write(json.dumps(line, ensure_ascii=False) + "\n")
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as file:
+                file.write(json.dumps(line, ensure_ascii=False) + "\n")
+        except OSError as error:
+            self.say(f"the vote log could not be written: {type(error).__name__}")
 
     def ask(self, number: int) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM asks WHERE id=?", (number,)).fetchone()
@@ -402,6 +405,9 @@ class Votes:
         with self.db:
             self.db.execute("UPDATE asks SET state='open', event_id=? WHERE id=?", (event_id, ask))
             self.db.execute("INSERT INTO ask_posts VALUES(?,?,'')", (event_id, ask))
+            # Notices hang on the post, so it is kept here too.
+            self.db.execute("INSERT OR IGNORE INTO posts VALUES(?,?,?,?,?,?,?,'',?,1)", (
+                event_id, row["room_id"], row["room"], fr.now_ms(), row["pane"], row["session"], fr.clean_line(row["tab"]), row["text"]))
         self.log("asked", ask, repo=row["repo"], number=row["number"], commit=row["head"], question=row["text"])
 
     def also(self, ask: int, event_id: str) -> None:
@@ -419,11 +425,18 @@ class Votes:
         return (sender != self.bot_id and sender not in self.ignored and sender.endswith(":" + self.settings.server)
                 and not fr._BOT_NAME_RE.search(name))
 
-    def _place(self, target: str, sender: str) -> sqlite3.Row | None:
+    def _place(self, target: str, sender: str) -> tuple[sqlite3.Row | None, bool]:
+        """The question a message answers, and whether a yes may be given there by this sender."""
         post = self.db.execute("SELECT * FROM ask_posts WHERE event_id=?", (target,)).fetchone()
-        if post is None or (post["only_for"] and post["only_for"] != sender):
-            return None
-        return self.ask(post["ask"])
+        for _ in range(20):
+            # A question on its way out: its number is known a moment after the room sees it.
+            if post is not None or not self.db.execute("SELECT 1 FROM asks WHERE state='asking'").fetchone():
+                break
+            time.sleep(0.1)
+            post = self.db.execute("SELECT * FROM ask_posts WHERE event_id=?", (target,)).fetchone()
+        if post is None:
+            return None, False
+        return self.ask(post["ask"]), post["only_for"] in ("", sender)
 
     def hear(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str]) -> str:
         """Record an answer. Returns `vote` when the event is fully dealt with here, `unclear` when it is an
@@ -440,13 +453,15 @@ class Votes:
             return ""
         if relates.get("rel_type") == "m.replace":
             return self._edited(sender, str(relates.get("event_id") or ""), content)
+        reply = relates.get("m.in_reply_to")
+        in_thread = relates.get("rel_type") == "m.thread"
+        target = reply.get("event_id") if isinstance(reply, dict) and not (in_thread and relates.get("is_falling_back")) else ""
         if kind == "m.reaction":
             target = relates.get("event_id") if relates.get("rel_type") == "m.annotation" else ""
-        elif relates.get("rel_type") == "m.thread" and relates.get("is_falling_back"):
-            target = ""
-        else:
-            target = (relates.get("m.in_reply_to") or {}).get("event_id")
-        ask = self._place(str(target or ""), sender)
+        ask, may_agree = self._place(str(target or ""), sender) if target else (None, False)
+        if ask is None and in_thread:
+            # Said in the question's thread without replying to it: heard as an objection, never as a yes.
+            ask, may_agree = self._place(str(relates.get("event_id") or ""), sender)[0], False
         if ask is None or ask["room_id"] != room_id:
             return ""
         if ask["state"] not in ("open", "approved", "coordinator"):
@@ -455,7 +470,7 @@ class Votes:
         known = self.db.execute("SELECT value FROM votes WHERE event_id=?", (event_id,)).fetchone()
         if known:
             return "vote"
-        name = name_of(room_id, sender, content)
+        name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
         if not self._human(sender, name):
             return ""
         if kind == "m.reaction":
@@ -466,6 +481,8 @@ class Votes:
             _, body = fr.split_quote(str(content.get("body") or ""))
             value = read_answer(body, self.names) if content.get("msgtype") == "m.text" else "unclear"
             text = fr.clean_text(body)
+        if not may_agree and value not in ("no", "change"):
+            return ""
         with self.db:
             self.db.execute("INSERT INTO votes VALUES(?,?,?,?,?,?,?,0)",
                             (event_id, ask["id"], sender, name, value, text, fr.now_ms()))
@@ -481,7 +498,8 @@ class Votes:
             return ""
         fresh = content.get("m.new_content")
         body = str((fresh if isinstance(fresh, dict) else {}).get("body") or "")
-        value = read_answer(fr.split_quote(body)[1], self.names)
+        plain = isinstance(fresh, dict) and fresh.get("msgtype") == "m.text"
+        value = read_answer(fr.split_quote(body)[1], self.names) if plain else "unclear"
         if value != vote["value"]:
             with self.db:
                 self.db.execute("UPDATE votes SET value=?, text=?, ts=? WHERE event_id=?",
@@ -493,7 +511,7 @@ class Votes:
         vote = self.db.execute("SELECT * FROM votes WHERE event_id=? AND removed=0", (target,)).fetchone()
         if vote is not None:
             # An objection stays until the person who made it takes it back; a moderator cannot do so for them.
-            if vote["value"] in ("no", "change") and sender != vote["account"]:
+            if vote["value"] != "yes" and sender != vote["account"]:
                 self.log("removal ignored", vote["ask"], account=vote["account"], value=vote["value"])
                 return
             with self.db:
@@ -592,6 +610,14 @@ class Votes:
             raise NotYet(f"the chat server could not be asked: HTTP {status}")
         return answer
 
+    def read_up_to_now(self, seconds: float = 100) -> None:
+        """Wait until the listener has read the rooms up to this moment, so a late objection counts."""
+        start, until = fr.now_ms(), time.monotonic() + seconds
+        while int(self.store.setting("read_to") or 0) < start or self.store.setting("voting") != "1":
+            if time.monotonic() > until:
+                raise VoteError("the listener is not reading the rooms, so a late objection could be missing")
+            time.sleep(1)
+
     def tally(self, ask: sqlite3.Row) -> tuple[str, str, int]:
         """(`yes`, `no` or `open`, why, when the first counted yes came)."""
         standing = self.standing(ask["id"])
@@ -625,11 +651,13 @@ class Votes:
 
     def ready(self, ask: sqlite3.Row) -> Pull:
         """The pull request when this question allows its merge now."""
-        if self.stopped():
-            raise VoteError("voting is stopped")
+        if ask["room_id"] not in (self._read("/_matrix/client/v3/joined_rooms").get("joined_rooms") or []):
+            raise VoteError("the room can no longer be read")
         pull = self.github.check(ask["repo"], ask["number"], self.settings)
         if not self.same_version(ask, pull):
             raise VoteError("the pull request changed after the question; ask again with a new picture")
+        if self.stopped():
+            raise VoteError("voting is stopped")
         return pull
 
     def tick(self) -> None:
@@ -673,6 +701,8 @@ class Votes:
             try:
                 self.ready(ask)
             except VoteError as error:
+                if self.stopped():
+                    return
                 self.move(number, "blocked", str(error))
                 self._tell(ask, "has enough yes votes, but the pull request may not be merged as it stands. Do not merge it.")
                 return
@@ -738,7 +768,7 @@ def opens_for_members(url: str) -> bool:
         return False
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as answer:
-            return answer.status == 200 and not re.search(r"/login|cloudflareaccess", answer.url)
+            return answer.status == 200 and not PRIVATE_RE.search(answer.url) and not re.search(r"/login|cloudflareaccess", answer.url)
     except (urllib.error.URLError, OSError, ValueError):
         return False
 
@@ -760,8 +790,8 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
     try:
         if votes.stopped():
             raise VoteError("voting is stopped")
-        if not votes.store.taking_replies() and not args.dry_run:
-            raise VoteError("the listener is not running with receipts on, so no answer would be counted")
+        if not (votes.store.taking_replies() and votes.store.setting("voting") == "1") and not args.dry_run:
+            raise VoteError("the listener is not running with receipts and voting on, so no answer would be counted")
         found = PR_RE.fullmatch(args.pr)
         if not found:
             raise VoteError("name the pull request as owner/repository#number or by its link")
@@ -772,8 +802,10 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
         if PRIVATE_RE.search(text):
             raise VoteError("the question contains an account, a cost, a local path or a local address")
         image = Path(args.image).expanduser()
-        if not image.is_file() or not image.read_bytes()[:4] in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"\xff\xd8\xff\xdb"):
-            raise VoteError("--image must be a PNG or JPEG file")
+        if not image.is_file() or image.read_bytes()[:4] not in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xdb"):
+            raise VoteError("--image must be a PNG, or a JPEG without camera data")
+        if PRIVATE_RE.search(image.name):
+            raise VoteError("the picture's file name contains private details")
         if votes.settings.quiet(fr.now_ms()):
             raise VoteError(f"no questions between {votes.settings.quiet_from}:00 and {votes.settings.quiet_until}:00")
         origin = fr.origin_of(os.environ, fr.Herdr(), args.notify_tab or "")
@@ -821,8 +853,10 @@ def cmd_merge_check(args: argparse.Namespace, cfg: Any, client: Any) -> None:
     try:
         if ask is None or ask["state"] != "approved":
             raise VoteError(f"question {args.ask} is {ask['state'] if ask else 'unknown'}, not approved")
-        if fr.now_ms() - int(votes.store.setting("alive") or 0) > fr.ALIVE_SECONDS * 1000:
-            raise VoteError("the listener is not running, so a late objection could be missing")
+        votes.read_up_to_now()
+        ask = votes.ask(args.ask)
+        if ask["state"] != "approved":
+            raise VoteError(f"question {args.ask} is {ask['state']}, not approved")
         verdict, why, _ = votes.tally(ask)
         if verdict != "yes" and not (ask["result"] == "settled by the coordinator" and verdict == "open"):
             raise VoteError(why)
@@ -856,7 +890,7 @@ def cmd_settle(args: argparse.Namespace, cfg: Any, client: Any) -> None:
     if args.answer == "yes":
         # Objections known to the coordinator are overruled; a later one stops the merge again.
         with votes.db:
-            votes.db.execute("UPDATE votes SET removed=2 WHERE ask=? AND value IN ('no','change')", (ask["id"],))
+            votes.db.execute("UPDATE votes SET removed=2 WHERE ask=? AND removed=0 AND value IN ('no','change')", (ask["id"],))
         votes.move(ask["id"], "approved", "settled by the coordinator")
         votes._tell(ask, f"was approved by the coordinator. Run fish-say merge-check {ask['id']} and merge exactly the commit it names, "
                          "then deploy, check the live site and report with a screenshot as a reply to the question.")

@@ -154,7 +154,7 @@ class Reading(unittest.TestCase):
 
     def test_plain_no(self):
         self.read("no", "不要", "不可以", "先不要，圖太小", "不行", "No", "don't merge", "👎", "だめ", "反對", "可以不要嗎", "not yet",
-                  "yes... no wait")
+                  "yes... no wait", "いいえ", "hold", "I object", "不", "先停", "駁回", "❌")
 
     def test_a_yes_with_a_condition_is_not_a_yes(self):
         self.read("change", "可以，但是標題要改", "ok but fix the title", "好的，建議字再大一點")
@@ -169,8 +169,8 @@ class Reading(unittest.TestCase):
         self.assertNotEqual(fv.read_answer("yes\x00 \x1b[31mrm -rf /"), "yes")
 
     def test_reactions(self):
-        self.assertEqual([fv.read_reaction(k) for k in ("👍", "👍🏿", "👍️", "👎", "🐳", "yes", "👍👍")],
-                         ["yes", "yes", "yes", "no", "", "", ""])
+        self.assertEqual([fv.read_reaction(k) for k in ("👍", "👍🏿", "👍️", "👎", "❌", "🐳", "yes", "👍👍")],
+                         ["yes", "yes", "yes", "no", "no", "", "", ""])
 
 
 class Counting(Base):
@@ -279,8 +279,28 @@ class Hearing(Base):
                                              "m.in_reply_to": {"event_id": "$q"}}
         self.hear(message("$a", "可以"), message("$b", "可以", to="$other"), reaction("$c", "👍", to="$other"), thread)
         self.assertEqual(self.votes.votes(self.q), [])
-        self.listener.handle("!other:example.org", reaction("$d", "👍"))
+        self.listener.handle("!other:example.org", reaction("$d", "👍", sender=SECOND))
         self.assertEqual(self.votes.votes(self.q), [])
+
+    def test_an_objection_in_the_thread_counts(self):
+        thread = message("$t", "不要，有錯字")
+        thread["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$q", "is_falling_back": True,
+                                             "m.in_reply_to": {"event_id": "$earlier"}}
+        self.hear(thread)
+        self.assertEqual(self.verdict(), "no")
+
+    def test_an_answer_that_overtakes_the_record_is_counted(self):
+        self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=8, head=HEAD, base="main", diff="d", text="x",
+                           lang="zh-Hant", requester="", session=SESSION, tab="", pane="w1:p1", asked=self.now)
+        with mock.patch.object(fv.time, "sleep", lambda _: self.votes.posted(2, "$late")):
+            self.hear(message("$a", "不要", to="$late"))
+        self.assertEqual([v["value"] for v in self.votes.votes(2)], ["no"])
+
+    def test_misshapen_relations_are_survived(self):
+        for relates in ({"m.in_reply_to": "bad"}, {"rel_type": "m.annotation", "event_id": ["x"]}, "x", {"rel_type": 3}):
+            event = message("$z", "不要")
+            event["content"]["m.relates_to"] = relates
+            self.assertEqual(self.votes.hear(ROOM, event, lambda *_: ""), "")
 
     def test_an_answer_to_the_picture_counts(self):
         self.votes.also(self.q, "$picture")
@@ -410,7 +430,7 @@ class Commands(Base):
         herdr = mock.patch.object(fr, "Herdr", lambda: self.herdr)
         herdr.start()
         self.addCleanup(herdr.stop)
-        self.store.set(alive=str(self.now), receipts="1")
+        self.store.set(alive=str(self.now), receipts="1", voting="1")
         self.image = self.folder / "a.png"
         self.image.write_bytes(b"\x89PNG....")
         self.client.resolve_room = lambda room: ROOM
@@ -466,14 +486,14 @@ class Commands(Base):
             self.check()
         self.hear(reaction("$a", "👍"), reaction("$b", "👍", sender=SECOND))
         self.tick(31)
-        self.store.set(alive=str(self.now))
+        self.store.set(read_to=str(self.now + 10**9))
         self.assertIn(f"--match-head-commit {HEAD}", self.check())
         self.hear(reaction("$n", "👎", sender="@qq_5:example.org"))
         with self.assertRaisesRegex(SystemExit, "DO NOT MERGE: 1 open objection"):
             self.check()
         self.hear(removal("$n", sender="@qq_5:example.org"))
-        self.now += 10 * MINUTE
-        with self.assertRaisesRegex(SystemExit, "listener is not running"):
+        self.store.set(read_to="1")
+        with mock.patch.object(fv.time, "monotonic", side_effect=[0, 200]), self.assertRaisesRegex(SystemExit, "listener is not reading"):
             self.check()
 
     def test_only_the_coordinator_tab_settles(self):
@@ -483,6 +503,7 @@ class Commands(Base):
             self.run_as(SESSION, fv.cmd_settle, args, self.cfg, self.client)
         self.run_as(COORD, fv.cmd_settle, args, self.cfg, self.client)
         self.assertEqual(self.tick(), "approved")
+        self.store.set(read_to=str(self.now + 10**9))
         self.assertIn("OK to merge", self.check())
         self.hear(reaction("$m", "👎", sender=SECOND))
         self.assertEqual(self.tick(), "open")

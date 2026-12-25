@@ -531,6 +531,7 @@ class Listener:
             query["since"] = since
         answer = self._get("/_matrix/client/v3/sync?" + urllib.parse.urlencode(query), timeout_ms / 1000 + 30)
         self._synced_at = time.monotonic()
+        read_to = now_ms()
         token = answer.get("next_batch")
         if not isinstance(token, str):
             raise ListenError("sync without next_batch")
@@ -541,6 +542,8 @@ class Listener:
             if not isinstance(timeline, dict) or not ROOM_ID_RE.fullmatch(room_id):
                 continue
             events = list(timeline.get("events") or [])
+            if timeline.get("limited") and not (since and isinstance(timeline.get("prev_batch"), str)):
+                self._incomplete(room_id)
             if since and timeline.get("limited") and isinstance(timeline.get("prev_batch"), str):
                 events = self._gap(room_id, timeline["prev_batch"]) + events
             for event in events:
@@ -549,7 +552,8 @@ class Listener:
                 except (KeyError, TypeError, ValueError, AttributeError) as error:
                     # One misshapen event must not stop the stream.
                     self.say(f"skipped an event: {type(error).__name__}")
-        self.store.set(since=token, alive=str(now_ms()), receipts="1" if self.settings.receipts else "0")
+        self.store.set(since=token, alive=str(now_ms()), receipts="1" if self.settings.receipts else "0",
+                       voting="1" if self.votes else "0", read_to=str(read_to))
 
     def _types(self) -> list[str]:
         return ["m.room.message", "m.sticker", "m.room.redaction", *(["m.reaction"] if self.votes else [])]
