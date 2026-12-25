@@ -79,6 +79,12 @@ class LogTests(unittest.TestCase):
         text = log("INFO lookup rare_add_record", "INFO lookup rare_search_records", "INFO lookup submit_roadmap_iiif failed: no title")
         self.assertEqual(len(ff.log_hits(text, SETTINGS)[1]), 1)
 
+    def test_jobs_given_up_and_a_model_that_stays_down(self):
+        hits = ff.log_hits(log(f"ERROR job given up after 3 tries: 2 of {ASKED} in {ROOM}, 鶴林玉露: no time",
+                               "ERROR model failing for over an hour: gemini, since 21:00: 402"), SETTINGS)[0]
+        self.assertEqual([(hit.cause, hit.repo) for hit in hits], [("job-given-up", "my-bot"), ("model-down", "models")])
+        self.assertEqual((hits[0].asked, hits[0].room_id), (ASKED, ROOM))
+
     def test_a_log_command_that_fails_is_an_error(self):
         def run(command, **_):
             self.assertEqual(command, ["log", "@5"])
@@ -93,6 +99,9 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(said(text), ["ran-out"])
         self.assertEqual(said(text, writes=[NOW - 60_000]), ["ran-out-partly"])
         self.assertEqual(said(text, writes=[NOW - 600_000]), ["ran-out"])
+
+    def test_an_unread_log_leaves_running_out_of_time_open(self):
+        self.assertEqual(ff.chat_hits([row("這一輪的時間到了，請您再叫本鯨一次。")], None, SETTINGS, BOT), [])
 
     def test_the_bot_says_it_cannot(self):
         self.assertEqual(said("本鯨改不了網站程式，已經記下。"), ["no-tool"])
@@ -191,6 +200,27 @@ class FinderTests(unittest.TestCase):
         self.finder.list.add([ff.Hit("c", "t", "my-bot", NOW + 5_000, "again", need=5)])
         self.finder.tell()
         self.assertIn("came back after its fix", self.notices()[0][0])
+
+    def test_a_return_seen_only_in_words_waits_for_the_reader(self):
+        found = self.finder.list
+        found.add([ff.Hit("c", "t", "my-bot", NOW - 50_000, "x")])
+        found.move(1, "done", live_ts=NOW - 40_000)
+        found.unjudged()
+        found.add([ff.Hit("c", "t", "my-bot", NOW - 1_000, "x", event="$w", words=True)])
+        self.assertEqual(found.due(), [])
+        found.judge(1, "$w", "real")
+        self.assertEqual(len(found.due()), 1)
+
+    def test_the_log_is_read_further_back_than_the_rooms(self):
+        self.tick()
+        seen = []
+        self.finder.look = lambda chat, log: seen.append((chat, log)) or ([], "")
+        self.tick()
+        self.assertGreaterEqual(seen[0][0] - seen[0][1], 300_000)
+
+    def test_a_site_name_from_chat_carries_no_words(self):
+        hit = ff.log_hits(log("INFO lookup read_page failed: https://x.example?run_this_--done answered 404"), SETTINGS)[0][0]
+        self.assertEqual(hit.title, "x.example does not answer the bot")
 
     def test_a_cause_nobody_takes_up_goes_to_the_coordinator_later(self):
         self.finder.list.add([ff.Hit("c", "t", "my-bot", NOW, "x")])

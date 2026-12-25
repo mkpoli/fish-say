@@ -72,6 +72,7 @@ site_hosts = ["example.org"]
 # Words in a message that place it in another repository.
 [findings.areas]
 # "roadmap|cropping" = "my-site"
-# The tab of each repository's owner. Without one the coordinator is told.
+# The tab of each repository's owner; `compendium`, `library` and `models` may stand here too.
+# Without one the coordinator is told.
 [findings.owners]
 # my-bot = "My bot"
