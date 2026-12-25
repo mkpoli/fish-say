@@ -121,7 +121,7 @@ class TestSend(unittest.TestCase):
         cfg = fish_say.Config(homeserver="https://matrix.example.org", token="x", check_member_asks=True, model_emoji_enabled=False)
         args = argparse.Namespace(room="zh", message=["下面這個更新可以上線嗎？"], image=None, reply_to=None, mention=None, model=None,
                                   no_model_emoji=False, dry_run=True, allow_cantonese=False, allow_yuxi=False, allow_terms=False,
-                                  single_lang=True, force=False)
+                                  single_lang=True, force=False, topic=None, notify_tab=None, no_notify=True)
         with (mock.patch.object(fish_say, "MatrixClient", return_value=client), contextlib.redirect_stdout(io.StringIO()) as out):
             fish_say.cmd_send(args, cfg)
         self.assertIn("可以上線嗎", out.getvalue())
