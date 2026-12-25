@@ -43,7 +43,7 @@ class TestFindSince(unittest.TestCase):
         with mock.patch.object(fish_say, "MAX_SINCE_PAGES", 2):
             count, said = self.read(9000, 1001)
         self.assertEqual(count, 200)
-        self.assertIn("older ones are missing", said)
+        self.assertIn("older ones may be missing", said)
 
 
 if __name__ == "__main__":

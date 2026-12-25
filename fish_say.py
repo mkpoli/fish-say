@@ -896,7 +896,7 @@ def _fetch_room_messages(
         from_token = next_token
 
     if not complete:
-        print(f"{room_label}: only the newest {scanned} messages were read; older ones are missing here",
+        print(f"{room_label}: reading stopped after {scanned} messages; older ones may be missing",
               file=sys.stderr)
     return collected
 
