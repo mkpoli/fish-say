@@ -506,9 +506,10 @@ class Settings:
 
 class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
-                 say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None) -> None:
+                 say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None) -> None:
         self.client = client
         self.votes = votes
+        self.findings = findings
         self.store = store
         self.settings = settings
         self.herdr = herdr
@@ -872,6 +873,8 @@ class Listener:
                 self.store.recover()
             if once:
                 return
+            if self.findings:
+                self.findings.tick()
             if time.monotonic() - pruned > 86_400 or not pruned:
                 self.store.prune()
                 pruned = time.monotonic()
@@ -968,7 +971,16 @@ def _votes(store: Store, cfg: Any, client: Any, folder: Path | None) -> Any:
                             ignored=cfg.replies.ignored_senders, bot_id=cfg.bot_user_id, names=cfg.replies.bot_names)
 
 
-def cmd_listen(args: Any, cfg: Any, client: Any) -> None:
+def _findings(store: Store, cfg: Any, rooms: Callable[[int], list[Any]] | None) -> Any:
+    """The failure finder, or None when it is off."""
+    import fish_findings
+
+    if rooms is None or cfg.findings is None:
+        return None
+    return fish_findings.Finder(store, cfg.findings, rooms, bot_id=cfg.bot_user_id, ignored=cfg.replies.ignored_senders)
+
+
+def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:
     if not cfg.bot_user_id:
         sys.exit("listen needs [matrix].bot_user_id")
     directory = state_dir()
@@ -988,6 +1000,7 @@ def cmd_listen(args: Any, cfg: Any, client: Any) -> None:
         except BlockingIOError:
             sys.exit("another fish-say listen is running")
         try:
-            Listener(client, store, cfg.replies, Herdr(), votes=_votes(store, cfg, client, directory)).run(once=args.once)
+            Listener(client, store, cfg.replies, Herdr(), votes=_votes(store, cfg, client, directory),
+                     findings=_findings(store, cfg, rooms)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")

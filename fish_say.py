@@ -8,6 +8,7 @@ Subcommands:
                 [--topic TEXT] [--notify-tab TAB] [--no-notify] [MESSAGE...]
   fish-say inbox [ITEM...] [--unread] [--all] [--peek] [--json]
   fish-say listen [--once] [--dry-run]
+  fish-say findings [FAILURE] [--all] [--scan SPEC] [--issue URL | --live | --done | --ignore WHY | --limit WHY] [--json]
 
 <room> accepts a room ID (!...), local alias (#room, room, or #room:example.org),
 a unique case-insensitive substring of a joined room's name, or `all` (same as `--all`) for `find`.
@@ -42,6 +43,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
+import fish_findings
 import fish_replies
 import fish_votes
 
@@ -144,6 +146,7 @@ class Config:
     model_emoji_enabled: bool = True
     model_emojis: dict[str, str] = dataclasses.field(default_factory=lambda: dict(MODEL_EMOJIS))
     replies: fish_replies.Settings = dataclasses.field(default_factory=fish_replies.Settings)
+    findings: fish_findings.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -226,6 +229,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         model_emoji_enabled=bool(emoji_cfg.get("enabled", True)),
         model_emojis=merged_emojis,
         replies=fish_replies.Settings.load(raw["replies"] if isinstance(raw.get("replies"), dict) else {}),
+        findings=fish_findings.Settings.load(raw["findings"], merged_emojis.values()) if isinstance(raw.get("findings"), dict) else None,
     )
 
 
@@ -926,14 +930,17 @@ def _fetch_room_messages(
     since_ms: int | None,
     sender_q: str | None,
     match_q: str | None,
+    whole: bool = False,
 ) -> list[dict]:
+    """A room's messages, newest first. With `whole`, a page that fails or a history that goes on past every page is an
+    error, where a search takes what it got."""
     rq = urllib.parse.quote(rid, safe="")
     names = client.room_members(rid)
 
     msg_filter = urllib.parse.quote(json.dumps({"types": ["m.room.message"]}, separators=(",", ":")), safe="")
     collected: list[dict] = []
     from_token: str | None = None
-    max_pages = max(10, (limit + 99) // 100 + 4) if since_ms is None else 25
+    max_pages = 500 if whole else max(10, (limit + 99) // 100 + 4) if since_ms is None else 25
     scanned = 0
 
     for _ in range(max_pages):
@@ -941,11 +948,11 @@ def _fetch_room_messages(
         qs = f"dir=b&limit={page_limit}&filter={msg_filter}"
         if from_token:
             qs += f"&from={urllib.parse.quote(from_token, safe='')}"
-        data = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?{qs}", allow_error=True)
+        data = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?{qs}", allow_error=not whole)
         if not data:
             break
         chunk = data.get("chunk", [])
-        if not chunk:
+        if not chunk and not whole:
             break
         hit_cutoff = False
         for ev in chunk:
@@ -985,6 +992,9 @@ def _fetch_room_messages(
         if not next_token or next_token == from_token:
             break
         from_token = next_token
+    else:
+        if whole:
+            sys.exit(f"{room_label} has more messages than one read takes")
 
     return collected
 
@@ -1057,7 +1067,34 @@ def cmd_inbox(args: argparse.Namespace, cfg: Config) -> None:
 
 
 def cmd_listen(args: argparse.Namespace, cfg: Config) -> None:
-    fish_replies.cmd_listen(args, cfg, MatrixClient(cfg))
+    fish_replies.cmd_listen(args, cfg, MatrixClient(cfg), _messages_since(cfg))
+
+
+def _messages_since(cfg: Config) -> Callable[[int], list[dict]]:
+    """Every joined room's messages since a time. It has a connection of its own beside the listener's sync."""
+    client = MatrixClient(cfg)
+
+    def read(since_ms: int) -> list[dict]:
+        try:
+            rows: list[dict] = []
+            for rid, alias, name in client.list_rooms():
+                label = alias.split(":", 1)[0] if alias else (name or rid)
+                try:
+                    rows += _fetch_room_messages(client, rid, label, limit=0, since_ms=since_ms, sender_q=None, match_q=None, whole=True)
+                except SystemExit as error:
+                    # A room that is closed to this account stays closed; any other failure is worth another try.
+                    if not str(error).startswith("HTTP 403 "):
+                        raise
+                    print(f"findings: {fish_replies.clean_line(label)} may not be read", file=sys.stderr)
+            return rows
+        except (SystemExit, http.client.HTTPException) as error:
+            raise OSError(f"the rooms could not be read: {error}") from None
+
+    return read
+
+
+def cmd_findings(args: argparse.Namespace, cfg: Config) -> None:
+    fish_findings.cmd_findings(args, cfg, _messages_since(cfg), lambda spec: parse_since(spec, cfg.tz))
 
 
 def cmd_ask_merge(args: argparse.Namespace, cfg: Config) -> None:
@@ -1337,6 +1374,19 @@ def main(argv: list[str] | None = None) -> None:
     p_listen.add_argument("--once", action="store_true", help="One pass, then stop")
     p_listen.add_argument("--dry-run", action="store_true", help="One pass that prints what it would do and changes nothing")
     p_listen.set_defaults(func=cmd_listen)
+
+    p_findings = sub.add_parser("findings", help="Failures of the chat bot and of agents, one entry per cause")
+    p_findings.add_argument("finding", nargs="?", type=int, metavar="FAILURE")
+    p_findings.add_argument("--all", action="store_true", help="Closed, ignored and outside failures too")
+    p_findings.add_argument("--scan", metavar="SPEC", help="First read the log and the rooms back to this time (e.g. 7d)")
+    p_findings.add_argument("--json", action="store_true", help="Output JSON")
+    step = p_findings.add_mutually_exclusive_group()
+    step.add_argument("--issue", metavar="URL", help="An issue or pull request covers it")
+    step.add_argument("--live", action="store_true", help="The fix is live; the members are to be told")
+    step.add_argument("--done", action="store_true", help="The members were told")
+    step.add_argument("--ignore", metavar="WHY", help="Not a failure")
+    step.add_argument("--limit", metavar="WHY", help="A limit that protects people; it stays")
+    p_findings.set_defaults(func=cmd_findings)
 
     p_ask = sub.add_parser("ask-merge", help="Ask a room whether a finished pull request should be merged")
     p_ask.add_argument("room", help="Room ID, #alias/alias, or name substring")
