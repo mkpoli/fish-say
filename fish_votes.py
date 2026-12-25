@@ -345,7 +345,7 @@ class Votes:
         self._early: list[tuple[int, set[str], str, dict[str, Any], Callable[..., str]]] = []
         self._polled: dict[int, float] = {}
         self._newcomers: dict[str, float] = {}
-        self.db.executescript("""
+        fr.make_tables(self.db, """
             CREATE TABLE IF NOT EXISTS asks(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, room TEXT NOT NULL, repo TEXT NOT NULL,
                 number INTEGER NOT NULL, head TEXT NOT NULL, base TEXT NOT NULL, diff TEXT NOT NULL, text TEXT NOT NULL,

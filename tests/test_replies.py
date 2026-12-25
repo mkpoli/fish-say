@@ -4,6 +4,7 @@ import datetime
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -124,6 +125,37 @@ class Base(unittest.TestCase):
     def settle(self, passes=2):
         for _ in range(passes):
             self.listener.deliver()
+
+
+class RecordFile(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "replies.db"
+
+    def test_a_file_of_an_older_version_is_refused_in_one_line(self):
+        fr.Store(self.path).db.close()
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("ALTER TABLE replies DROP COLUMN notice")
+            db.execute("ALTER TABLE replies DROP COLUMN coordinator")
+        config = self.path.with_name("config.toml")
+        config.write_text(f'[matrix]\nhomeserver = "https://matrix.example.org"\nbot_user_id = "{BOT}"\n')
+        errors = io.StringIO()
+        with (mock.patch.dict(os.environ, {"FISH_SAY_STATE": str(self.path.parent), "FISH_SAY_TOKEN": "x"}),
+              contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as stopped):
+            fish_say.main(["--config", str(config), "listen", "--once"])
+        self.assertEqual(stopped.exception.code, 78)
+        self.assertEqual(errors.getvalue(), "the record file is from another version: table replies lacks coordinator, notice\n")
+
+    def test_a_reopened_file_delivers(self):
+        fr.Store(self.path).db.close()
+        store, herdr, client = fr.Store(self.path), FakeHerdr(agent()), FakeClient()
+        store.add_post("$post", ROOM, "中文", fr.Origin("w1:p1", SESSION, "部首"), "", "The new page is up", True)
+        listener = fr.Listener(client, store, fr.Settings(), herdr, say=lambda line: None)
+        listener.handle(ROOM, message("$a", "wrong stroke", to="$post"))
+        listener.deliver()
+        listener.deliver()
+        self.assertEqual(len(herdr.typed), 1)
 
 
 class Matching(Base):
