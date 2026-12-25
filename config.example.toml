@@ -20,6 +20,11 @@ reject_cantonese = false
 require_multilingual_announcements = false
 single_lang_aliases = ["zh", "ja", "ko", "vi", "en"]
 enforce_chinese_reply_courtesy = false
+# Hold back posts that hand work to members, say something cannot be done or ask a question, until
+# --checked says what was tried; and questions about pictured crops without book, 卷, page, line, link.
+check_member_asks = false
+# Added to the message about crops without a place, for example how to make a sheet that names them.
+# crop_place_hint = "scripts/review_sheet.py draws such a sheet and writes the list as text."
 # Optional regex / working-directory prefix blocklist:
 # exclude_text_pattern = "\\bSECRET_PROJECT\\b"
 # exclude_dir_prefixes = ["private-repo"]
