@@ -818,6 +818,10 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+# 100 messages a page. A busy room passes 2,500 messages in two days.
+MAX_SINCE_PAGES = 400
+
+
 def _fetch_room_messages(
     client: MatrixClient,
     rid: str,
@@ -834,8 +838,9 @@ def _fetch_room_messages(
     msg_filter = urllib.parse.quote(json.dumps({"types": ["m.room.message"]}, separators=(",", ":")), safe="")
     collected: list[dict] = []
     from_token: str | None = None
-    max_pages = max(10, (limit + 99) // 100 + 4) if since_ms is None else 25
+    max_pages = max(10, (limit + 99) // 100 + 4) if since_ms is None else MAX_SINCE_PAGES
     scanned = 0
+    complete = since_ms is None
 
     for _ in range(max_pages):
         page_limit = 100 if since_ms is not None else min(100, max(1, limit - scanned))
@@ -847,6 +852,7 @@ def _fetch_room_messages(
             break
         chunk = data.get("chunk", [])
         if not chunk:
+            complete = True
             break
         hit_cutoff = False
         for ev in chunk:
@@ -881,12 +887,17 @@ def _fetch_room_messages(
                 }
             )
         if hit_cutoff or (since_ms is None and scanned >= limit):
+            complete = True
             break
         next_token = data.get("end")
         if not next_token or next_token == from_token:
+            complete = True
             break
         from_token = next_token
 
+    if not complete:
+        print(f"{room_label}: only the newest {scanned} messages were read; older ones are missing here",
+              file=sys.stderr)
     return collected
 
 
