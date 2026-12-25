@@ -32,6 +32,9 @@ import fish_replies as fr
 HOUR = 3_600_000
 EXAMPLES = 6
 AGAIN_HOURS = 48
+# How long a cause seen only in words waits for a reader that is running to judge it.
+READER_HOURS = 2
+VERDICTS = ("", "real", "not")
 TEXT = 400
 # Failures of other people's sites. Listed, and not something to fix here.
 OUTSIDE = "outside"
@@ -54,6 +57,7 @@ class Hit:
     room_id: str = ""
     event: str = ""
     asked: str = ""
+    words: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -238,7 +242,7 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int], settings: Settin
         if row["sender"] in skip or not body or _bridge_echo(body):
             continue
         place = {"ts": row["ts_ms"], "room": row["room"], "room_id": row["room_id"], "event": row["event_id"],
-                 "asked": row.get("reply_to") or "", "text": body}
+                 "asked": row.get("reply_to") or "", "text": body, "words": True}
         repo = next((repo for pattern, repo in settings.areas if pattern.search(body)), settings.bot_repo)
         if row["sender"] != bot_id:
             if _BROKEN_RE.search(body) and len(body) < 300:
@@ -261,7 +265,8 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int], settings: Settin
                             title + (" with nothing saved" if not saved else " with part of the work saved"),
                             settings.bot_repo, **place))
         if _CLAIM_RE.search(body):
-            hits.append(Hit("claimed-unsaved", "The bot says it saved a record when no save ran", settings.bot_repo, **place))
+            hits.append(Hit("claimed-unsaved", "The bot says it saved a record when no save ran", settings.bot_repo,
+                            **{**place, "words": False}))
         if _NO_PICTURE_RE.search(body):
             hits.append(Hit("no-picture", "The bot cannot see a picture a member posted", settings.bot_repo, need=2, **place))
         elif _NO_TOOL_RE.search(body):
@@ -283,7 +288,7 @@ class Findings:
                 issue TEXT NOT NULL DEFAULT '', live_ts INTEGER NOT NULL DEFAULT 0, told_ts INTEGER NOT NULL DEFAULT 0, back INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS sightings(
                 finding INTEGER NOT NULL, mark TEXT NOT NULL, ts INTEGER NOT NULL, room TEXT NOT NULL, room_id TEXT NOT NULL,
-                event TEXT NOT NULL, asked TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(finding, mark));
+                event TEXT NOT NULL, asked TEXT NOT NULL, text TEXT NOT NULL, verdict TEXT NOT NULL, PRIMARY KEY(finding, mark));
         """)
 
     def add(self, hits: Iterable[Hit]) -> None:
@@ -294,17 +299,36 @@ class Findings:
                                 (hit.cause, hit.title, hit.repo, hit.kind, hit.need, state))
                 row = self.db.execute("SELECT * FROM findings WHERE cause=?", (hit.cause,)).fetchone()
                 mark = hit.event or hashlib.sha256(f"{hit.ts}{hit.text}".encode()).hexdigest()[:16]
-                fresh = self.db.execute("INSERT OR IGNORE INTO sightings VALUES(?,?,?,?,?,?,?,?)", (
+                fresh = self.db.execute("INSERT OR IGNORE INTO sightings VALUES(?,?,?,?,?,?,?,?,?)", (
                     row["id"], mark, hit.ts, fr.clean_line(hit.room), hit.room_id, hit.event, hit.asked,
-                    fr.clean_text(hit.text, TEXT))).rowcount
+                    fr.clean_text(hit.text, TEXT), "" if hit.words else "real")).rowcount
                 if fresh and row["state"] in ("live", "done") and hit.ts > row["live_ts"]:
                     self.db.execute("UPDATE findings SET state='new', back=back+1 WHERE id=?", (row["id"],))
 
+    def judge(self, number: int, mark: str, verdict: str) -> None:
+        """A reader's answer on one sighting: `real`, `not`, or empty when it cannot tell."""
+        if verdict not in VERDICTS:
+            raise ValueError(f"a verdict is one of {VERDICTS}")
+        with self.db:
+            self.db.execute("UPDATE sightings SET verdict=? WHERE finding=? AND mark=?", (verdict, number, mark))
+
+    def unjudged(self) -> list[sqlite3.Row]:
+        """What shows only in words and was not judged, oldest first. Asking for it counts as a sign of life."""
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES('findings_reader',?)", (str(fr.now_ms()),))
+        return self.db.execute("SELECT s.*, f.cause, f.title, f.repo FROM sightings s JOIN findings f ON f.id=s.finding "
+                               "WHERE s.verdict='' AND f.state IN ('new','told') ORDER BY s.ts").fetchall()
+
     def due(self) -> list[sqlite3.Row]:
         """New causes seen often enough. One that came back after a fix needs a single sighting."""
+        now = fr.now_ms()
+        alive = self.db.execute("SELECT value FROM settings WHERE name='findings_reader'").fetchone()
+        waits = alive is not None and now - int(alive[0]) < HOUR
         return self.db.execute(
             "SELECT f.*, count(*) AS seen FROM findings f JOIN sightings s ON s.finding=f.id WHERE f.state='new' "
-            "GROUP BY f.id HAVING count(*)>=f.need OR f.back>0 ORDER BY count(*) DESC, f.id").fetchall()
+            "AND (s.verdict='real' OR (s.verdict='' AND s.ts<=?)) "
+            "GROUP BY f.id HAVING count(*)>=f.need OR f.back>0 ORDER BY count(*) DESC, f.id",
+            (now - READER_HOURS * HOUR if waits else now + HOUR,)).fetchall()
 
     def left(self) -> list[sqlite3.Row]:
         """Causes told once and not taken up since."""
@@ -316,13 +340,13 @@ class Findings:
         where = "" if everything else "WHERE f.state NOT IN ('done','ignored','outside') "
         return self.db.execute(
             "SELECT f.*, count(s.mark) AS seen, min(s.ts) AS first, max(s.ts) AS last FROM findings f "
-            f"LEFT JOIN sightings s ON s.finding=f.id {where}GROUP BY f.id ORDER BY f.kind, seen DESC, f.id").fetchall()
+            f"LEFT JOIN sightings s ON s.finding=f.id AND s.verdict<>'not' {where}GROUP BY f.id ORDER BY f.kind, seen DESC, f.id").fetchall()
 
     def get(self, number: int) -> sqlite3.Row | None:
         return next((row for row in self.rows(True) if row["id"] == number), None)
 
     def sightings(self, number: int, limit: int = -1) -> list[sqlite3.Row]:
-        return self.db.execute("SELECT * FROM sightings WHERE finding=? ORDER BY ts DESC LIMIT ?", (number, limit)).fetchall()
+        return self.db.execute("SELECT * FROM sightings WHERE finding=? AND verdict<>'not' ORDER BY ts DESC LIMIT ?", (number, limit)).fetchall()
 
     def move(self, number: int, state: str, **values: Any) -> None:
         names = "".join(f", {name}=?" for name in values)

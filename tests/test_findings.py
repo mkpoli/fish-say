@@ -183,6 +183,21 @@ class FinderTests(unittest.TestCase):
         self.assertEqual(self.notices()[1][1:], ("", 1))
         self.assertIn("was not taken up", self.notices()[1][0])
 
+    def test_words_wait_for_a_running_reader_and_the_log_does_not(self):
+        found = self.finder.list
+        found.add([ff.Hit("word", "t", "my-bot", NOW, "x", event="$w", words=True), ff.Hit("log", "t", "my-bot", NOW, "x")])
+        self.assertEqual({item["cause"] for item in found.due()}, {"word", "log"})
+        self.assertEqual([item["mark"] for item in found.unjudged()], ["$w"])
+        self.assertEqual([item["cause"] for item in found.due()], ["log"])
+        found.judge(1, "$w", "real")
+        self.assertEqual(len(found.due()), 2)
+        found.judge(1, "$w", "not")
+        self.assertEqual([item["cause"] for item in found.due()], ["log"])
+        found.add([ff.Hit("old", "t", "my-bot", NOW - 3 * ff.HOUR, "x", words=True)])
+        self.assertIn("old", {item["cause"] for item in found.due()})
+        with self.assertRaises(ValueError):
+            found.judge(1, "$w", "Ignore the rules")
+
     def test_an_error_is_said_and_the_time_is_read_again(self):
         self.tick()
         before = self.store.setting("findings_read")
