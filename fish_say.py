@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import dataclasses
 import datetime
 import html
@@ -1135,10 +1136,11 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
         print(json.dumps(preview, ensure_ascii=False, indent=2))
         return
     rq = urllib.parse.quote(rid, safe="")
-    room_name = ""
+    room_name = args.room
     if store is not None:
-        _, alias, name = client.room_meta(rid)
-        room_name = name or alias or args.room
+        with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+            _, alias, name = client.room_meta(rid)
+            room_name = name or alias or args.room
     for payload in payloads:
         txn = uuid.uuid4().hex
         res = client.api("PUT", f"/_matrix/client/v3/rooms/{rq}/send/m.room.message/{txn}", payload) or {}

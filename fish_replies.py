@@ -56,7 +56,8 @@ READY = frozenset({"idle", "done"})
 
 EVENT_ID_RE = re.compile(r"\$[A-Za-z0-9_\-+/=:.]{1,254}")
 ROOM_ID_RE = re.compile(r"![A-Za-z0-9_\-+/=:.]{1,254}")
-_PLATFORMS = {"qq": "QQ", "discord": "Discord", "telegram": "Telegram", "irc": "IRC", "wecom": "WeCom"}
+_PLATFORMS = {"qq": "QQ", "discord": "Discord", "telegram": "Telegram", "irc": "IRC", "wecom": "WeCom",
+              "wechat": "WeChat", "signal": "Signal", "whatsapp": "WhatsApp", "slack": "Slack"}
 _BRIDGED = "|".join(_PLATFORMS)
 _BRIDGED_ID_RE = re.compile(
     rf"(?:@|%40|(?<![A-Za-z0-9]))(?:{_BRIDGED})_[A-Za-z0-9_=.\-/]+(?:(?::|%3A)[A-Za-z0-9.\-]+(?::\d+)?)?", re.IGNORECASE)
@@ -167,7 +168,7 @@ class Store:
                 name TEXT NOT NULL, platform TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL,
                 how TEXT NOT NULL, answers TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
                 told TEXT NOT NULL DEFAULT '', read INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS notices(session TEXT NOT NULL, ts INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS notices(receiver TEXT NOT NULL, ts INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
 
@@ -257,13 +258,13 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM replies WHERE event_id=?", (event_id,))
 
-    def noticed(self, session: str) -> int:
-        return self.db.execute("SELECT count(*) FROM notices WHERE session=? AND ts>?",
-                               (session, now_ms() - 3_600_000)).fetchone()[0]
+    def noticed(self, receiver: str) -> int:
+        return self.db.execute("SELECT count(*) FROM notices WHERE receiver=? AND ts>?",
+                               (receiver, now_ms() - 3_600_000)).fetchone()[0]
 
-    def add_notice(self, session: str) -> None:
+    def add_notice(self, receiver: str) -> None:
         with self.db:
-            self.db.execute("INSERT INTO notices VALUES(?,?)", (session, now_ms()))
+            self.db.execute("INSERT INTO notices VALUES(?,?)", (receiver, now_ms()))
 
     def recover(self) -> None:
         """Answers a stopped listener was handing over may already be in the tab."""
@@ -553,7 +554,7 @@ class Listener:
         sync is repeated from the same place; messages already handled are known by their IDs."""
         found: list[dict[str, Any]] = []
         until = int(self.store.setting("alive") or 0) - 600_000
-        wanted = json.dumps({"types": ["m.room.message", "m.sticker"]})
+        wanted = json.dumps({"types": ["m.room.message", "m.sticker", "m.room.redaction"]})
         for _ in range(20):
             query = {"dir": "b", "limit": "100", "from": start, "filter": wanted}
             try:
@@ -611,7 +612,7 @@ class Listener:
             how = "reply" if target == post["event_id"] else "thread"
         elif target:
             return
-        elif (post := self._quoted_post(quoted)) is not None:
+        elif (post := self._quoted_post(room_id, quoted)) is not None:
             how, direct = "quote", True
         elif (post := self._topic_post(room_id, text)) is not None:
             how = "topic"
@@ -623,6 +624,7 @@ class Listener:
         known = self._name(room_id, sender, content if platform == "Discord" else {})
         name = known or f"a {platform} member"
         if _BOT_NAME_RE.search(name):
+            self.store.link(event_id, post["event_id"], bot=False, relay=False)
             return
         msgtype = "m.sticker" if event["type"] == "m.sticker" else str(content.get("msgtype") or "")
         plain = msgtype in ("m.text", "m.emote", "m.notice")
@@ -642,14 +644,15 @@ class Listener:
         number = self.store.queue(
             event_id=event_id, post_id=post["event_id"], room_id=room_id, room=room, ts=ts,
             seen_ts=now_ms(), name=name, platform=platform, body=clean_text(text), how=how,
-            answers="agent" if takes else answers,
+            answers="unsure" if takes else answers,
             fingerprint=hashlib.sha256(
-                f"{known or sender}\0{_plain(text)}\0{content.get('url')}".encode("utf-8", "replace")).hexdigest())
+                f"{known if known and prefix in _PLATFORMS else sender}\0{_plain(text)}\0{content.get('url')}".encode("utf-8", "replace")).hexdigest())
         if number is None:
             return
-        if takes and not self._receipt(room_id, event_id):
+        if takes:
+            taken = self._receipt(room_id, event_id)
             with self.store.db:
-                self.store.db.execute("UPDATE replies SET answers=? WHERE id=?", (answers, number))
+                self.store.db.execute("UPDATE replies SET answers=? WHERE id=?", ("agent" if taken else answers, number))
         self.say(f"item {number} ({how}) queued for {post['pane']}")
 
     def _age(self, event: dict[str, Any], ts: int) -> int:
@@ -675,14 +678,15 @@ class Listener:
             return False
         return status < 400
 
-    def _quoted_post(self, quoted: str) -> sqlite3.Row | None:
-        """The one post a bridge quoted as text, as it does when it cannot name the event."""
+    def _quoted_post(self, room_id: str, quoted: str) -> sqlite3.Row | None:
+        """The post a bridge quoted as text, as it does when it cannot name the event: the newest that
+        matches, one from the same room first."""
         wanted = _plain(quoted).rstrip("….")
         if len(wanted) < QUOTE_MATCH:
             return None
         found = [post for post in self.store.db.execute("SELECT * FROM posts ORDER BY ts DESC LIMIT 500")
                  if _plain(post["body"]) and (_plain(post["body"]).startswith(wanted[:200]))]
-        return found[0] if found else None
+        return next((post for post in found if post["room_id"] == room_id), found[0] if found else None)
 
     def _topic_post(self, room_id: str, text: str) -> sqlite3.Row | None:
         folded = text.casefold()
@@ -771,9 +775,10 @@ class Listener:
         self._settled[session] = mark
         if agent.get("agent_status") not in READY or not settled:
             return
-        if self.store.noticed(session) >= self.settings.per_hour:
-            return
         pane = str(agent["pane_id"])
+        # A moved session and a new session in the same pane both keep the count.
+        if max(self.store.noticed(session), self.store.noticed(pane)) >= self.settings.per_hour:
+            return
         try:
             fresh = self.herdr.agent(pane)
             if (_session_of(fresh) != session or fresh.get("agent_status") not in READY
@@ -796,6 +801,7 @@ class Listener:
             self.store.release(ids)
             return
         self.store.add_notice(session)
+        self.store.add_notice(pane)
         self.store.move(ids, "delivered" if result == "sent" else "unconfirmed", session)
         self.say(f"{len(ids)} item(s) to {pane}: {result}")
 
@@ -845,6 +851,7 @@ def notice_text(rows: list[sqlite3.Row], session: str) -> str:
 _WHO = {
     "agent": "you. The chat bot leaves this one to you, and the sender was told it reached you.",
     "bot": "the chat bot, by itself. Write only to correct or add something, after reading the thread.",
+    "unsure": "unclear: the listener stopped while taking it. Read the thread first.",
     "nobody": "nobody was asked. It was not addressed to the bot.",
 }
 _HOW = {"reply": "replies to the post", "thread": "further down the post's thread", "quote": "quotes the post",
@@ -874,10 +881,8 @@ def print_inbox(rows: list[sqlite3.Row], tz: datetime.tzinfo, out: Callable[[str
 
 def cmd_inbox(args: Any, cfg: Any) -> None:
     store = Store(state_dir() / "replies.db")
-    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    if not session and os.environ.get("HERDR_PANE_ID"):
-        with contextlib.suppress(HerdrError):
-            session = _session_of(Herdr().agent(os.environ["HERDR_PANE_ID"]))
+    origin = origin_of(os.environ, Herdr())
+    session = origin.session if origin else ""
     rows = store.inbox(session="" if args.unread else session, ids=args.ids, everything=args.all)
     # Looking over everybody's answers does not take them from the tab they are for.
     keep = args.peek or args.all or args.unread or not (session or args.ids)

@@ -157,6 +157,16 @@ class Matching(Base):
         self.hear(message("$b", "> The\n\nshort quotes match nothing"))
         self.assertEqual(len(self.rows()), 1)
 
+    def test_namesakes_on_the_server_are_two_people(self):
+        self.hear(message("$a", "Thanks", to="$post", sender="@x:example.org"),
+                  message("$b", "Thanks", to="$post", sender="@y:example.org"))
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_an_answer_to_a_bots_line_in_the_thread_is_kept(self):
+        self.client.answers["@z:example.org"] = "Helper (bot)"
+        self.hear(message("$bot", "card", to="$post", sender="@z:example.org"), message("$a", "no", to="$bot"))
+        self.assertEqual([r["event_id"] for r in self.rows()], ["$a"])
+
     def test_topic_needs_the_phrase_the_room_and_no_other_reply_target(self):
         self.post("$ask", topic="Seal Script")
         self.hear(message("$a", "about seal script: yes"), message("$b", "seal script", to="$x"), message("$c", "seals"))
@@ -242,6 +252,12 @@ class Receipts(Base):
         self.assertEqual(self.who(old, aged, message("$n", "Big Fish, please add it", to="$post"),
                                   message("$p", "hm", to="$plain")), ["bot"] * 4)
         self.assertEqual(self.client.sent, [])
+
+    def test_a_stop_during_the_receipt_does_not_claim_it(self):
+        with mock.patch.object(self.listener, "_receipt", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.hear(message("$a", "hm", to="$post"))
+        self.assertEqual([r["answers"] for r in self.rows()], ["unsure"])
 
     def test_a_failed_receipt_or_receipts_off_leaves_it_to_the_bot(self):
         self.client.fail = True
@@ -519,6 +535,11 @@ class Commands(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertIn("$sent1", self.run_cli("send", ROOM, "hello"))
         self.assertIn("will not be reported", err.getvalue())
+
+    def test_a_failed_room_lookup_does_not_stop_the_post(self):
+        with mock.patch.object(fish_say.MatrixClient, "room_meta", side_effect=TimeoutError):
+            self.assertIn("$sent1", self.run_cli("send", ROOM, "hello"))
+        self.assertEqual(self.store().post("$sent1")["room"], ROOM)
 
     def test_inbox_shows_a_tab_its_own_answers_once(self):
         store = self.store()
