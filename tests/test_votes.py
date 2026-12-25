@@ -154,7 +154,7 @@ class Reading(unittest.TestCase):
 
     def test_plain_no(self):
         self.read("no", "不要", "不可以", "先不要，圖太小", "不行", "No", "don't merge", "👎", "だめ", "反對", "可以不要嗎", "not yet",
-                  "yes... no wait", "いいえ", "hold", "I object", "不", "先停", "駁回", "❌")
+                  "yes... no wait", "いいえ", "hold", "I object", "I have an objection", "不", "不，有錯字", "先停", "駁回", "❌")
 
     def test_a_yes_with_a_condition_is_not_a_yes(self):
         self.read("change", "可以，但是標題要改", "ok but fix the title", "好的，建議字再大一點")
@@ -288,13 +288,18 @@ class Hearing(Base):
                                              "m.in_reply_to": {"event_id": "$earlier"}}
         self.hear(thread)
         self.assertEqual(self.verdict(), "no")
+        self.hear(edit("$t", "可以"))
+        self.assertEqual(self.votes.standing(self.q)[MEMBER][0], "")
 
     def test_an_answer_that_overtakes_the_record_is_counted(self):
         self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=8, head=HEAD, base="main", diff="d", text="x",
                            lang="zh-Hant", requester="", session=SESSION, tab="", pane="w1:p1", asked=self.now)
-        with mock.patch.object(fv.time, "sleep", lambda _: self.votes.posted(2, "$late")):
-            self.hear(message("$a", "不要", to="$late"))
-        self.assertEqual([v["value"] for v in self.votes.votes(2)], ["no"])
+        self.hear(message("$a", "不要", to="$late"), reaction("$b", "👎", to="$late-picture"))
+        self.votes.posted(2, "$late")
+        self.tick()
+        self.votes.also(2, "$late-picture")
+        self.tick()
+        self.assertEqual([v["value"] for v in self.votes.votes(2)], ["no", "no"])
 
     def test_misshapen_relations_are_survived(self):
         for relates in ({"m.in_reply_to": "bad"}, {"rel_type": "m.annotation", "event_id": ["x"]}, "x", {"rel_type": 3}):
@@ -499,8 +504,12 @@ class Commands(Base):
     def test_only_the_coordinator_tab_settles(self):
         self.hear(reaction("$n", "👎"))
         args = argparse.Namespace(ask=self.q, answer="yes")
+        self.store.set(read_to=str(self.now + 10**9))
         with self.assertRaisesRegex(SystemExit, "only the coordinator"):
             self.run_as(SESSION, fv.cmd_settle, args, self.cfg, self.client)
+        with mock.patch.object(self.votes, "read_up_to_now", lambda: self.hear(reaction("$l", "👎", sender=SECOND))):
+            with self.assertRaisesRegex(SystemExit, "something new"):
+                self.run_as(COORD, fv.cmd_settle, args, self.cfg, self.client)
         self.run_as(COORD, fv.cmd_settle, args, self.cfg, self.client)
         self.assertEqual(self.tick(), "approved")
         self.store.set(read_to=str(self.now + 10**9))

@@ -127,8 +127,8 @@ _YES = frozenset("""可以 可 好 好的 行 同意 贊成 赞成 支持 合 �
     네 예 좋아 좋아요 좋습니다 찬성 찬성합니다 được đồngý ok的 okok""".split())
 _THANKS = frozenset("""謝謝 谢谢 多謝 多谢 辛苦 辛苦了 很好 真好 不錯 不错 厲害 厉害 太好了 棒 很棒 讚 赞 thanks thankyou thx great nice good
     goodwork ありがとう ありがとうございます お疲れ様 감사합니다 고마워요 cảmơn 🐳 🎉 🙏 😄 😊""".split())
-_NO = re.compile(r"^\W*[不否]\W*$|不要(?!緊|紧)|不用|不必|不了|先停|暫停|暂停|停止|駁回|驳回|異議|异议|否決|否决|拒絕|拒绝|不可以|不行|不好|不同意|不贊成|不赞成|不支持|不合|不是|不能|不想|不該|不该|(?<![特分區区識识類类性個个])[別别](?!的)|先等|等等|暫緩|暂缓|反對|反对|勿"
-                 r"|[👎❌🛑⛔🚫🙅✋]|\bno\b|\bnope\b|\bnot\b|\bdon.?t\b|\bwait\b|\bnever\b|\bhold\b|\bstop\b|\breject|\bveto|\bpause\b|\bcan.?t\b|\bcannot\b|\bwon.?t\b|\bagainst\b|\bobject\b|いいえ|待って|ストップ|いらない|だめ|ダメ|駄目|反対|やめ|しない|안돼|안\s돼|반대|보류|중단|아뇨|dừng|chờ|đừng|아니|không", re.IGNORECASE)
+_NO = re.compile(r"^\W*[不否](?:\W|$)|不要(?!緊|紧)|不用|不必|不了|先停|暫停|暂停|停止|駁回|驳回|異議|异议|否決|否决|拒絕|拒绝|不可以|不行|不好|不同意|不贊成|不赞成|不支持|不合|不是|不能|不想|不該|不该|(?<![特分區区識识類类性個个])[別别](?!的)|先等|等等|暫緩|暂缓|反對|反对|勿"
+                 r"|[👎❌🛑⛔🚫🙅✋]|\bno\b|\bnope\b|\bnot\b|\bdon.?t\b|\bwait\b|\bnever\b|\bhold\b|\bstop\b|\breject|\bveto|\bpause\b|\bcan.?t\b|\bcannot\b|\bwon.?t\b|\bagainst\b|\bobject|いいえ|待って|ストップ|いらない|だめ|ダメ|駄目|反対|やめ|しない|안돼|안\s돼|반대|보류|중단|아뇨|dừng|chờ|đừng|아니|không", re.IGNORECASE)
 _NOT_NO = re.compile(r"不錯|不错|不是問題|不是问题|\bno problem\b|\bwhy not\b", re.IGNORECASE)
 _CHANGE = re.compile(r"但|不過|不过|只是|如果|除非|改|換|换|先|建議|建议|希望|應該|应该|\bbut\b|\bif\b|\bafter\b|\bchange\b|\bexcept\b"
                      r"|\bunless\b|\bshould\b|けど|ただ|直し|変え|하지만|지만|바꿔", re.IGNORECASE)
@@ -326,6 +326,7 @@ class Votes:
         self.dry_run = dry_run
         self.say = say
         self._tried: dict[int, float] = {}
+        self._early: list[tuple[int, str, str, dict[str, Any], Callable[..., str]]] = []
         self._polled: dict[int, float] = {}
         self._newcomers: dict[str, float] = {}
         self.db.executescript("""
@@ -339,7 +340,8 @@ class Votes:
             CREATE TABLE IF NOT EXISTS ask_posts(event_id TEXT PRIMARY KEY, ask INTEGER NOT NULL, only_for TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS votes(
                 event_id TEXT PRIMARY KEY, ask INTEGER NOT NULL, account TEXT NOT NULL, name TEXT NOT NULL,
-                value TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL, removed INTEGER NOT NULL DEFAULT 0);
+                value TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL, may_agree INTEGER NOT NULL,
+                removed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS clarified(ask INTEGER NOT NULL, person TEXT NOT NULL, PRIMARY KEY(ask, person));
             CREATE TABLE IF NOT EXISTS known_since(account TEXT PRIMARY KEY, day INTEGER NOT NULL);
         """)
@@ -370,6 +372,9 @@ class Votes:
 
     def votes(self, ask: int) -> list[sqlite3.Row]:
         return self.db.execute("SELECT * FROM votes WHERE ask=? ORDER BY ts, rowid", (ask,)).fetchall()
+
+    def objections(self, ask: int) -> list[str]:
+        return sorted(v["event_id"] for v in self.votes(ask) if v["value"] in ("no", "change") and not v["removed"])
 
     def move(self, ask: int, state: str, result: str = "", **more: Any) -> None:
         with self.db:
@@ -428,12 +433,6 @@ class Votes:
     def _place(self, target: str, sender: str) -> tuple[sqlite3.Row | None, bool]:
         """The question a message answers, and whether a yes may be given there by this sender."""
         post = self.db.execute("SELECT * FROM ask_posts WHERE event_id=?", (target,)).fetchone()
-        for _ in range(20):
-            # A question on its way out: its number is known a moment after the room sees it.
-            if post is not None or not self.db.execute("SELECT 1 FROM asks WHERE state='asking'").fetchone():
-                break
-            time.sleep(0.1)
-            post = self.db.execute("SELECT * FROM ask_posts WHERE event_id=?", (target,)).fetchone()
         if post is None:
             return None, False
         return self.ask(post["ask"]), post["only_for"] in ("", sender)
@@ -462,7 +461,13 @@ class Votes:
         if ask is None and in_thread:
             # Said in the question's thread without replying to it: heard as an objection, never as a yes.
             ask, may_agree = self._place(str(relates.get("event_id") or ""), sender)[0], False
-        if ask is None or ask["room_id"] != room_id:
+        if ask is None:
+            # Perhaps a question on its way out: its number is known a moment after the room sees it.
+            about = target or relates.get("event_id")
+            if isinstance(about, str) and about:
+                self._early = [*self._early[-499:], (fr.now_ms(), about, room_id, event, name_of)]
+            return ""
+        if ask["room_id"] != room_id:
             return ""
         if ask["state"] not in ("open", "approved", "coordinator"):
             # The vote is over; what is said now is an ordinary answer for the tab.
@@ -484,8 +489,8 @@ class Votes:
         if not may_agree and value not in ("no", "change"):
             return ""
         with self.db:
-            self.db.execute("INSERT INTO votes VALUES(?,?,?,?,?,?,?,0)",
-                            (event_id, ask["id"], sender, name, value, text, fr.now_ms()))
+            self.db.execute("INSERT INTO votes VALUES(?,?,?,?,?,?,?,?,0)",
+                            (event_id, ask["id"], sender, name, value, text, fr.now_ms(), int(may_agree)))
         self.log("answer", ask["id"], account=sender, value=value, message=event_id)
         self.say(f"question {ask['id']}: {value}")
         if value == "unclear" and ask["state"] == "open":
@@ -500,6 +505,8 @@ class Votes:
         body = str((fresh if isinstance(fresh, dict) else {}).get("body") or "")
         plain = isinstance(fresh, dict) and fresh.get("msgtype") == "m.text"
         value = read_answer(fr.split_quote(body)[1], self.names) if plain else "unclear"
+        if value == "yes" and not vote["may_agree"]:
+            value = "unclear"
         if value != vote["value"]:
             with self.db:
                 self.db.execute("UPDATE votes SET value=?, text=?, ts=? WHERE event_id=?",
@@ -663,6 +670,12 @@ class Votes:
     def tick(self) -> None:
         """Look at every open question. Runs only right after a sync that succeeded, so a withdrawn yes or a
         late objection has been read."""
+        waiting, self._early = self._early, []
+        for early in waiting:
+            if self.db.execute("SELECT 1 FROM ask_posts WHERE event_id=?", (early[1],)).fetchone():
+                self.hear(*early[2:])
+            elif fr.now_ms() - early[0] < 600_000:
+                self._early.append(early)
         if self.stopped():
             return
         for ask in self.asks("open", "approved"):
@@ -691,7 +704,7 @@ class Votes:
             self._tell(ask, "was declined by the owner. Do not merge it.")
             return
         if verdict == "no":
-            mark = ",".join(sorted(v["event_id"] for v in self.votes(number) if v["value"] in ("no", "change") and not v["removed"]))
+            mark = ",".join(self.objections(number))
             if mark != ask["told"]:
                 with self.db:
                     self.db.execute("UPDATE asks SET told=? WHERE id=?", (mark, number))
@@ -884,13 +897,17 @@ def cmd_settle(args: argparse.Namespace, cfg: Any, client: Any) -> None:
         if args.answer == "yes":
             if any(entry[2] & votes.settings.owners and entry[0] == "no" for entry in votes.standing(ask["id"]).values()):
                 raise VoteError("the owner said no")
+            seen = votes.objections(ask["id"])
+            votes.read_up_to_now()
             votes.ready(ask)
+            if votes.objections(ask["id"]) != seen or votes.ask(args.ask)["state"] != ask["state"]:
+                raise VoteError(f"something new was said; read fish-say asks {args.ask} first")
     except (VoteError, NotYet, fr.HerdrError) as error:
         sys.exit(f"not settled: {error}")
     if args.answer == "yes":
         # Objections known to the coordinator are overruled; a later one stops the merge again.
         with votes.db:
-            votes.db.execute("UPDATE votes SET removed=2 WHERE ask=? AND removed=0 AND value IN ('no','change')", (ask["id"],))
+            votes.db.executemany("UPDATE votes SET removed=2 WHERE event_id=?", [(vote,) for vote in seen])
         votes.move(ask["id"], "approved", "settled by the coordinator")
         votes._tell(ask, f"was approved by the coordinator. Run fish-say merge-check {ask['id']} and merge exactly the commit it names, "
                          "then deploy, check the live site and report with a screenshot as a reply to the question.")

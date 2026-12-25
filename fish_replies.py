@@ -520,6 +520,7 @@ class Listener:
 
     def cycle(self, timeout_ms: int) -> None:
         since = self.store.setting("since")
+        read_to = now_ms()  # What was said before the request is certain to be in the answer.
         wanted = {"types": self._types(), "limit": 100}
         nothing = {"types": [], "limit": 0}
         query = {
@@ -531,7 +532,6 @@ class Listener:
             query["since"] = since
         answer = self._get("/_matrix/client/v3/sync?" + urllib.parse.urlencode(query), timeout_ms / 1000 + 30)
         self._synced_at = time.monotonic()
-        read_to = now_ms()
         token = answer.get("next_batch")
         if not isinstance(token, str):
             raise ListenError("sync without next_batch")
