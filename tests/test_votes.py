@@ -294,12 +294,13 @@ class Hearing(Base):
     def test_an_answer_that_overtakes_the_record_is_counted(self):
         self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=8, head=HEAD, base="main", diff="d", text="x",
                            lang="zh-Hant", requester="", session=SESSION, tab="", pane="w1:p1", asked=self.now)
-        self.hear(message("$a", "不要", to="$late"), reaction("$b", "👎", to="$late-picture"))
+        self.hear(message("$a", "可以", to="$late"), edit("$a", "不要"), reaction("$b", "👎", to="$late-picture", sender=SECOND),
+                  reaction("$c", "👍", to="$late", sender=OWNER), removal("$c", sender=OWNER))
         self.votes.posted(2, "$late")
-        self.tick()
+        self.votes.replay()
         self.votes.also(2, "$late-picture")
-        self.tick()
-        self.assertEqual([v["value"] for v in self.votes.votes(2)], ["no", "no"])
+        self.votes.replay()
+        self.assertEqual({who: entry[0] for who, entry in self.votes.standing(2).items()}, {MEMBER: "no", SECOND: "no"})
 
     def test_misshapen_relations_are_survived(self):
         for relates in ({"m.in_reply_to": "bad"}, {"rel_type": "m.annotation", "event_id": ["x"]}, "x", {"rel_type": 3}):
@@ -440,6 +441,8 @@ class Commands(Base):
         self.image.write_bytes(b"\x89PNG....")
         self.client.resolve_room = lambda room: ROOM
         self.client.room_meta = lambda room: (ROOM, "#zh:example.org", "中文")
+        self.client.is_single_lang_room = lambda spec, room: self.single
+        self.single = True
         self.posts = []
 
     def run_as(self, session, function, *args):
@@ -448,13 +451,14 @@ class Commands(Base):
             function(*args)
         return out.getvalue()
 
-    def ask(self, text="新的頁面列出五百個字", pr=f"{REPO}#8", image=None):
+    def ask(self, *text, pr=f"{REPO}#8", image=None, to=None, lang=None):
         def post(room, body, images, tab, sent):
             self.posts.append(body)
-            sent("$new")
-            sent("$new-picture")
-        args = argparse.Namespace(room="zh", pr=pr, image=str(image or self.image), link=None, lang=None, notify_tab=None,
-                                  requested_by=None, dry_run=False, text=[text])
+            event = "$new" if len(self.posts) == 1 else f"$new{len(self.posts)}"
+            sent(event)
+            sent(event + "-picture")
+        args = argparse.Namespace(room="zh" if self.single else "atlas", pr=pr, image=str(image or self.image), link=None, lang=lang, notify_tab=None,
+                                  requested_by=None, dry_run=False, to=to, text=list(text) or ["新的頁面列出五百個字"])
         return self.run_as(SESSION, fv.cmd_ask_merge, args, self.cfg, self.client, post)
 
     def check(self):
@@ -465,6 +469,24 @@ class Commands(Base):
         self.assertIn("https://github.com/mkpoli/site/pull/8", self.posts[0])
         self.hear(reaction("$x", "👍", to="$new"), message("$y", "可以", to="$new-picture", sender=SECOND))
         self.assertEqual(len(self.votes.votes(2)), 2)
+
+    def test_the_languages_of_a_question(self):
+        self.single = False
+        self.client.room_meta = lambda room: (ROOM, "#atlas:example.org", "atlas")
+        with self.assertRaisesRegex(SystemExit, "four quoted sentences"):
+            self.ask()
+        with self.assertRaisesRegex(SystemExit, "--lang"):
+            self.ask(to="allen")
+        four = ["新增一頁。", "새 頁이 있습니다.", "新しいページです。", "There is a new page."]
+        self.ask(*four)
+        self.assertEqual(fish_say.missing_announcement_languages(self.posts[0]), [])
+        self.assertTrue(all(part in self.posts[0] for part in four))
+        self.hear(message("$u", "？", to="$new"))
+        self.assertEqual(self.client.sent[0][1]["body"], fv._CLARIFY["multi"])
+        self.votes.move(2, "merged")
+        self.ask(to="allen", lang="zh-Hans", pr=f"{REPO}#9")
+        self.assertIn("@allen老师，新的頁面", self.posts[1])
+        self.assertEqual(fish_say.check_chinese_reply_courtesy(self.posts[1], ["allen"]), [])
 
     def test_what_may_not_be_asked(self):
         for text in ("新的頁面在 /home/someone/x 裡面", "這次只花 $0.50 就可以更新", "@qq_12345:example.org 要的新功能頁面", "短"):
@@ -481,7 +503,7 @@ class Commands(Base):
             sys_exit = SystemExit("refused")
             raise sys_exit
         args = argparse.Namespace(room="zh", pr=f"{REPO}#8", image=str(self.image), link=None, lang=None, notify_tab=None,
-                                  requested_by=None, dry_run=False, text=["新的頁面列出五百個字"])
+                                  requested_by=None, dry_run=False, to=None, text=["新的頁面列出五百個字"])
         with self.assertRaises(SystemExit):
             self.run_as(SESSION, fv.cmd_ask_merge, args, self.cfg, self.client, post)
         self.assertIsNone(self.votes.ask(2))
@@ -515,6 +537,13 @@ class Commands(Base):
         self.store.set(read_to=str(self.now + 10**9))
         self.assertIn("OK to merge", self.check())
         self.hear(reaction("$m", "👎", sender=SECOND))
+        self.assertEqual(self.tick(), "open")
+
+    def test_a_rewritten_objection_stands_again_after_settling(self):
+        self.hear(message("$n", "不要，字小", to="$q"))
+        self.store.set(read_to=str(self.now + 10**9))
+        self.run_as(COORD, fv.cmd_settle, argparse.Namespace(ask=self.q, answer="yes"), self.cfg, self.client)
+        self.hear(edit("$n", "不要，會刪資料"))
         self.assertEqual(self.tick(), "open")
 
     def test_the_owners_no_cannot_be_settled_away(self):

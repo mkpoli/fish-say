@@ -552,6 +552,8 @@ class Listener:
                 except (KeyError, TypeError, ValueError, AttributeError) as error:
                     # One misshapen event must not stop the stream.
                     self.say(f"skipped an event: {type(error).__name__}")
+        if self.votes:
+            self.votes.replay()
         self.store.set(since=token, alive=str(now_ms()), receipts="1" if self.settings.receipts else "0",
                        voting="1" if self.votes else "0", read_to=str(read_to))
 

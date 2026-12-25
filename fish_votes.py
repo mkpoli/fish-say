@@ -332,7 +332,7 @@ class Votes:
         self.dry_run = dry_run
         self.say = say
         self._tried: dict[int, float] = {}
-        self._early: list[tuple[int, str, str, dict[str, Any], Callable[..., str]]] = []
+        self._early: list[tuple[int, set[str], str, dict[str, Any], Callable[..., str]]] = []
         self._polled: dict[int, float] = {}
         self._newcomers: dict[str, float] = {}
         self.db.executescript("""
@@ -448,7 +448,9 @@ class Votes:
         answer the asking tab should read, and nothing for everything else."""
         kind, sender, content = event.get("type"), event["sender"], event["content"]
         if kind == "m.room.redaction":
-            self._removed(sender, str(event.get("redacts") or content.get("redacts") or ""))
+            target = str(event.get("redacts") or content.get("redacts") or "")
+            if not self._removed(sender, target):
+                self._hold(room_id, event, name_of, target)
             return ""
         relates = content.get("m.relates_to")
         if kind not in ("m.reaction", "m.room.message") or not isinstance(relates, dict):
@@ -457,7 +459,10 @@ class Votes:
         if not fr.EVENT_ID_RE.fullmatch(event_id):
             return ""
         if relates.get("rel_type") == "m.replace":
-            return self._edited(sender, str(relates.get("event_id") or ""), content)
+            heard = self._edited(sender, str(relates.get("event_id") or ""), content)
+            if not heard:
+                self._hold(room_id, event, name_of, relates.get("event_id"))
+            return heard
         reply = relates.get("m.in_reply_to")
         in_thread = relates.get("rel_type") == "m.thread"
         target = reply.get("event_id") if isinstance(reply, dict) and not (in_thread and relates.get("is_falling_back")) else ""
@@ -468,10 +473,7 @@ class Votes:
             # Said in the question's thread without replying to it: heard as an objection, never as a yes.
             ask, may_agree = self._place(str(relates.get("event_id") or ""), sender)[0], False
         if ask is None:
-            # Perhaps a question on its way out: its number is known a moment after the room sees it.
-            about = target or relates.get("event_id")
-            if isinstance(about, str) and about:
-                self._early = [*self._early[-499:], (fr.now_ms(), about, room_id, event, name_of)]
+            self._hold(room_id, event, name_of, target, relates.get("event_id"))
             return ""
         if ask["room_id"] != room_id:
             return ""
@@ -503,6 +505,26 @@ class Votes:
             self._clarify(ask, event_id, sender)
         return "unclear" if value == "unclear" else "vote"
 
+    def _hold(self, room_id: str, event: dict[str, Any], name_of: Callable[..., str], *about: Any) -> None:
+        """Keep an event for ten minutes: it may concern a question on its way out, whose number is known only
+        a moment after the room sees it."""
+        targets = {target for target in about if isinstance(target, str) and target}
+        if targets:
+            self._early.append((fr.now_ms(), targets, room_id, event, name_of))
+            del self._early[:-5000]
+
+    def replay(self) -> None:
+        """Hear the kept events whose question or answer is known by now. Runs before a sync is recorded as read."""
+        kept = []
+        for early in list(self._early):
+            marks = ",".join("?" * len(early[1]))
+            if self.db.execute(f"SELECT 1 FROM ask_posts WHERE event_id IN ({marks}) UNION SELECT 1 FROM votes "
+                               f"WHERE event_id IN ({marks})", (*early[1], *early[1])).fetchone():
+                self.hear(*early[2:])
+            elif fr.now_ms() - early[0] < 600_000:
+                kept.append(early)
+        self._early = kept
+
     def _edited(self, sender: str, target: str, content: Mapping[str, Any]) -> str:
         vote = self.db.execute("SELECT * FROM votes WHERE event_id=? AND account=?", (target, sender)).fetchone()
         if vote is None:
@@ -513,28 +535,32 @@ class Votes:
         value = read_answer(fr.split_quote(body)[1], self.names) if plain else "unclear"
         if value == "yes" and not vote["may_agree"]:
             value = "unclear"
-        if value != vote["value"]:
+        text = fr.clean_text(fr.split_quote(body)[1])
+        if value != vote["value"] or (value != "yes" and text != vote["text"]):
             with self.db:
-                self.db.execute("UPDATE votes SET value=?, text=?, ts=? WHERE event_id=?",
-                                (value, fr.clean_text(body), fr.now_ms(), target))
+                # A rewritten objection stands again after the coordinator overruled the earlier wording.
+                self.db.execute("UPDATE votes SET value=?, text=?, ts=?, removed=CASE removed WHEN 2 THEN 0 ELSE removed END "
+                                "WHERE event_id=?",
+                                (value, text, fr.now_ms(), target))
             self.log("edited", vote["ask"], account=sender, value=value, message=target)
         return "vote"
 
-    def _removed(self, sender: str, target: str) -> None:
+    def _removed(self, sender: str, target: str) -> bool:
         vote = self.db.execute("SELECT * FROM votes WHERE event_id=? AND removed=0", (target,)).fetchone()
         if vote is not None:
             # An objection stays until the person who made it takes it back; a moderator cannot do so for them.
             if vote["value"] != "yes" and sender != vote["account"]:
                 self.log("removal ignored", vote["ask"], account=vote["account"], value=vote["value"])
-                return
+                return True
             with self.db:
                 self.db.execute("UPDATE votes SET removed=1, text='' WHERE event_id=?", (target,))
             self.log("removed", vote["ask"], account=vote["account"], value=vote["value"])
-            return
+            return True
         ask = self.db.execute("SELECT * FROM asks WHERE event_id=? AND state IN ('open','approved')", (target,)).fetchone()
         if ask is not None:
             self.move(ask["id"], "coordinator", "the question was deleted in the room")
             self._tell(ask, "was deleted in the room, so the vote is over and nothing may be merged on it.", coordinator=True)
+        return ask is not None
 
     def _send(self, room_id: str, body: str, reply_to: str, mention: str = "") -> str:
         """Post in the question's thread; the marker keeps the chat bot from answering replies to it."""
@@ -676,12 +702,6 @@ class Votes:
     def tick(self) -> None:
         """Look at every open question. Runs only right after a sync that succeeded, so a withdrawn yes or a
         late objection has been read."""
-        waiting, self._early = self._early, []
-        for early in waiting:
-            if self.db.execute("SELECT 1 FROM ask_posts WHERE event_id=?", (early[1],)).fetchone():
-                self.hear(*early[2:])
-            elif fr.now_ms() - early[0] < 600_000:
-                self._early.append(early)
         if self.stopped():
             return
         for ask in self.asks("open", "approved"):
@@ -710,7 +730,7 @@ class Votes:
             self._tell(ask, "was declined by the owner. Do not merge it.")
             return
         if verdict == "no":
-            mark = ",".join(self.objections(number))
+            mark = ",".join(f"{v['event_id']}:{v['ts']}" for v in self.votes(number) if v["event_id"] in self.objections(number))
             if mark != ask["told"]:
                 with self.db:
                     self.db.execute("UPDATE asks SET told=? WHERE id=?", (mark, number))
@@ -825,7 +845,7 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
         text = " ".join(texts)
         if not 10 <= len(text) <= 500:
             raise VoteError("say in 10 to 500 characters what changes for a reader")
-        if PRIVATE_RE.search(text):
+        if PRIVATE_RE.search(text) or PRIVATE_RE.search(args.to or ""):
             raise VoteError("the question contains an account, a cost, a local path or a local address")
         image = Path(args.image).expanduser()
         if not image.is_file() or image.read_bytes()[:4] not in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xdb"):
@@ -842,8 +862,9 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
         if link and not opens_for_members(link):
             raise VoteError("the link does not open for members; leave it out or give a page that does")
         requester = _requester(votes, args.requested_by) if args.requested_by else ""
-        code = alias.lstrip("#").split(":", 1)[0]
-        lang = "multi" if multi else args.lang or {"zh": "zh-Hant"}.get(code, code if code in LANGUAGES else "")
+        codes = [part.strip().lstrip("#").split(":", 1)[0].casefold() for part in (args.room, alias)]
+        code = next((part for part in codes if part in ("zh", *LANGUAGES)), "")
+        lang = "multi" if multi else args.lang or {"zh": "zh-Hant"}.get(code, code)
         if not lang:
             raise VoteError("name the person's language with --lang")
         said = texts if multi else (_TO[lang].format(args.to) if args.to else "") + text
@@ -911,10 +932,10 @@ def cmd_settle(args: argparse.Namespace, cfg: Any, client: Any) -> None:
         if args.answer == "yes":
             if any(entry[2] & votes.settings.owners and entry[0] == "no" for entry in votes.standing(ask["id"]).values()):
                 raise VoteError("the owner said no")
-            seen = votes.objections(ask["id"])
+            seen, before = votes.objections(ask["id"]), [tuple(vote) for vote in votes.votes(ask["id"])]
             votes.read_up_to_now()
             votes.ready(ask)
-            if votes.objections(ask["id"]) != seen or votes.ask(args.ask)["state"] != ask["state"]:
+            if [tuple(vote) for vote in votes.votes(ask["id"])] != before or votes.ask(args.ask)["state"] != ask["state"]:
                 raise VoteError(f"something new was said; read fish-say asks {args.ask} first")
     except (VoteError, NotYet, fr.HerdrError) as error:
         sys.exit(f"not settled: {error}")
