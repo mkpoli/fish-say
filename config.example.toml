@@ -57,3 +57,21 @@ receipts = false
 # Notices per tab per hour, and the hours a tab may stay busy before the coordinator is told.
 per_hour = 6
 busy_hours = 6
+
+[findings]
+# `fish-say listen`: collect failures of the chat bot and of agents, one entry per cause, and tell the tab that owns the part.
+enabled = false
+# Prints the chat bot's log with ISO times. {since} becomes a time in seconds.
+# log_command = ["ssh", "bot@example.org", "journalctl -u my-bot --since @{since} --no-pager -o short-iso"]
+# Minutes between looks, and notices per hour over all tabs.
+minutes = 15
+per_hour = 3
+# The repository of the chat bot, and the hosts whose failures are ours.
+bot_repo = "my-bot"
+site_hosts = ["example.org"]
+# Words in a message that place it in another repository.
+[findings.areas]
+# "roadmap|cropping" = "my-site"
+# The tab of each repository's owner. Without one the coordinator is told.
+[findings.owners]
+# my-bot = "My bot"
