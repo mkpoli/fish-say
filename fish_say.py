@@ -974,12 +974,17 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> None:
 
 def cmd_ask_merge(args: argparse.Namespace, cfg: Config) -> None:
     client = MatrixClient(cfg)
+    person = None
+    if args.to:
+        person, args.to = _resolve_mention(args.to, client.room_members(client.resolve_room(args.room)))
+        if not args.to or args.to.startswith("@"):
+            sys.exit("not asked: that member has no display name to address")
 
     def post(room_id: str, body: str, images: list[str], notify_tab: str | None, sent: Callable[[str], None]) -> None:
         cmd_send(argparse.Namespace(
-            room=room_id, message=[body], image=images, notify_tab=notify_tab, reply_to=None, mention=None, model=None,
+            room=room_id, message=[body], image=images, notify_tab=notify_tab, reply_to=None, mention=[person] if person else None, model=None,
             no_model_emoji=False, dry_run=False, allow_cantonese=False, allow_yuxi=False, allow_terms=False,
-            single_lang=False, force=False, topic=None, no_notify=False), cfg, client, sent)
+            single_lang=person is not None, force=False, topic=None, no_notify=False), cfg, client, sent)
 
     fish_votes.cmd_ask_merge(args, cfg, client, post)
 
@@ -1226,10 +1231,12 @@ def main(argv: list[str] | None = None) -> None:
     p_ask.add_argument("--image", required=True, help="One picture of the change (PNG or JPEG)")
     p_ask.add_argument("--link", help="A page that opens for members (default: the pull request, when it is public)")
     p_ask.add_argument("--lang", choices=fish_votes.LANGUAGES, help="Language of the question (default: the room's)")
+    p_ask.add_argument("--to", metavar="NAME", help="Address one member, in their language only (others may still answer)")
     p_ask.add_argument("--requested-by", metavar="LINK", help="matrix.to link of the message that asked for the feature")
     p_ask.add_argument("--notify-tab", metavar="TAB", help="Tell another herdr tab the result")
     p_ask.add_argument("--dry-run", action="store_true", help="Check everything and print the question without posting")
-    p_ask.add_argument("text", nargs="+", help="What changes for a reader, in one or two plain sentences")
+    p_ask.add_argument("text", nargs="+", help="What changes for a reader, in one or two plain sentences; in a room without one language, "
+                       "four quoted sentences: Chinese, Korean, Japanese, English")
     p_ask.set_defaults(func=cmd_ask_merge)
 
     p_asks = sub.add_parser("asks", help="List open merge questions, or show one with its answers")

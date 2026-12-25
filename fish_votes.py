@@ -179,8 +179,13 @@ _ASK = {
     "en": "[Should this go live?] {text}{link}\n\nYes: 👍 this post, or reply “yes”\nNo: 👎 this post, or reply “no” with a reason",
 }
 LANGUAGES = tuple(_ASK)
-_LINK = {"zh-Hant": "\n看看：", "zh-Hans": "\n看看：", "ja": "\n詳細：", "ko": "\n보기: ", "vi": "\nXem: ", "en": "\nSee: "}
+# A room without one language gets Chinese, Korean, Japanese and English, one line each.
+_ASK["multi"] = ("【要不要上線？】{text[0]}\n【公開해도 될까요?】{text[1]}\n【公開していいですか？】{text[2]}\n[Should this go live?] {text[3]}{link}\n\n"
+                 "👍 可以 / 贊成 / はい / yes\n👎 不要 / 反對 / だめ / no\n（請回覆或按表情 · 答狀이나 反應으로 · 返信かリアクションで · reply or react）")
+_TO = {"zh-Hant": "@{}老師，", "zh-Hans": "@{}老师，", "ja": "@{}さん、", "ko": "@{}님, ", "vi": "@{} ", "en": "@{} "}
+_LINK = {"multi": "\n🔗 ", "zh-Hant": "\n看看：", "zh-Hans": "\n看看：", "ja": "\n詳細：", "ko": "\n보기: ", "vi": "\nXem: ", "en": "\nSee: "}
 _CLARIFY = {
+    "multi": "👍 可以 / 贊成 / はい / yes？ 👎 不要 / 反對 / だめ / no？ 🐳",
     "zh-Hant": "想確認一下您的意思：要上線的話請按👍或回「可以」，不要的話請按👎或回「不要」～ 🐳",
     "zh-Hans": "想确认一下您的意思：要上线的话请按👍或回“可以”，不要的话请按👎或回“不要”～ 🐳",
     "ja": "確認させてね：公開してよければ👍か「はい」、だめなら👎か「だめ」でお願い～ 🐳",
@@ -189,6 +194,7 @@ _CLARIFY = {
     "en": "Just to be sure: 👍 or “yes” if it should go live, 👎 or “no” if it should not~ 🐳",
 }
 _REMIND = {
+    "multi": "還在等大家的意見 · 意見을 기다립니다 · 意見を待ってるよ · Still waiting for opinions: 👍 / 👎 🐳",
     "zh-Hant": "這一題還在等大家的意見：可以按👍，不要按👎，回覆也可以～ 🐳",
     "zh-Hans": "这一题还在等大家的意见：可以按👍，不要按👎，回复也可以～ 🐳",
     "ja": "この件、まだ意見を待ってるよ：よければ👍、だめなら👎、返信でも大丈夫～ 🐳",
@@ -809,7 +815,14 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
         if not found:
             raise VoteError("name the pull request as owner/repository#number or by its link")
         repo, number = found[1], int(found[2])
-        text = " ".join(" ".join(args.text).split())
+        room_id = client.resolve_room(args.room)
+        _, alias, name = client.room_meta(room_id)
+        texts = [" ".join(part.split()) for part in args.text]
+        multi = not args.to and not client.is_single_lang_room(args.room, room_id)
+        if multi and (len(texts) != 4 or args.lang):
+            raise VoteError("this room has no single language: give four quoted sentences, in Chinese, Korean, Japanese and "
+                            "English, or address one person with --to")
+        text = " ".join(texts)
         if not 10 <= len(text) <= 500:
             raise VoteError("say in 10 to 500 characters what changes for a reader")
         if PRIVATE_RE.search(text):
@@ -829,11 +842,12 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
         if link and not opens_for_members(link):
             raise VoteError("the link does not open for members; leave it out or give a page that does")
         requester = _requester(votes, args.requested_by) if args.requested_by else ""
-        room_id = client.resolve_room(args.room)
-        _, alias, name = client.room_meta(room_id)
         code = alias.lstrip("#").split(":", 1)[0]
-        lang = args.lang or {"zh": "zh-Hant"}.get(code, code if code in _ASK else "zh-Hant")
-        body = _ASK[lang].format(text=text, link=_LINK[lang] + link if link else "")
+        lang = "multi" if multi else args.lang or {"zh": "zh-Hant"}.get(code, code if code in LANGUAGES else "")
+        if not lang:
+            raise VoteError("name the person's language with --lang")
+        said = texts if multi else (_TO[lang].format(args.to) if args.to else "") + text
+        body = _ASK[lang].format(text=said, link=_LINK[lang] + link if link else "")
         if args.dry_run:
             print(f"would ask in {name or alias} about {repo}#{number} at {pull.head[:8]}:\n{body}")
             return
