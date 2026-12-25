@@ -39,3 +39,16 @@ enabled = true
 # gemini = "✨"
 # gpt = "🌀"
 # claude = "✴️"
+
+[replies]
+# `fish-say listen`: who else on the server is a bot or bridge and is never reported.
+ignored_senders = ["@otherbot:example.org"]
+# Names that call the chat bot sharing this account. A reply that uses one is left to that bot.
+bot_names = ["My Bot"]
+# Tab that hears of answers when the posting tab is gone (label, agent name, pane or session ID).
+# coordinator = "Coordinator"
+# React to direct replies as a receipt. Turn on only when the chat bot sharing the account waits for it.
+receipts = false
+# Notices per tab per hour, and the hours a tab may stay busy before the coordinator is told.
+per_hour = 6
+busy_hours = 6

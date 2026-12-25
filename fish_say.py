@@ -4,7 +4,10 @@
 Subcommands:
   fish-say rooms
   fish-say find [room] [--all] [--sender TEXT] [--match TEXT] [--limit N] [--since SPEC] [-v] [--json]
-  fish-say send <room> [--reply-to EVENT_ID] [--mention USER] [--image PATH] [--model NAME] [--dry-run] [--force] [MESSAGE...]
+  fish-say send <room> [--reply-to EVENT_ID] [--mention USER] [--image PATH] [--model NAME] [--dry-run] [--force]
+                [--topic TEXT] [--notify-tab TAB] [--no-notify] [MESSAGE...]
+  fish-say inbox [ITEM...] [--unread] [--all] [--peek] [--json]
+  fish-say listen [--once] [--dry-run]
 
 <room> accepts a room ID (!...), local alias (#room, room, or #room:example.org),
 a unique case-insensitive substring of a joined room's name, or `all` (same as `--all`) for `find`.
@@ -26,6 +29,7 @@ import json
 import mimetypes
 import os
 import re
+import sqlite3
 import ssl
 import struct
 import sys
@@ -36,6 +40,8 @@ import uuid
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from pathlib import Path
+
+import fish_replies
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "fish-say" / "config.toml"
 DEFAULT_USER_AGENT = "fish-say/0.1"
@@ -133,6 +139,7 @@ class Config:
     # Model emoji tagging
     model_emoji_enabled: bool = True
     model_emojis: dict[str, str] = dataclasses.field(default_factory=lambda: dict(MODEL_EMOJIS))
+    replies: fish_replies.Settings = dataclasses.field(default_factory=fish_replies.Settings)
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -212,6 +219,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         forbidden_terms=forbidden_terms,
         model_emoji_enabled=bool(emoji_cfg.get("enabled", True)),
         model_emojis=merged_emojis,
+        replies=fish_replies.Settings.load(raw["replies"] if isinstance(raw.get("replies"), dict) else {}),
     )
 
 
@@ -560,6 +568,7 @@ class MatrixClient:
         conn = getattr(self._tls, "conn", None)
         if conn is not None and conn.sock is not None:
             conn.timeout = timeout
+            conn.sock.settimeout(timeout)
             return conn
         if self.use_tls:
             conn = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self._ssl_ctx)
@@ -953,6 +962,14 @@ def cmd_find(args: argparse.Namespace, cfg: Config) -> None:
             print(f"{r['event_id']}\t{ts}\t{r['display_name']}\t{body}{reply_tag}")
 
 
+def cmd_inbox(args: argparse.Namespace, cfg: Config) -> None:
+    fish_replies.cmd_inbox(args, cfg)
+
+
+def cmd_listen(args: argparse.Namespace, cfg: Config) -> None:
+    fish_replies.cmd_listen(args, cfg, MatrixClient(cfg))
+
+
 def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
     client = MatrixClient(cfg)
     rid = client.resolve_room(args.room)
@@ -1084,19 +1101,54 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
             img_payload["m.relates_to"] = relates
         payloads.append(img_payload)
 
+    origin: fish_replies.Origin | None = None
+    store: fish_replies.Store | None = None
+    topic = " ".join((args.topic or "").split())
+    if topic and len(topic) < 2:
+        sys.exit("--topic needs at least two characters")
+    if not args.no_notify:
+        try:
+            origin = fish_replies.origin_of(os.environ, fish_replies.Herdr(), args.notify_tab or "")
+        except ValueError as error:
+            sys.exit(str(error))
+        if origin is None and topic:
+            sys.exit("--topic needs a herdr tab to notify; run from one or pass --notify-tab")
+    relay = False
+    if origin is not None:
+        # The record is a convenience; the post goes out whether or not it can be kept.
+        try:
+            store = fish_replies.Store(fish_replies.state_dir() / "replies.db")
+            relay = store.taking_replies()
+        except (OSError, sqlite3.Error, ValueError) as error:
+            print(f"answers to this post will not be reported: {error}", file=sys.stderr)
+    if relay:
+        for payload in payloads:
+            payload[fish_replies.RELAY_KEY] = True
+
     if args.dry_run:
         preview: dict = {"room_id": rid, "payloads": payloads}
+        if origin is not None:
+            preview["answers_to"] = origin.tab or origin.pane
         if model:
             preview["model"] = model
             preview["model_emoji"] = model_emoji
         print(json.dumps(preview, ensure_ascii=False, indent=2))
         return
     rq = urllib.parse.quote(rid, safe="")
+    room_name = ""
+    if store is not None:
+        _, alias, name = client.room_meta(rid)
+        room_name = name or alias or args.room
     for payload in payloads:
         txn = uuid.uuid4().hex
         res = client.api("PUT", f"/_matrix/client/v3/rooms/{rq}/send/m.room.message/{txn}", payload) or {}
         eid = res.get("event_id", "")
         print(f"https://matrix.to/#/{rid}/{eid}")
+        if store is not None and origin is not None and eid:
+            try:
+                store.add_post(eid, rid, room_name, origin, topic, str(payload["body"]), relay)
+            except (OSError, sqlite3.Error) as error:
+                print(f"answers to this post will not be reported: {error}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1131,8 +1183,24 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--allow-terms", action="store_true", help="Allow terms matching [guardrails.forbidden_terms]")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
+    p_send.add_argument("--topic", help="Also report messages in the room that contain this phrase, for three days")
+    p_send.add_argument("--notify-tab", metavar="TAB", help="Report answers to another herdr tab (label, agent name, pane or session ID)")
+    p_send.add_argument("--no-notify", action="store_true", help="Do not record this post or report answers to it")
     p_send.add_argument("message", nargs="*", help="Message text, or '-' / stdin")
     p_send.set_defaults(func=cmd_send)
+
+    p_inbox = sub.add_parser("inbox", help="Read chat answers to posts made with fish-say")
+    p_inbox.add_argument("ids", nargs="*", type=int, metavar="ITEM", help="Item numbers (default: unread answers for this tab)")
+    p_inbox.add_argument("--unread", action="store_true", help="Unread answers for every tab, left unread")
+    p_inbox.add_argument("--all", action="store_true", help="Every answer kept, read or not")
+    p_inbox.add_argument("--peek", action="store_true", help="Do not mark as read")
+    p_inbox.add_argument("--json", action="store_true", help="Output JSON")
+    p_inbox.set_defaults(func=cmd_inbox)
+
+    p_listen = sub.add_parser("listen", help="Follow the rooms and notify herdr tabs of answers")
+    p_listen.add_argument("--once", action="store_true", help="One pass, then stop")
+    p_listen.add_argument("--dry-run", action="store_true", help="One pass that prints what it would do and changes nothing")
+    p_listen.set_defaults(func=cmd_listen)
 
     raw_argv = sys.argv[1:] if argv is None else argv
     config_override: str | None = None
