@@ -232,12 +232,12 @@ _NO_TOOL_RE = re.compile(
 # A page, scan or picture the bot was given and could not read. An agent with a browser or a reader often can.
 _CANNOT_READ_RE = re.compile(
     r"[沒没]有文字[層层][^。！？\n]{0,40}(?:不敢|只能|[認认]不)|(?:眼力|[視视]力|目力|眼睛|眼神)[^。！？\n]{0,24}(?:[認认]不(?:了|出)|不敢[^。！？\n]{0,8}猜)"
-    r"|(?:[連链][結结接]|[網网][頁页站址]|知乎|[這这][篇份][^。！？\n]{0,12})[^。！？\n]{0,24}(?:[開开]不了|[點点打]不[開开]|40[136]|[沒没]能[讀读])"
+    r"|(?:[連链][結结接]|[網网][頁页站址]|知乎|[這这][篇份][^。！？\n]{0,12})[^。！？\n]{0,24}(?:[開开]不了|[點点打]不[開开]|(?<!\d)40[136](?!\d|\s*[個个字頁页條条])|[沒没]能[讀读])"
     r"|(?:[圖图]像|[圖图]片?)[^，,。；;！？\n]{0,4}[沒没][顯显]示")
 # An answer that turned out wrong, in the words of whoever corrects it.
 _CORRECTED_RE = re.compile(
-    r"(?:大肥[魚鱼]|本[鯨鲸]|[剛刚]才|前面)(?:(?![沒没][說说答看搞]|不敢)[^。！？\n]){0,16}?(?:[誤误][報报]|[說说答看搞][錯错岔]|看漏|瞎[寫写編编說说])|[說说答]反了")
-_WRONG_RE = re.compile(r"幻[覺觉]|[開开]什[麼么]玩笑|(?:又|在)[亂乱胡瞎][說说編编扯]|明明(?:就)?(?:有|是)[^。！？\n]{0,20}$|[說说答][錯错]了[吧啊呀]?$")
+    r"(?:大肥[魚鱼]|本[鯨鲸]|[剛刚]才|前面)(?:(?![沒没][說说答看搞]|不敢|老[師师]|[您你])[^。！？\n]){0,16}?(?:[誤误][報报]|[說说答看搞][錯错岔]|看漏|瞎[寫写編编說说]|[說说答]反了)")
+_WRONG_RE = re.compile(r"幻[覺觉]|[開开]什[麼么]玩笑|(?:又|在)[亂乱胡瞎][說说編编扯]|明明(?:就)?(?:有|是)[^。！？\n]{0,20}[。！？]*$|[說说答][錯错]了[吧啊呀]?[。！？]*$")
 _NO_PICTURE_RE = re.compile(
     r"(?:看不到|看不見|看不见|[顯显]示不出|[顯显]示成|打不[開开])(?:[您你][剛刚]?[發发貼贴傳传]的?|[這这那])[^，,。；;！？\n]{0,8}(?:[圖图]|画面|畫面)|image not shown"
     r"|[圖图][^，,。；;！？\n]{0,4}(?:本[鯨鲸魚鱼]|我|[這这][邊边輪轮])[^，,。；;！？\n]{0,8}(?:看不到|看不見|看不见|[顯显]示不出|[顯显]示成)"
@@ -319,7 +319,7 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
                 hits.append(Hit(f"member-report:{key}", "A member says something does not work", repo,
                                 **{**place, "asked": row["event_id"]}))
             elif _WRONG_RE.search(body) and len(body) < 120 and (
-                    by.get(row.get("reply_to") or "") == bot_id or re.search(r"[魚鱼鯨鲸]", body)):
+                    by.get(row.get("reply_to") or "") == bot_id or re.match(r"(?:大肥|大笨)?[魚鱼鯨鲸](?:[，,、\s]|怎[麼么]|你|又)", body)):
                 hits.append(Hit("wrong-answer", "The bot gave a wrong answer, by the words of a member or its own correction", settings.bot_repo, **place))
             continue
         if _CORRECTED_RE.search(body):

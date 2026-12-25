@@ -107,19 +107,22 @@ class ReviewedCaseTests(unittest.TestCase):
                 "謝謝老師～不過知乎給本鯨回了 403，內容沒能讀到。",
                 "那张图传到本鲸这边只剩个空位，图像没显示出来。"):
             self.assertEqual(said(body), ["cannot-read"], body)
-        for body in ("細筆本鯨眼力有限，就先照您給的出處錄著，已經掛好了。", "两份都是没有文字层的扫描件，已经排队处理。"):
+        for body in ("細筆本鯨眼力有限，就先照您給的出處錄著，已經掛好了。", "两份都是没有文字层的扫描件，已经排队处理。", "这篇碑文一共 403 个字。"):
             self.assertEqual(said(body), [], body)
 
     def test_answers_corrected_later(self):
         for body in ("前面大肥魚說沒收是誤報。", "轉換器本來就支援，是本鯨答錯了，抱歉。", "本鲸前面写「战」是看岔了。",
                      "老师说得对，是本鲸看漏了。", "老师教训得对，本鲸说反了。"):
             self.assertEqual(said(body), ["wrong-answer"], body)
-        for body in ("本鲸没查到依据，不敢乱说。", "本鲸没说错，出处在这里。"):
+        for body in ("本鲸没查到依据，不敢乱说。", "本鲸没说错，出处在这里。",
+                     "前面那位老师答错了，正确的是上声。", "您说反了，左边才是新的。"):
             self.assertEqual(said(body), [], body)
 
     def test_a_member_who_says_the_bot_is_wrong(self):
         self.assertEqual(said("鱼怎么又幻觉了", "@a:x"), ["wrong-answer"])
-        told = "你在開什麼玩笑　明明有這個字"
+        for body in ("鱼明明有四点", "抱歉，魚这个字我之前说错了"):
+            self.assertEqual(said(body, "@a:x"), [], body)
+        told = "你在開什麼玩笑　明明有這個字。"
         self.assertEqual(said(told, "@a:x"), [])
         rows = [row("目前還沒接上。", event=ASKED, reply_to=None), row(told, "@a:x")]
         self.assertEqual([hit.cause for hit in ff.chat_hits(rows, [], SETTINGS, BOT)], ["wrong-answer"])
