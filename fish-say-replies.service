@@ -1,0 +1,14 @@
+[Unit]
+Description=Notify herdr tabs of chat answers to fish-say posts
+
+[Service]
+ExecStart=%h/.local/bin/fish-say listen
+Environment=PATH=%h/.nix-profile/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+Restart=on-failure
+RestartSec=30
+MemoryMax=128M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

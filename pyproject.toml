@@ -24,7 +24,7 @@ classifiers = [
 fish-say = "fish_say:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["fish_say.py"]
+packages = ["fish_say.py", "fish_replies.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

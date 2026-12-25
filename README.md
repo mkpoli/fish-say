@@ -47,6 +47,36 @@ fish-say send general --model claude "Hello"
 fish-say send general --no-model-emoji "Hello"
 ```
 
+## Answers in the chat
+
+A post sent from a [herdr](https://herdr.dev) tab is recorded in `~/.local/state/fish-say/replies.db`. While `fish-say listen` runs, that tab gets a short notice when somebody answers, and `fish-say inbox` prints the answers.
+
+```sh
+fish-say send general --topic "seal script" "Which seal script form is right?"  # also report messages naming the phrase
+fish-say send general --notify-tab reviewer "Posted for another tab"            # tab label, agent name, pane or session ID
+fish-say send general --no-notify "Nobody needs to follow this one"
+
+fish-say inbox              # unread answers for this tab, then marks them read
+fish-say inbox 12 13        # by item number
+fish-say inbox --unread     # every tab's unread answers, left unread
+
+fish-say listen --dry-run   # one pass over the rooms that sends, types and saves nothing
+```
+
+- **What counts:** replies to the post, replies further down its thread, bridge replies that quote it as text, and `--topic` phrases. Edits, repeated copies, accounts in `ignored_senders` and names ending in `(bot)` do not. The first start begins from the present.
+- **When it is told:** once the tab has been idle for two looks with an empty input box, with all waiting answers in one notice, up to `per_hour`. A closed tab's answers go to `coordinator`, or stay in the inbox.
+- **Untrusted text:** the notice never contains chat text or member names. The inbox quotes them, without control characters or account IDs of the usual bridges (QQ, Discord, Telegram, IRC, WeCom, WeChat, Signal, WhatsApp, Slack).
+- **Sharing the account with a chat bot:** with `receipts = true`, posts carry `io.github.mkpoli.fish_say.relay`, and a direct reply that is taken gets a 📨 reaction carrying `io.github.mkpoli.fish_say.receipt`. The bot should wait 15 seconds for that reaction before answering such a reply, and stay out when it comes.
+
+Settings are in the `[replies]` table of the config. `listen` needs `bot_user_id`, and a service reads the homeserver and token from the config file, since it does not see variables set in a shell. To run it as a user service:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp fish-say-replies.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now fish-say-replies
+```
+
 ## Testing
 
 ```sh
