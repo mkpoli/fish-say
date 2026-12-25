@@ -264,6 +264,8 @@ def unanswered(rows: Iterable[Mapping[str, Any]], since: int, until: int, bot_id
     """Requests sent from `since` up to `until` that the bot's account left without an answer for a day. `rows` must
     reach a day past `until`, and back before `since`: an answer may be to the message before the request. Another member's reply does not count: it may be a joke, and the reader sees the thread."""
     skip = {*ignored, bot_id}
+    # Older evidence is not kept, so an entry made from it would be empty.
+    since = max(since, fr.now_ms() - fr.KEEP_DAYS * 24 * HOUR)
     ordered = sorted(rows, key=lambda row: row["ts_ms"])
     sender = {row["event_id"]: row["sender"] for row in ordered}
     replies = [row for row in ordered if row["sender"] == bot_id and row.get("reply_to")

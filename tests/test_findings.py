@@ -60,6 +60,16 @@ class WholeReadTests(unittest.TestCase):
         rows, _ = self.read(self.page("$a", end="1"), self.page(end="2"), self.page("$b", end=None))
         self.assertEqual([row["event_id"] for row in rows], ["$a", "$b"])
 
+    def test_a_room_closed_to_the_account_leaves_the_others(self):
+        client = mock.Mock()
+        client.list_rooms.return_value = [(ROOM, "#shut:example.org", ""), (ROOM, "#zh:example.org", "")]
+        client.room_members.return_value = {}
+        client.api.side_effect = [SystemExit("HTTP 403 GET /x: M_FORBIDDEN"), self.page("$a", end=None)]
+        with mock.patch.object(fish_say, "MatrixClient", return_value=client), contextlib.redirect_stderr(io.StringIO()) as err:
+            rows = fish_say._messages_since(mock.Mock())(0)
+        self.assertEqual([row["event_id"] for row in rows], ["$a"])
+        self.assertIn("#shut", err.getvalue())
+
     def test_a_failed_page_is_an_error(self):
         client = mock.Mock()
         client.list_rooms.return_value = [(ROOM, "#zh:example.org", "")]
@@ -115,6 +125,10 @@ class UnansweredTests(unittest.TestCase):
         for hours in (1, 5):
             finder.keep(ff.unanswered(rows, self.T, self.T + hours * ff.HOUR, BOT))
         self.assertEqual([r["seen"] for r in finder.list.rows()], [1])
+
+    def test_a_request_older_than_the_evidence_kept_is_left_out(self):
+        old = NOW - (fr.KEEP_DAYS + 5) * 24 * ff.HOUR
+        self.assertEqual(ff.unanswered([row("能不能加上這本書", "@a:example.org", "$ask", old, "")], old - 1, NOW, BOT), [])
 
     def test_talk_and_ignored_senders_are_left_out(self):
         self.assertEqual(self.left(ask="太恐怖了哈哈哈"), [])

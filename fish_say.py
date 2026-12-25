@@ -1076,8 +1076,17 @@ def _messages_since(cfg: Config) -> Callable[[int], list[dict]]:
 
     def read(since_ms: int) -> list[dict]:
         try:
-            return [row for rid, alias, name in client.list_rooms()
-                    for row in _fetch_room_messages(client, rid, alias.split(":", 1)[0] if alias else (name or rid), limit=0, since_ms=since_ms, sender_q=None, match_q=None, whole=True)]
+            rows: list[dict] = []
+            for rid, alias, name in client.list_rooms():
+                label = alias.split(":", 1)[0] if alias else (name or rid)
+                try:
+                    rows += _fetch_room_messages(client, rid, label, limit=0, since_ms=since_ms, sender_q=None, match_q=None, whole=True)
+                except SystemExit as error:
+                    # A room that is closed to this account stays closed; any other failure is worth another try.
+                    if not str(error).startswith("HTTP 403 "):
+                        raise
+                    print(f"findings: {fish_replies.clean_line(label)} may not be read", file=sys.stderr)
+            return rows
         except (SystemExit, http.client.HTTPException) as error:
             raise OSError(f"the rooms could not be read: {error}") from None
 
