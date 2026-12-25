@@ -1070,7 +1070,7 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Config) -> None:
 
     def post(room_id: str, body: str, images: list[str], notify_tab: str | None, sent: Callable[[str], None]) -> None:
         cmd_send(argparse.Namespace(
-            room=room_id, message=[body], image=images, notify_tab=notify_tab, reply_to=None, mention=[person] if person else None, model=None,
+            room=room_id, message=[body], image=images, notify_tab=notify_tab, reply_to=args.reply_to, mention=[person] if person else None, model=None,
             no_model_emoji=False, dry_run=False, allow_cantonese=False, allow_yuxi=False, allow_terms=False,
             single_lang=person is not None, force=False, topic=None, no_notify=False), cfg, client, sent)
 
@@ -1345,6 +1345,7 @@ def main(argv: list[str] | None = None) -> None:
     p_ask.add_argument("--link", help="A page that opens for members (default: the pull request, when it is public)")
     p_ask.add_argument("--lang", choices=fish_votes.LANGUAGES, help="Language of the question (default: the room's)")
     p_ask.add_argument("--to", metavar="NAME", help="Address one member, in their language only (others may still answer)")
+    p_ask.add_argument("--reply-to", metavar="EVENT", help="Post the question as a reply to this message ($...)")
     p_ask.add_argument("--notify-tab", metavar="TAB", help="Tell another herdr tab the result")
     p_ask.add_argument("--dry-run", action="store_true", help="Check everything and print the question without posting")
     p_ask.add_argument("text", nargs="+", help="What changes for a reader, in one or two plain sentences; in a room without one language, "
