@@ -95,6 +95,50 @@ class FalseStatusTests(unittest.TestCase):
             self.assertEqual(said(text, "@a:example.org"), [], text)
 
 
+class ReviewedCaseTests(unittest.TestCase):
+    """Wording of cases a reader found in the rooms on 25 December 2026."""
+
+    def test_pages_and_pictures_the_bot_could_not_read(self):
+        for body in (
+                "老師，這份 PDF 共 18 頁，可整份是掃描圖、沒有文字層，頁面上的譜字形不敢自己猜著認。",
+                "本鯨對碑刻字形的細部目力有限，不敢憑摹本硬猜。",
+                "18 頁全是掃描圖，頁上譜字的細形本鯨這雙眼睛認不了。",
+                "老師，這篇本鯨開不了——那個網站一直回 406 不給抓。",
+                "謝謝老師～不過知乎給本鯨回了 403，內容沒能讀到。",
+                "那张图传到本鲸这边只剩个空位，图像没显示出来。"):
+            self.assertEqual(said(body), ["cannot-read"], body)
+        for body in ("細筆本鯨眼力有限，就先照您給的出處錄著，已經掛好了。", "两份都是没有文字层的扫描件，已经排队处理。", "这篇碑文一共 403 个字。"):
+            self.assertEqual(said(body), [], body)
+
+    def test_answers_corrected_later(self):
+        for body in ("前面大肥魚說沒收是誤報。", "轉換器本來就支援，是本鯨答錯了，抱歉。", "本鲸前面写「战」是看岔了。",
+                     "老师说得对，是本鲸看漏了。", "老师教训得对，本鲸说反了。"):
+            self.assertEqual(said(body), ["wrong-answer"], body)
+        for body in ("本鲸没查到依据，不敢乱说。", "本鲸没说错，出处在这里。", "本鲸没有说错。",
+                     "前面那位老师答错了，正确的是上声。", "您说反了，左边才是新的。"):
+            self.assertEqual(said(body), [], body)
+
+    def test_a_member_who_says_the_bot_is_wrong(self):
+        self.assertEqual(said("鱼怎么又幻觉了", "@a:x"), ["wrong-answer"])
+        for body in ("鱼明明有四点", "抱歉，魚这个字我之前说错了"):
+            self.assertEqual(said(body, "@a:x"), [], body)
+        told = "你在開什麼玩笑　明明有這個字。"
+        self.assertEqual(said(told, "@a:x"), [])
+        rows = [row("目前還沒接上。", event=ASKED, reply_to=None), row(told, "@a:x")]
+        self.assertEqual([hit.cause for hit in ff.chat_hits(rows, [], SETTINGS, BOT)], ["wrong-answer"])
+
+    def test_a_reply_to_an_answer_before_this_look(self):
+        rows = [row("這一輪的時間到了。目前還沒接上。", event=ASKED, ts=NOW - 7_200_000, reply_to=None), row("你在開什麼玩笑", "@a:x")]
+        asked = []
+        finder = ff.Finder(fr.Store(":memory:"), ff.Settings.load({"enabled": True, "bot_repo": "my-bot"}),
+                           lambda since: asked.append(since) or [r for r in rows if r["ts_ms"] >= since], bot_id=BOT, herdr=FakeHerdr([]))
+        self.assertEqual([hit.cause for hit in finder.look(NOW - 900_000, 0)[0]], ["wrong-answer"])
+        self.assertEqual(asked, [NOW - 900_000 - 3 * 3_600_000])
+
+    def test_a_member_who_got_no_answer(self):
+        self.assertEqual(said("怎麼不理我呢", "@a:x"), ["member-report"])
+
+
 class UnansweredTests(unittest.TestCase):
     """A request of day one, judged when a day has passed."""
 
