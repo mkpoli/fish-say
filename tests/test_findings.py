@@ -114,7 +114,7 @@ class ReviewedCaseTests(unittest.TestCase):
         for body in ("前面大肥魚說沒收是誤報。", "轉換器本來就支援，是本鯨答錯了，抱歉。", "本鲸前面写「战」是看岔了。",
                      "老师说得对，是本鲸看漏了。", "老师教训得对，本鲸说反了。"):
             self.assertEqual(said(body), ["wrong-answer"], body)
-        for body in ("本鲸没查到依据，不敢乱说。", "本鲸没说错，出处在这里。",
+        for body in ("本鲸没查到依据，不敢乱说。", "本鲸没说错，出处在这里。", "本鲸没有说错。",
                      "前面那位老师答错了，正确的是上声。", "您说反了，左边才是新的。"):
             self.assertEqual(said(body), [], body)
 
@@ -126,6 +126,14 @@ class ReviewedCaseTests(unittest.TestCase):
         self.assertEqual(said(told, "@a:x"), [])
         rows = [row("目前還沒接上。", event=ASKED, reply_to=None), row(told, "@a:x")]
         self.assertEqual([hit.cause for hit in ff.chat_hits(rows, [], SETTINGS, BOT)], ["wrong-answer"])
+
+    def test_a_reply_to_an_answer_before_this_look(self):
+        rows = [row("這一輪的時間到了。目前還沒接上。", event=ASKED, ts=NOW - 7_200_000, reply_to=None), row("你在開什麼玩笑", "@a:x")]
+        asked = []
+        finder = ff.Finder(fr.Store(":memory:"), ff.Settings.load({"enabled": True, "bot_repo": "my-bot"}),
+                           lambda since: asked.append(since) or [r for r in rows if r["ts_ms"] >= since], bot_id=BOT, herdr=FakeHerdr([]))
+        self.assertEqual([hit.cause for hit in finder.look(NOW - 900_000, 0)[0]], ["wrong-answer"])
+        self.assertEqual(asked, [NOW - 900_000 - 3 * 3_600_000])
 
     def test_a_member_who_got_no_answer(self):
         self.assertEqual(said("怎麼不理我呢", "@a:x"), ["member-report"])

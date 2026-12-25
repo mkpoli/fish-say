@@ -236,7 +236,7 @@ _CANNOT_READ_RE = re.compile(
     r"|(?:[圖图]像|[圖图]片?)[^，,。；;！？\n]{0,4}[沒没][顯显]示")
 # An answer that turned out wrong, in the words of whoever corrects it.
 _CORRECTED_RE = re.compile(
-    r"(?:大肥[魚鱼]|本[鯨鲸]|[剛刚]才|前面)(?:(?![沒没][說说答看搞]|不敢|老[師师]|[您你])[^。！？\n]){0,16}?(?:[誤误][報报]|[說说答看搞][錯错岔]|看漏|瞎[寫写編编說说]|[說说答]反了)")
+    r"(?:大肥[魚鱼]|本[鯨鲸]|[剛刚]才|前面)(?:(?![沒没]有?[說说答看搞]|不敢|老[師师]|[您你])[^。！？\n]){0,16}?(?:[誤误][報报]|[說说答看搞][錯错岔]|看漏|瞎[寫写編编說说]|[說说答]反了)")
 _WRONG_RE = re.compile(r"幻[覺觉]|[開开]什[麼么]玩笑|(?:又|在)[亂乱胡瞎][說说編编扯]|明明(?:就)?(?:有|是)[^。！？\n]{0,20}[。！？]*$|[說说答][錯错]了[吧啊呀]?[。！？]*$")
 _NO_PICTURE_RE = re.compile(
     r"(?:看不到|看不見|看不见|[顯显]示不出|[顯显]示成|打不[開开])(?:[您你][剛刚]?[發发貼贴傳传]的?|[這这那])[^，,。；;！？\n]{0,8}(?:[圖图]|画面|畫面)|image not shown"
@@ -300,15 +300,16 @@ def unanswered(rows: Iterable[Mapping[str, Any]], since: int, until: int, bot_id
 
 
 def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings: Settings, bot_id: str,
-              ignored: Iterable[str] = ()) -> list[Hit]:
+              ignored: Iterable[str] = (), since: int = 0) -> list[Hit]:
     """Causes that show in messages. `writes` is None when the log could not be read, and then running out of time
-    is left out, since what was saved is unknown. Rows need ts_ms, room, room_id, event_id, sender, body and reply_to."""
+    is left out, since what was saved is unknown. Rows need ts_ms, room, room_id, event_id, sender, body and reply_to.
+    Rows before `since` only tell whom a reply answers."""
     hits: list[Hit] = []
     skip = set(ignored)
     by = {row["event_id"]: row["sender"] for row in rows}
     for row in sorted(rows, key=lambda row: row["ts_ms"]):
         quoted, body = fr.split_quote(str(row["body"]))
-        if row["sender"] in skip or not body or _bridge_echo(body):
+        if row["ts_ms"] < since or row["sender"] in skip or not body or _bridge_echo(body):
             continue
         place = {"ts": row["ts_ms"], "room": row["room"], "room_id": row["room_id"], "event": row["event_id"],
                  "asked": row.get("reply_to") or "", "text": body, "words": True}
@@ -525,7 +526,7 @@ class Finder:
             except (OSError, ValueError, subprocess.SubprocessError) as failed:
                 writes = None
                 error = f"the log could not be read: {type(failed).__name__}: {fr.clean_line(str(failed), 120)}"
-        return hits + chat_hits(self.rooms(chat), writes, self.settings, self.bot_id, self.ignored), error
+        return hits + chat_hits(self.rooms(chat - 3 * HOUR), writes, self.settings, self.bot_id, self.ignored, since=chat), error
 
     def keep(self, hits: list[Hit]) -> None:
         """Add what was found, except merge questions and their answers, which belong to the vote."""
