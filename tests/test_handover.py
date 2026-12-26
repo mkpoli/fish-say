@@ -1,6 +1,7 @@
 import json
 import sys
 import unittest
+import unittest.mock
 import urllib.parse
 from pathlib import Path
 
@@ -83,6 +84,40 @@ class Told(Base):
         self.settle()
         self.assertEqual((len(self.herdr.typed), self.rows()[0]["answers"]), (2, "handed"))
 
+    def test_one_never_told_to_its_tab_is_told(self):
+        self.post("$post", topic="names")
+        for number, change in enumerate(("state='inbox'", "state='delivered', told='22222222-bbbb', coordinator=1", "state='unconfirmed'")):
+            with self.subTest(change):
+                self.say(message(f"$a{number}", f"and the names? {number}"))
+                with self.store.db as db:
+                    db.execute(f"UPDATE replies SET {change}, seen_ts=seen_ts-? WHERE event_id=?", (7 * 3_600_000, f"$a{number}"))
+                self.name(f"$a{number}")
+                self.settle()
+                row = self.store.reply(f"$a{number}")
+                self.assertEqual((row["state"], row["told"], row["coordinator"]), ("delivered", SESSION, 0))
+                self.assertEqual((self.herdr.typed[-1][0], len(self.herdr.typed)), ("w1:p1", number + 1))
+
+    def test_one_that_lies_unread_in_its_tab_is_not_told_twice(self):
+        self.post("$post", topic="names")
+        self.say(message("$a", "and the names?"))
+        self.settle()
+        self.name("$a")
+        self.settle()
+        self.assertEqual((len(self.herdr.typed), self.rows()[0]["answers"]), (1, "handed"))
+
+    def test_edits_are_refused(self):
+        for event_id, more in (("$e", {"m.new_content": {"body": "x"}}),
+                               ("$f", {"m.relates_to": {"rel_type": "m.replace", "event_id": "$a"}})):
+            self.said[event_id] = {**message(event_id, "* x", **more), "room_id": ROOM}
+            self.name(event_id)
+        self.assertEqual((self.kept(), self.receipts), ([], []))
+
+    def test_one_kept_for_a_post_the_bot_answers_stays_with_the_bot(self):
+        self.post("$plain", relay=False)
+        self.say(message("$a", "hm", to="$plain"))
+        self.name("$a", "$post")
+        self.assertEqual((self.kept(), self.receipts), ([("$a", "reply", "bot")], []))
+
     def test_once_per_message(self):
         self.say(message("$a", "more"), message("$b", "direct", to="$post"))
         self.name("$a")
@@ -145,6 +180,9 @@ class NoVote(test_votes.Base):
             self.store.add_post("$other", ROOM, "中文", fr.Origin("w1:p1", SESSION, "部首"), "", "A page", True)
             self.hear({"type": fr.HANDOVER_TYPE, "event_id": f"$h{event_id[1:]}{post_id[1:]}", "sender": BOT,
                        "content": {"event_id": event_id, "post_id": post_id}})
+        below = message("$below", "hm", to="$q")
+        with unittest.mock.patch.object(self.listener, "_get", return_value={**below, "room_id": ROOM}):
+            self.hear({"type": fr.HANDOVER_TYPE, "event_id": "$hb", "sender": BOT, "content": {"event_id": "$below", "post_id": "$other"}})
         after = [tuple(row) for table in ("asks", "votes", "ask_posts", "replies")
                  for row in self.store.db.execute(f"SELECT * FROM {table}")]
         self.assertEqual((after, len(self.client.sent)), (before, sent))

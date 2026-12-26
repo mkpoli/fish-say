@@ -244,16 +244,19 @@ class Store:
         with self.db:
             self.db.execute("UPDATE replies SET answers=? WHERE id=?", (who, number))
 
-    def tell_again(self, number: int) -> None:
-        """Queue an answer once more that the tab has read as one the chat bot answers."""
+    def tell_again(self, number: int, session: str) -> None:
+        """Queue an answer for its tab as if it had just come, unless it is on its way there or lies there unread."""
         with self.db:
-            self.db.execute("UPDATE replies SET state='queued', told='', read=0 WHERE id=? AND read=1", (number,))
+            self.db.execute(
+                "UPDATE replies SET state='queued', told='', read=0, coordinator=0, seen_ts=? WHERE id=? "
+                "AND state NOT IN ('queued','sending') AND NOT (state='delivered' AND read=0 AND told=?)",
+                (now_ms(), number, session))
 
     def in_a_vote(self, *event_ids: str) -> bool:
         """Whether one of these events is a merge question, a post of its thread or an answer that was counted."""
         tables = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         marks = ",".join("?" * len(event_ids))
-        return any(self.db.execute(f"SELECT 1 FROM {table} WHERE event_id IN ({marks})", event_ids).fetchone()
+        return bool(event_ids) and any(self.db.execute(f"SELECT 1 FROM {table} WHERE event_id IN ({marks})", event_ids).fetchone()
                    for table in ("ask_posts", "votes") if table in tables)
 
     def queue(self, **values: Any) -> int | None:
@@ -699,6 +702,7 @@ class Listener:
         if kept is not None:
             # Queued already, for its thread or its topic, and so for the tab that is to answer.
             post = self.store.post(kept["post_id"])
+            relay = post is not None and bool(post["relay"])
         if post is None or not relay or post["room_id"] != room_id or self.store.in_a_vote(post["event_id"], post_id, event_id):
             return
         try:
@@ -715,12 +719,19 @@ class Listener:
                 or not isinstance(words, dict) or not isinstance(words.get("body"), str) or not isinstance(said.get("sender"), str)
                 or said["sender"] == self.user_id or said["sender"] in self.settings.ignored_senders):
             return
+        relates = words.get("m.relates_to")
+        relates = relates if isinstance(relates, dict) else {}
+        above = relates.get("m.in_reply_to")
+        named = [value for value in (relates.get("event_id"), above.get("event_id") if isinstance(above, dict) else None)
+                 if isinstance(value, str)]
+        if "m.new_content" in words or relates.get("rel_type") == "m.replace" or self.store.in_a_vote(*named):
+            return
         if kept is None and not self.store.seen(event_id):
             self._keep(room_id, said, post, "handed", split_quote(words["body"])[1], direct=True, to_relay=True, handover=event)
         elif kept is not None and kept["answers"] in ("bot", "nobody") and self._age(event, ts) <= RECEIPT_MAX_AGE_MS:
             if self._receipt(room_id, event_id):
                 self.store.answered_by(kept["id"], "handed")
-                self.store.tell_again(kept["id"])
+                self.store.tell_again(kept["id"], post["session"])
 
     def _keep(self, room_id: str, event: dict[str, Any], post: sqlite3.Row, how: str, text: str, *, direct: bool,
               to_relay: bool, handover: dict[str, Any] | None = None) -> None:
@@ -972,7 +983,8 @@ def notice_text(rows: list[sqlite3.Row], session: str) -> str:
 _WHO = {
     "agent": "you. The chat bot leaves this one to you, and the sender was told it reached you.",
     "handed": "you. The chat bot judged that this goes on with your post and leaves it to you. If you post nothing in "
-              "reply within ten minutes, it answers by itself; a short line that you are on it is enough.",
+              "reply within ten minutes, it answers by itself; a short line that you are on it is enough. Read the thread first: this "
+              "notice can come late, when the bot has answered.",
     "bot": "the chat bot, by itself. Write only to correct or add something, after reading the thread.",
     "unsure": "unclear: the listener stopped while taking it. Read the thread first.",
     "nobody": "nobody was asked. It was not addressed to the bot.",
