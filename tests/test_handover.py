@@ -67,6 +67,22 @@ class Told(Base):
         self.name("$a")
         self.assertEqual((self.kept(), self.receipts), ([("$a", "thread", "handed")], ["$a"]))
 
+    def test_the_tab_that_has_it_already_must_be_there(self):
+        self.post("$gone", session="closed", topic="names")
+        self.say(message("$a", "and the names?"))
+        self.assertEqual(self.kept(), [("$a", "topic", "nobody")])
+        self.name("$a", "$post")
+        self.assertEqual((self.kept(), self.receipts), ([("$a", "topic", "nobody")], []))
+
+    def test_one_read_as_the_bots_is_told_again(self):
+        self.post("$post", topic="names")
+        self.say(message("$a", "and the names?"))
+        self.settle()
+        self.store.mark_read([self.rows()[0]["id"]])
+        self.name("$a")
+        self.settle()
+        self.assertEqual((len(self.herdr.typed), self.rows()[0]["answers"]), (2, "handed"))
+
     def test_once_per_message(self):
         self.say(message("$a", "more"), message("$b", "direct", to="$post"))
         self.name("$a")

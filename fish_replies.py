@@ -244,6 +244,11 @@ class Store:
         with self.db:
             self.db.execute("UPDATE replies SET answers=? WHERE id=?", (who, number))
 
+    def tell_again(self, number: int) -> None:
+        """Queue an answer once more that the tab has read as one the chat bot answers."""
+        with self.db:
+            self.db.execute("UPDATE replies SET state='queued', told='', read=0 WHERE id=? AND read=1", (number,))
+
     def in_a_vote(self, *event_ids: str) -> bool:
         """Whether one of these events is a merge question, a post of its thread or an answer that was counted."""
         tables = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -690,6 +695,10 @@ class Listener:
                 or not all(isinstance(value, str) and EVENT_ID_RE.fullmatch(value) for value in (event_id, post_id))):
             return
         post, _, relay = self.store.thread(post_id) or (None, False, False)
+        kept = self.store.reply(event_id)
+        if kept is not None:
+            # Queued already, for its thread or its topic, and so for the tab that is to answer.
+            post = self.store.post(kept["post_id"])
         if post is None or not relay or post["room_id"] != room_id or self.store.in_a_vote(post["event_id"], post_id, event_id):
             return
         try:
@@ -706,13 +715,12 @@ class Listener:
                 or not isinstance(words, dict) or not isinstance(words.get("body"), str) or not isinstance(said.get("sender"), str)
                 or said["sender"] == self.user_id or said["sender"] in self.settings.ignored_senders):
             return
-        kept = self.store.reply(event_id)
         if kept is None and not self.store.seen(event_id):
             self._keep(room_id, said, post, "handed", split_quote(words["body"])[1], direct=True, to_relay=True, handover=event)
         elif kept is not None and kept["answers"] in ("bot", "nobody") and self._age(event, ts) <= RECEIPT_MAX_AGE_MS:
-            # Queued already, for its thread or its topic; what is new is that the bot leaves it to the tab.
             if self._receipt(room_id, event_id):
                 self.store.answered_by(kept["id"], "handed")
+                self.store.tell_again(kept["id"])
 
     def _keep(self, room_id: str, event: dict[str, Any], post: sqlite3.Row, how: str, text: str, *, direct: bool,
               to_relay: bool, handover: dict[str, Any] | None = None) -> None:
