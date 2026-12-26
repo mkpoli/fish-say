@@ -69,6 +69,8 @@ per_hour = 2
 # The repository of the chat bot, and the hosts whose failures are ours.
 bot_repo = "my-bot"
 site_hosts = ["example.org"]
+# Accounts of the owner. Their reply to a request answers it.
+# answered_by = ["@owner:example.org"]
 # Words in a message that place it in another repository.
 [findings.areas]
 # "roadmap|cropping" = "my-site"

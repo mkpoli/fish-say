@@ -78,6 +78,8 @@ class Settings:
     areas: tuple[tuple[re.Pattern[str], str], ...] = ()
     # The emoji that end an agent's post and tell it from the bot's own words.
     marks: tuple[str, ...] = ()
+    # Accounts of the owner. Their reply to a request answers it.
+    answered_by: frozenset[str] = frozenset()
 
     @classmethod
     def load(cls, raw: Mapping[str, Any], marks: Iterable[str] = ()) -> Settings | None:
@@ -86,6 +88,9 @@ class Settings:
         command, owners, areas = raw.get("log_command") or [], raw.get("owners") or {}, raw.get("areas") or {}
         if not isinstance(command, list) or not isinstance(owners, dict) or not isinstance(areas, dict):
             raise ValueError("[findings] log_command must be a list, owners and areas tables")
+        answered_by = raw.get("answered_by") or []
+        if not isinstance(answered_by, list):
+            raise ValueError("[findings] answered_by must be a list")
         try:
             patterns = tuple((re.compile(str(key), re.IGNORECASE), str(value)) for key, value in areas.items())
         except re.error as error:
@@ -93,7 +98,7 @@ class Settings:
         return cls(tuple(str(part) for part in command), max(1.0, float(raw.get("minutes", cls.minutes))),
                    max(1, min(12, int(raw.get("per_hour", cls.per_hour)))), str(raw.get("bot_repo") or ""),
                    tuple(str(host).lower() for host in raw.get("site_hosts") or []), {str(k): str(v) for k, v in owners.items()}, patterns,
-                   tuple(mark.rstrip("\ufe0f") for mark in marks if mark))
+                   tuple(mark.rstrip("\ufe0f") for mark in marks if mark), frozenset(str(account) for account in answered_by))
 
 
 # --- the bot's log -------------------------------------------------------------------------------
@@ -259,6 +264,16 @@ _REQUEST_RE = re.compile(
     r"|[幫帮](?:我|忙|加|改|看|查|找)|我想|[還还]在找|[誰谁]知道|需要|[還还]要多|多加|[全都]部?收|感[覺觉]可以|可以(?:加|上|收|改|用)|加(?:上|[進进]|入)"
     r"|用起[來来]|找不到|怎[麼么]|改用|方便|\.(?:zip|patch|diff|csv|json|xlsx)\b"
     r"|\b(?:can|could|would) (?:you|we)\b|\bplease\b|\bshould\b|ほしい|欲しい|お願い|できますか|해 ?주세요|부탁", re.IGNORECASE)
+# Words of a request in talk that asks for nothing: opinions, forecasts, jokes, the writer's own typing.
+_TALK_RE = re.compile(
+    r"建[議议]不要[看用買买]|[應应][該该](?:過不了|过不了|[還还]?要[過过]?[幾几]年)|(?<!需)不(?:再)?需要|(?:[別别]|其他|其[餘余])的?[應应][該该][從从]"
+    r"|[請请]我|[挺很太好真]麻[煩烦]|不方便[打輸输]|^我[說说]怎[麼么]|[甚什][麼么]都收")
+# What asks plainly, in brackets or to another member too.
+_PLAIN_REQUEST_RE = re.compile(r"[嗎吗？?魚鱼]|能不能|能否|可不可以|可否|要不要|怎[麼么][辦办]")
+_ASIDE_RE = re.compile(r"^[（(][^）)]*[）)]?$")
+_OWN_THINGS_RE = re.compile(r"^@\S+\s[\s\S]*我自己")
+# A short call to the bot under another member's request.
+_CALL_RE = re.compile(r"^(?=[^\n]*[魚鱼])[^\n]{1,20}$")
 # The bot's first line while it works, which answers nothing.
 _ACK_RE = re.compile(r"^[^\n]{0,60}(?:去查一下|[馬马]上回[來来])[^\n]{0,8}$")
 
@@ -270,9 +285,33 @@ def _bridge_echo(body: str) -> bool:
     return body.startswith("* ")
 
 
-def unanswered(rows: Iterable[Mapping[str, Any]], since: int, until: int, bot_id: str, ignored: Iterable[str] = ()) -> list[Hit]:
+def _asks(body: str) -> bool:
+    if not _PLAIN_REQUEST_RE.search(body) and (_ASIDE_RE.search(body) or _OWN_THINGS_RE.search(body)):
+        return False
+    return bool(_REQUEST_RE.search(_TALK_RE.sub(" ", body)))
+
+
+def _taken_up(row: Mapping[str, Any], body: str, later: Iterable[Mapping[str, Any]], direct: Mapping[str, int], answered_by: Iterable[str]) -> bool:
+    """Whether the bot answered a member who passed the request on to it, or one of `answered_by` answered in its place.
+    `later` holds the messages of the room in the day after it."""
+    wanted = re.sub(r"\s+", "", body)
+    for place, other in enumerate(later):
+        quote, said = fr.split_quote(str(other["body"]))
+        quote = re.sub(r"\s+", "", quote)
+        points = other.get("reply_to") == row["event_id"] or (len(quote) >= 6 and quote in wanted)
+        called = place == 0 and other["ts_ms"] - row["ts_ms"] < NEAR_MS and bool(_CALL_RE.search(said))
+        if (points or called) and direct.get(other["event_id"], row["ts_ms"] + ANSWER_HOURS * HOUR) - row["ts_ms"] < ANSWER_HOURS * HOUR:
+            return True
+        if points and other["sender"] in answered_by and not _CALL_RE.search(said):
+            return True
+    return False
+
+
+def unanswered(rows: Iterable[Mapping[str, Any]], since: int, until: int, bot_id: str, ignored: Iterable[str] = (),
+               answered_by: Iterable[str] = ()) -> list[Hit]:
     """Requests sent from `since` up to `until` that the bot's account left without an answer for a day. `rows` must
-    reach a day past `until`, and back before `since`: an answer may be to the message before the request. Another member's reply does not count: it may be a joke, and the reader sees the thread."""
+    reach a day past `until`, and back before `since`: an answer may be to the message before the request. Another member's reply does not count: it may be a joke, and the reader sees the thread.
+    A reply from `answered_by` counts, and so does the bot's answer to a member who called it to the request."""
     skip = {*ignored, bot_id}
     # Older evidence is not kept, so an entry made from it would be empty.
     since = max(since, fr.now_ms() - fr.KEEP_DAYS * 24 * HOUR)
@@ -287,12 +326,16 @@ def unanswered(rows: Iterable[Mapping[str, Any]], since: int, until: int, bot_id
     end = datetime.datetime.fromtimestamp(until / 1000).strftime("%Y-%m-%d %H:%M")
     for row in ordered:
         ts, body = row["ts_ms"], fr.split_quote(str(row["body"]))[1]
-        if not since <= ts < until or row["sender"] in skip or _bridge_echo(body) or len(body) < 6 or not _REQUEST_RE.search(body):
+        if not since <= ts < until or row["sender"] in skip or _bridge_echo(body) or len(body) < 6 or not _asks(body):
             continue
         if direct.get(row["event_id"], until + ANSWER_HOURS * HOUR) - ts < ANSWER_HOURS * HOUR:
             continue
         if any(0 <= reply["ts_ms"] - ts < NEAR_MS and reply["room_id"] == row["room_id"] and sender.get(reply["reply_to"]) == row["sender"]
                for reply in replies):
+            continue
+        later = (other for other in ordered if ts < other["ts_ms"] < ts + ANSWER_HOURS * HOUR and other["room_id"] == row["room_id"]
+                 and other["sender"] not in skip)
+        if _taken_up(row, body, later, direct, answered_by):
             continue
         hits.append(Hit(f"unanswered:{end}", f"Requests without an answer after a day, sent before {end}", "requests", ts, body,
                         room=row["room"], room_id=row["room_id"], event=row["event_id"], asked=row["event_id"], words=True))
@@ -509,7 +552,7 @@ class Finder:
             hits, error = self.look(chat, log)
             asked = 0
             if requests:
-                hits += unanswered(self.rooms(requests[0] - ANSWER_HOURS * HOUR), *requests, self.bot_id, self.ignored)
+                hits += unanswered(self.rooms(requests[0] - ANSWER_HOURS * HOUR), *requests, self.bot_id, self.ignored, self.settings.answered_by)
                 asked = requests[1]
             self._read = (until, hits, error, asked)
         except Exception as error:
@@ -639,7 +682,8 @@ def cmd_findings(args: Any, cfg: Any, rooms: Callable[[int], list[Mapping[str, A
         try:
             hits, log_error = finder.look(back, back)
             if back < now - ANSWER_HOURS * HOUR:
-                hits += unanswered(rooms(back - ANSWER_HOURS * HOUR), back, now - ANSWER_HOURS * HOUR, finder.bot_id, finder.ignored)
+                hits += unanswered(rooms(back - ANSWER_HOURS * HOUR), back, now - ANSWER_HOURS * HOUR, finder.bot_id, finder.ignored,
+                                   finder.settings.answered_by)
         except (OSError, ValueError) as error:
             sys.exit(f"scan stopped: {error}")
         finder.keep(hits)
