@@ -185,6 +185,59 @@ class UnansweredTests(unittest.TestCase):
         self.assertEqual(self.left(ask="太恐怖了哈哈哈"), [])
         self.assertEqual(self.left(row("能不能加上這個字", "@other:example.org", "$o", self.T, "")), ["$ask"])
 
+    def test_opinions_jokes_and_the_writers_own_things_ask_for_nothing(self):
+        for talk in ("（別問我怎麼找到的", "（先換一份，之後應該會改用新的", "我說怎麼半天打不出來", "這個字簡單但是不方便打",
+                     "下次要是寫錯就請我吃飯", "那個本子錯字多，建議不要看", "應該過不了幾年就能認完了", "以後再也不需要翻字典了",
+                     "這裏什麼都收的（？）", "前兩卷可用，別的應該從另一本", "@某人 我會在我自己的網站上輸，也挺麻煩"):
+            self.assertEqual(self.left(ask=talk), [], talk)
+
+    def test_requests_near_such_talk_stay(self):
+        for ask in ("貴站考慮別的本子嗎？", "這上面的字怎麼回事", "我可以幫忙試試", "應該讓魚記住這個", "重校本應該是同一個字，不過本身已收了",
+                    "（能不能加上這本", "需不需要再掃一次", "@某人 我自己打不出來，能不能加上", "@某人 看看這個PR怎麼樣", "不方便打，希望加上按鈕",
+                    "（請加上高麗藏本）", "(could you add this edition)", "@某人 我自己打不出來，請加上這個字", "字頭建議不要用簡化字",
+                    "不需要這個按鈕，刪掉吧", "（建議加入高麗藏本）", "@某人 我自己需要匯出功能"):
+            self.assertEqual(self.left(ask=ask), ["$ask"], ask)
+
+    def test_a_member_who_calls_the_bot_to_a_request_gets_it_answered(self):
+        call = self.after(17, "魚 調查一下", "@b:example.org", event="$call")
+        self.assertEqual(self.left(call, self.after(18, to="$call")), [])
+        self.assertEqual(self.left(call), ["$ask"])
+        self.assertEqual(self.left(call, self.after(25 * 60, to="$call")), ["$ask"])
+        right_after = self.after(2, "魚 調查一下", "@b:example.org", "", "$call")
+        self.assertEqual(self.left(right_after, self.after(3, to="$call")), [])
+        more = self.after(1, "就是第二卷那個", "@a:example.org", "", "$more")
+        self.assertEqual(self.left(more, right_after, self.after(3, to="$call")), [])
+        another = self.after(1, "希望加上乙本的目錄", "@a:example.org", "", "$more")
+        self.assertEqual(self.left(another, right_after, self.after(3, to="$call")), ["$ask"])
+        for other in (self.after(2, "魚 早安", "@b:example.org", "", "$call"), self.after(2, "魚 查一下", "@b:example.org", "$old", "$call")):
+            self.assertEqual(self.left(other, self.after(3, to="$call")), ["$ask"])
+        other = self.after(2, "魚，天氣怎樣，順便說說今天發生的事情和明天的安排", "@b:example.org", "", "$call")
+        self.assertEqual(self.left(other, self.after(3, to="$call")), ["$ask"])
+
+    def test_a_reply_or_quote_from_the_owner_answers_and_from_others_does_not(self):
+        def left(*later):
+            rows = [row("鱼，這個能不能加上高麗藏的避諱", "@a:example.org", "$ask", self.T, ""), *later]
+            return [hit.event for hit in ff.unanswered(rows, self.T - ff.HOUR, self.T + ff.HOUR, BOT, (), ["@owner:example.org"])]
+
+        quote = "> 鱼，這個能不能加上高麗藏的避諱\n\n已經加上了"
+        self.assertEqual(left(self.after(1, quote, "@owner:example.org", "")), [])
+        self.assertEqual(left(self.after(1, "已經加上了", "@owner:example.org")), [])
+        self.assertEqual(left(self.after(1, quote, "@b:example.org", "")), ["$ask"])
+        self.assertEqual(left(self.after(1, "已經加上了", "@owner:example.org", "")), ["$ask"])
+        self.assertEqual(left(self.after(1, "已加，在魚部", "@owner:example.org")), [])
+        for said in ("魚 調查一下", "魚，幫他查一下高麗藏裏有沒有這個避諱字的寫法", "哪一本？", "哪一本", "是哪一本？我先確認一下。"):
+            self.assertEqual(left(self.after(1, said, "@owner:example.org")), ["$ask"], said)
+        self.assertEqual(left(self.after(1, "> 能不能加上高麗藏\n\n已加", "@owner:example.org", "")), ["$ask"])
+        self.assertEqual(left(self.after(1, quote, "@owner:example.org", "$other")), ["$ask"])
+        own = [row("能不能加上這本書", "@owner:example.org", "$ask", self.T, ""), self.after(1, "第二卷也要", "@owner:example.org")]
+        self.assertEqual([h.event for h in ff.unanswered(own, self.T, self.T + 1, BOT, (), ["@owner:example.org"])], ["$ask"])
+
+    def test_the_owners_accounts_come_from_the_settings(self):
+        settings = ff.Settings.load({"enabled": True, "answered_by": ["@owner:example.org"]})
+        self.assertEqual(settings.answered_by, {"@owner:example.org"})
+        with self.assertRaises(ValueError):
+            ff.Settings.load({"enabled": True, "answered_by": "@owner:example.org"})
+
     def test_requests_of_one_look_are_one_finding_and_shown_whole(self):
         rows = [row(f"希望加上第{n}本書", "@a:example.org", f"$q{n}", self.T + n, "") for n in range(9)]
         found = ff.Findings(fr.Store(":memory:"))
