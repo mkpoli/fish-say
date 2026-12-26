@@ -71,6 +71,7 @@ fish-say listen --dry-run   # one pass over the rooms that sends, types and save
 - **When it is told:** once the tab has been idle for two looks with an empty input box, with all waiting answers in one notice, up to `per_hour`. A closed tab's answers go to `coordinator`, or stay in the inbox.
 - **Untrusted text:** the notice never contains chat text or member names. The inbox quotes them, without control characters or account IDs of the usual bridges (QQ, Discord, Telegram, IRC, WeCom, WeChat, Signal, WhatsApp, Slack).
 - **Sharing the account with a chat bot:** with `receipts = true`, posts carry `io.github.mkpoli.fish_say.relay`, and a direct reply that is taken gets a 📨 reaction carrying `io.github.mkpoli.fish_say.receipt`. The bot should wait 15 seconds for that reaction before answering such a reply, and stay out when it comes.
+- **Handover from the chat bot:** for a message that is no reply to a post but goes on with it, the bot sends an event `io.github.mkpoli.fish_say.handover` holding `event_id` (the message) and `post_id`. Only the bot account's own event counts, for a message and a post in the same room, and never for a merge question or a counted vote. The listener reads the message from the server, queues it for the tab and answers with the same 📨 reaction. No reaction is sent when the tab is gone.
 
 Settings are in the `[replies]` table of the config. `listen` needs `bot_user_id`, and a service reads the homeserver and token from the config file, since it does not see variables set in a shell. To run it as a user service:
 
