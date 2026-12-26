@@ -36,6 +36,9 @@ from typing import Any
 RELAY_KEY = "io.github.mkpoli.fish_say.relay"
 RECEIPT_KEY = "io.github.mkpoli.fish_say.receipt"
 RECEIPT_EMOJI = "📨"
+# An event of the bot account that names a member's message and the post it goes on with, for a message
+# that is no reply to the post. It holds the two IDs only; everything else is read from the server here.
+HANDOVER_TYPE = "io.github.mkpoli.fish_say.handover"
 
 SYNC_IDLE_MS = 30_000
 SYNC_QUEUED_MS = 10_000
@@ -233,6 +236,20 @@ class Store:
         link = self.db.execute("SELECT * FROM links WHERE event_id=?", (event_id,)).fetchone()
         post = self.post(link["post_id"]) if link else None
         return (post, bool(link["bot"]), bool(link["relay"])) if post is not None else None
+
+    def reply(self, event_id: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM replies WHERE event_id=?", (event_id,)).fetchone()
+
+    def answered_by(self, number: int, who: str) -> None:
+        with self.db:
+            self.db.execute("UPDATE replies SET answers=? WHERE id=?", (who, number))
+
+    def in_a_vote(self, *event_ids: str) -> bool:
+        """Whether one of these events is a merge question, a post of its thread or an answer that was counted."""
+        tables = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        marks = ",".join("?" * len(event_ids))
+        return any(self.db.execute(f"SELECT 1 FROM {table} WHERE event_id IN ({marks})", event_ids).fetchone()
+                   for table in ("ask_posts", "votes") if table in tables)
 
     def queue(self, **values: Any) -> int | None:
         """Keep an answer and its place in the thread; None when it repeats one already kept."""
@@ -574,7 +591,7 @@ class Listener:
                        voting="1" if self.votes else "0", read_to=str(read_to))
 
     def _types(self) -> list[str]:
-        return ["m.room.message", "m.sticker", "m.room.redaction", *(["m.reaction"] if self.votes else [])]
+        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *(["m.reaction"] if self.votes else [])]
 
     def _incomplete(self, room_id: str) -> None:
         if self.votes:
@@ -610,6 +627,9 @@ class Listener:
 
     def handle(self, room_id: str, event: dict[str, Any]) -> None:
         content = event["content"]
+        if event.get("type") == HANDOVER_TYPE:
+            self._handed_over(room_id, event)
+            return
         if self.votes and self.votes.hear(room_id, event, self._name) == "vote":
             ts = event.get("origin_server_ts")
             if (event.get("type") == "m.room.message" and "m.new_content" not in content and self.settings.receipts
@@ -658,6 +678,46 @@ class Listener:
             how = "topic"
         else:
             return
+        self._keep(room_id, event, post, how, text, direct=direct, to_relay=to_relay)
+
+    def _handed_over(self, room_id: str, event: dict[str, Any]) -> None:
+        """Queue the message the chat bot names for the tab whose post it goes on with, and say with a receipt
+        that it is taken. Without the receipt the bot answers by itself, so whatever is in doubt is left to it."""
+        content, ts = event["content"], event.get("origin_server_ts")
+        event_id, post_id = content.get("event_id"), content.get("post_id")
+        if (event.get("sender") != self.user_id or not self.settings.receipts or not isinstance(ts, int)
+                or self._age(event, ts) > RECEIPT_MAX_AGE_MS
+                or not all(isinstance(value, str) and EVENT_ID_RE.fullmatch(value) for value in (event_id, post_id))):
+            return
+        post, _, relay = self.store.thread(post_id) or (None, False, False)
+        if post is None or not relay or post["room_id"] != room_id or self.store.in_a_vote(post["event_id"], post_id, event_id):
+            return
+        try:
+            if all(_session_of(agent) != post["session"] for agent in self.herdr.agents()):
+                return
+            said = self._get(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/event/"
+                             + urllib.parse.quote(event_id, safe=""), 5.0)
+        except (HerdrError, ListenError) as error:
+            self.say(f"not handed over: {error}")
+            return
+        words = said.get("content")
+        if (said.get("event_id") != event_id or said.get("room_id", room_id) != room_id
+                or said.get("type") not in ("m.room.message", "m.sticker")
+                or not isinstance(words, dict) or not isinstance(words.get("body"), str) or not isinstance(said.get("sender"), str)
+                or said["sender"] == self.user_id or said["sender"] in self.settings.ignored_senders):
+            return
+        kept = self.store.reply(event_id)
+        if kept is None and not self.store.seen(event_id):
+            self._keep(room_id, said, post, "handed", split_quote(words["body"])[1], direct=True, to_relay=True, handover=event)
+        elif kept is not None and kept["answers"] in ("bot", "nobody") and self._age(event, ts) <= RECEIPT_MAX_AGE_MS:
+            # Queued already, for its thread or its topic; what is new is that the bot leaves it to the tab.
+            if self._receipt(room_id, event_id):
+                self.store.answered_by(kept["id"], "handed")
+
+    def _keep(self, room_id: str, event: dict[str, Any], post: sqlite3.Row, how: str, text: str, *, direct: bool,
+              to_relay: bool, handover: dict[str, Any] | None = None) -> None:
+        """Queue a member's message for the tab of a post, and take it from the chat bot when it may be taken."""
+        content, event_id, sender = event["content"], event["event_id"], event["sender"]
         localpart = sender[1:].split(":", 1)[0]
         prefix = localpart.split("_", 1)[0].casefold() if "_" in localpart else ""
         platform = _PLATFORMS.get(prefix, "Matrix")
@@ -676,11 +736,12 @@ class Listener:
         mentions = content.get("m.mentions")
         called = isinstance(mentions, dict) and self.user_id in (mentions.get("user_ids") or [])
         named = any(bot in text.casefold() for bot in self.settings.bot_names)
-        takes = to_relay and self.settings.receipts and not named
+        takes = to_relay and self.settings.receipts and (not named or handover is not None)
         answers = "bot" if direct or called or named else "nobody"
         room = self._room(room_id)
         # Judged last: the lookups above can be slow.
-        takes = takes and self._age(event, ts) <= RECEIPT_MAX_AGE_MS
+        asked = handover or event
+        takes = takes and self._age(asked, asked["origin_server_ts"] if handover else ts) <= RECEIPT_MAX_AGE_MS
         number = self.store.queue(
             event_id=event_id, post_id=post["event_id"], room_id=room_id, room=room, ts=ts,
             seen_ts=now_ms(), name=name, platform=platform, body=clean_text(text), how=how,
@@ -691,8 +752,7 @@ class Listener:
             return
         if takes:
             taken = self._receipt(room_id, event_id)
-            with self.store.db:
-                self.store.db.execute("UPDATE replies SET answers=? WHERE id=?", ("agent" if taken else answers, number))
+            self.store.answered_by(number, answers if not taken else "handed" if handover else "agent")
         self.say(f"item {number} ({how}) queued for {post['pane']}")
 
     def _age(self, event: dict[str, Any], ts: int) -> int:
@@ -903,12 +963,14 @@ def notice_text(rows: list[sqlite3.Row], session: str) -> str:
 
 _WHO = {
     "agent": "you. The chat bot leaves this one to you, and the sender was told it reached you.",
+    "handed": "you. The chat bot judged that this goes on with your post and leaves it to you. If you post nothing in "
+              "reply within ten minutes, it answers by itself; a short line that you are on it is enough.",
     "bot": "the chat bot, by itself. Write only to correct or add something, after reading the thread.",
     "unsure": "unclear: the listener stopped while taking it. Read the thread first.",
     "nobody": "nobody was asked. It was not addressed to the bot.",
 }
 _HOW = {"reply": "replies to the post", "thread": "further down the post's thread", "quote": "quotes the post",
-        "topic": "mentions the post's topic"}
+        "topic": "mentions the post's topic", "handed": "goes on from the post"}
 
 
 def print_inbox(rows: list[sqlite3.Row], tz: datetime.tzinfo, out: Callable[[str], None] = print) -> None:
