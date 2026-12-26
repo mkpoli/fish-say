@@ -193,7 +193,8 @@ class UnansweredTests(unittest.TestCase):
 
     def test_requests_near_such_talk_stay(self):
         for ask in ("貴站考慮別的本子嗎？", "這上面的字怎麼回事", "我可以幫忙試試", "應該讓魚記住這個", "重校本應該是同一個字，不過本身已收了",
-                    "（能不能加上這本", "需不需要再掃一次", "@某人 我自己打不出來，能不能加上", "@某人 看看這個PR怎麼樣", "不方便打，希望加上按鈕"):
+                    "（能不能加上這本", "需不需要再掃一次", "@某人 我自己打不出來，能不能加上", "@某人 看看這個PR怎麼樣", "不方便打，希望加上按鈕",
+                    "（請加上高麗藏本）", "(could you add this edition)", "@某人 我自己打不出來，請加上這個字", "字頭建議不要用簡化字"):
             self.assertEqual(self.left(ask=ask), ["$ask"], ask)
 
     def test_a_member_who_calls_the_bot_to_a_request_gets_it_answered(self):
@@ -203,6 +204,10 @@ class UnansweredTests(unittest.TestCase):
         self.assertEqual(self.left(call, self.after(25 * 60, to="$call")), ["$ask"])
         right_after = self.after(2, "魚 調查一下", "@b:example.org", "", "$call")
         self.assertEqual(self.left(right_after, self.after(3, to="$call")), [])
+        more = self.after(1, "就是第二卷那個", "@a:example.org", "", "$more")
+        self.assertEqual(self.left(more, right_after, self.after(3, to="$call")), [])
+        for other in (self.after(2, "魚 早安", "@b:example.org", "", "$call"), self.after(2, "魚 查一下", "@b:example.org", "$old", "$call")):
+            self.assertEqual(self.left(other, self.after(3, to="$call")), ["$ask"])
         other = self.after(2, "魚，天氣怎樣，順便說說今天發生的事情和明天的安排", "@b:example.org", "", "$call")
         self.assertEqual(self.left(other, self.after(3, to="$call")), ["$ask"])
 
@@ -216,7 +221,12 @@ class UnansweredTests(unittest.TestCase):
         self.assertEqual(left(self.after(1, "已經加上了", "@owner:example.org")), [])
         self.assertEqual(left(self.after(1, quote, "@b:example.org", "")), ["$ask"])
         self.assertEqual(left(self.after(1, "已經加上了", "@owner:example.org", "")), ["$ask"])
-        self.assertEqual(left(self.after(1, "魚 調查一下", "@owner:example.org")), ["$ask"])
+        self.assertEqual(left(self.after(1, "已加，在魚部", "@owner:example.org")), [])
+        for said in ("魚 調查一下", "魚，幫他查一下高麗藏裏有沒有這個避諱字的寫法", "哪一本？"):
+            self.assertEqual(left(self.after(1, said, "@owner:example.org")), ["$ask"], said)
+        self.assertEqual(left(self.after(1, "> 能不能加上高麗藏\n\n已加", "@owner:example.org", "")), ["$ask"])
+        own = [row("能不能加上這本書", "@owner:example.org", "$ask", self.T, ""), self.after(1, "第二卷也要", "@owner:example.org")]
+        self.assertEqual([h.event for h in ff.unanswered(own, self.T, self.T + 1, BOT, (), ["@owner:example.org"])], ["$ask"])
 
     def test_the_owners_accounts_come_from_the_settings(self):
         settings = ff.Settings.load({"enabled": True, "answered_by": ["@owner:example.org"]})

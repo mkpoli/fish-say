@@ -266,14 +266,17 @@ _REQUEST_RE = re.compile(
     r"|\b(?:can|could|would) (?:you|we)\b|\bplease\b|\bshould\b|ほしい|欲しい|お願い|できますか|해 ?주세요|부탁", re.IGNORECASE)
 # Words of a request in talk that asks for nothing: opinions, forecasts, jokes, the writer's own typing.
 _TALK_RE = re.compile(
-    r"建[議议]不要[看用買买]|[應应][該该](?:過不了|过不了|[還还]?要[過过]?[幾几]年)|(?<!需)不(?:再)?需要|(?:[別别]|其他|其[餘余])的?[應应][該该][從从]"
+    r"建[議议]不要看|[應应][該该](?:過不了|过不了|[還还]?要[過过]?[幾几]年)|(?<!需)不(?:再)?需要|(?:[別别]|其他|其[餘余])的?[應应][該该][從从]"
     r"|[請请]我|[挺很太好真]麻[煩烦]|不方便[打輸输]|^我[說说]怎[麼么]|[甚什][麼么]都收")
 # What asks plainly, in brackets or to another member too.
-_PLAIN_REQUEST_RE = re.compile(r"[嗎吗？?魚鱼]|能不能|能否|可不可以|可否|要不要|怎[麼么][辦办]")
+_PLAIN_REQUEST_RE = re.compile(
+    r"[嗎吗？?魚鱼請请]|能不能|能否|可不可以|可否|要不要|怎[麼么][辦办]|希望|麻[煩烦]|[幫帮]"
+    r"|\b(?:can|could|would) (?:you|we)\b|\bplease\b|ほしい|欲しい|お願い|できますか|해 ?주세요|부탁", re.IGNORECASE)
 _ASIDE_RE = re.compile(r"^[（(][^）)]*[）)]?$")
 _OWN_THINGS_RE = re.compile(r"^@\S+\s[\s\S]*我自己")
-# A short call to the bot under another member's request.
-_CALL_RE = re.compile(r"^(?=[^\n]*[魚鱼])[^\n]{1,20}$")
+# A message to the bot, and a short one that sends it to the message above.
+_TO_BOT_RE = re.compile(r"^@?[大肥笨]{0,2}[魚鱼](?!部)")
+_CALL_RE = re.compile(_TO_BOT_RE.pattern + r"(?=[^\n]*[查看答回幫帮])[^\n]{1,20}$")
 # The bot's first line while it works, which answers nothing.
 _ACK_RE = re.compile(r"^[^\n]{0,60}(?:去查一下|[馬马]上回[來来])[^\n]{0,8}$")
 
@@ -286,23 +289,24 @@ def _bridge_echo(body: str) -> bool:
 
 
 def _asks(body: str) -> bool:
-    if not _PLAIN_REQUEST_RE.search(body) and (_ASIDE_RE.search(body) or _OWN_THINGS_RE.search(body)):
+    left = _TALK_RE.sub(" ", body)
+    if not _PLAIN_REQUEST_RE.search(left) and (_ASIDE_RE.search(body) or _OWN_THINGS_RE.search(body)):
         return False
-    return bool(_REQUEST_RE.search(_TALK_RE.sub(" ", body)))
+    return bool(_REQUEST_RE.search(left))
 
 
 def _taken_up(row: Mapping[str, Any], body: str, later: Iterable[Mapping[str, Any]], direct: Mapping[str, int], answered_by: Iterable[str]) -> bool:
     """Whether the bot answered a member who passed the request on to it, or one of `answered_by` answered in its place.
-    `later` holds the messages of the room in the day after it."""
+    `later` holds the other members' messages of the room in the day after it."""
     wanted = re.sub(r"\s+", "", body)
     for place, other in enumerate(later):
         quote, said = fr.split_quote(str(other["body"]))
         quote = re.sub(r"\s+", "", quote)
-        points = other.get("reply_to") == row["event_id"] or (len(quote) >= 6 and quote in wanted)
-        called = place == 0 and other["ts_ms"] - row["ts_ms"] < NEAR_MS and bool(_CALL_RE.search(said))
+        points = other.get("reply_to") == row["event_id"] or (len(quote) >= 6 and wanted.endswith(quote))
+        called = place == 0 and not other.get("reply_to") and other["ts_ms"] - row["ts_ms"] < NEAR_MS and bool(_CALL_RE.search(said))
         if (points or called) and direct.get(other["event_id"], row["ts_ms"] + ANSWER_HOURS * HOUR) - row["ts_ms"] < ANSWER_HOURS * HOUR:
             return True
-        if points and other["sender"] in answered_by and not _CALL_RE.search(said):
+        if points and other["sender"] in answered_by and not _TO_BOT_RE.search(said) and not said.endswith(("?", "？")):
             return True
     return False
 
@@ -334,7 +338,7 @@ def unanswered(rows: Iterable[Mapping[str, Any]], since: int, until: int, bot_id
                for reply in replies):
             continue
         later = (other for other in ordered if ts < other["ts_ms"] < ts + ANSWER_HOURS * HOUR and other["room_id"] == row["room_id"]
-                 and other["sender"] not in skip)
+                 and other["sender"] not in skip and other["sender"] != row["sender"])
         if _taken_up(row, body, later, direct, answered_by):
             continue
         hits.append(Hit(f"unanswered:{end}", f"Requests without an answer after a day, sent before {end}", "requests", ts, body,
