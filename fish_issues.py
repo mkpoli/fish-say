@@ -105,6 +105,9 @@ class GitHub:
             raise GhError("unreadable answer") from None
         if not isinstance(issue, dict) or "pull_request" in issue or issue.get("locked") or issue.get("state") == "closed":
             raise Refused(f"{place} is closed, locked or a pull request")
+        # GitHub answers for an issue that was moved with the one in its new repository, which may not be on the list.
+        if str(issue.get("html_url")).casefold() != f"https://github.com/{repo}/issues/{on}".casefold():
+            raise Refused(f"{place} was moved to another repository")
         try:
             return int(json.loads(self._call("api", "--method", "POST", f"repos/{repo}/issues/{on}/comments", "--input", "-",
                                              text=json.dumps({"body": body})))["id"])
