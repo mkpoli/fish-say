@@ -4,7 +4,7 @@
 Subcommands:
   fish-say rooms
   fish-say find [room] [--all] [--sender TEXT] [--match TEXT] [--limit N] [--since SPEC] [-v] [--json]
-  fish-say send <room> [--reply-to EVENT_ID] [--mention USER] [--image PATH] [--model NAME] [--dry-run] [--force]
+  fish-say send <room> [--reply-to EVENT_ID] [--mention USER] [--image PATH] [--file PATH] [--model NAME] [--dry-run] [--force]
                 [--topic TEXT] [--notify-tab TAB] [--no-notify] [MESSAGE...]
   fish-say inbox [ITEM...] [--unread] [--all] [--peek] [--json]
   fish-say listen [--once] [--dry-run]
@@ -44,6 +44,7 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 import fish_cards
+import fish_files
 import fish_findings
 import fish_issues
 import fish_replies
@@ -797,19 +798,22 @@ class MatrixClient:
             sys.exit(f"missing image: {path}")
         raw = path.read_bytes()
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        q = urllib.parse.urlencode({"filename": path.name})
+        return self.upload(path.name, mime, raw), mime, len(raw), _image_size(raw)
+
+    def upload(self, name: str, mime: str, raw: bytes) -> str:
+        """Upload bytes under a name and return their mxc address."""
+        q = urllib.parse.urlencode({"filename": name})
         status, resp_raw = self.request(
             "POST",
             f"/_matrix/media/v3/upload?{q}",
             data=raw,
             content_type=mime,
-            timeout=30.0,
+            timeout=30.0 + len(raw) / 200_000,
         )
         if status >= 400:
             detail = resp_raw.decode("utf-8", errors="replace")
             sys.exit(f"HTTP {status} POST media upload: {detail}")
-        uri = json.loads(resp_raw.decode("utf-8"))["content_uri"]
-        return uri, mime, len(raw), _image_size(raw)
+        return json.loads(resp_raw.decode("utf-8"))["content_uri"]
 
 
 def linked_mentions(body: str, user_ids: list[str], members: Mapping[str, str]) -> str | None:
@@ -1160,7 +1164,11 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
     else:
         body = " ".join(args.message).strip()
     image_paths = [Path(p).expanduser() for p in (args.image or [])]
-    if not body and not image_paths:
+    try:
+        documents = [fish_files.read_document(Path(p).expanduser()) for p in (getattr(args, "file", None) or [])]
+    except fish_files.FileError as error:
+        sys.exit(f"not sent: {error}")
+    if not body and not image_paths and not documents:
         sys.exit("empty message")
     places: list[dict] = []
     if getattr(args, "places", None):
@@ -1192,7 +1200,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
     if body and model_emoji:
         body = apply_model_emoji(body, model_emoji, known_emojis=cfg.model_emojis.values())
 
-    excluded = find_excluded_project(body, cfg)
+    excluded = find_excluded_project("\n".join([body, *(document.name for document in documents)]), cfg)
     if excluded and not args.force:
         sys.exit(f"refusing to post via fish-say: {excluded} — {cfg.exclude_reason}")
     if cfg.max_length > 0 and len(body) > cfg.max_length and not args.force:
@@ -1322,6 +1330,17 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         if relates and not body and idx == 0:
             img_payload["m.relates_to"] = relates
         payloads.append(img_payload)
+    for document in documents:
+        file_payload: dict = {
+            "msgtype": "m.file",
+            "body": document.name,
+            "filename": document.name,
+            "url": f"mxc://dry-run/{document.name}" if args.dry_run else client.upload(document.name, document.mime, document.data),
+            "info": {"mimetype": document.mime, "size": document.size},
+        }
+        if relates and not payloads:
+            file_payload["m.relates_to"] = relates
+        payloads.append(file_payload)
 
     origin: fish_replies.Origin | None = None
     store: fish_replies.Store | None = None
@@ -1395,11 +1414,13 @@ def main(argv: list[str] | None = None) -> None:
     p_find.add_argument("--json", action="store_true", help="Output JSON")
     p_find.set_defaults(func=cmd_find)
 
-    p_send = sub.add_parser("send", help="Send a text and/or image message to a Matrix room")
+    p_send = sub.add_parser("send", help="Send a text, pictures and/or documents to a Matrix room")
     p_send.add_argument("room", help="Room ID, #alias/alias, or name substring")
     p_send.add_argument("--reply-to", help="Matrix event ID ($...) to reply to (auto-populates m.mentions)")
     p_send.add_argument("--mention", action="append", help="User display name or Matrix ID to include in m.mentions (repeatable)")
     p_send.add_argument("--image", action="append", help="Path to an image file to upload and send as m.image (repeatable)")
+    p_send.add_argument("--file", action="append", metavar="PATH", help=f"A plain document ({', '.join(sorted(fish_files.KINDS))}; "
+                        f"at most {fish_files.MAX_BYTES // 1_000_000} MB) to send as m.file (repeatable)")
     p_send.add_argument("--places", metavar="ITEMS_JSON", help="The items of the picture with their page, line, crop id, 反切 and 釋文, "
                         "kept in the post so that the bot can say where an item comes from")
     p_send.add_argument("--model", help="Override detected caller model for emoji tag (e.g. deepseek, gemini, gpt, claude, or 'none')")
