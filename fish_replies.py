@@ -698,10 +698,8 @@ class Listener:
                 self.issues.hear(room_id, event)
             return
         rest = left_out(split_quote(str(content.get("body") or ""))[1]) if event.get("type") == "m.room.message" and "m.new_content" not in content else None
-        if rest is not None and not (self.votes and self.votes.refuses(rest)):
-            # Left alone. Under a question only a refusal is still taken, since a merge must not pass over it.
-            return
-        if self.votes and self.votes.hear(room_id, event, self._name) == "vote":
+        # Of a line that is to be left alone only a refusal is still taken, since a merge must not pass over it.
+        if self.votes and (rest is None or self.votes.refuses(rest)) and self.votes.hear(room_id, event, self._name) == "vote":
             ts = event.get("origin_server_ts")
             if (event.get("type") == "m.room.message" and "m.new_content" not in content and self.settings.receipts
                     and isinstance(ts, int) and self._age(event, ts) <= RECEIPT_MAX_AGE_MS):
@@ -735,6 +733,9 @@ class Listener:
             return
         quoted, text = split_quote(body)
         if rest is not None:
+            if thread:
+                # What others answer to it still belongs to the post.
+                self.store.link(event_id, thread[0]["event_id"], bot=False, relay=False)
             return
         direct = to_relay = False
         if thread:
