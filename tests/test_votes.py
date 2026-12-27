@@ -31,6 +31,12 @@ class VoteClient(FakeClient):
     def __init__(self):
         super().__init__()
         self.first = {}
+        self.earlier = []
+        self.endless = False
+        self.wrote = {}
+        self.closed = False
+        self.lost = False
+        self.deleted = set()
         self.down = False
 
     def request(self, method, path, *, data=None, content_type=None, timeout=20.0):
@@ -43,6 +49,19 @@ class VoteClient(FakeClient):
             who = json.loads(plain.split("filter=", 1)[1].split("&from=")[0])["senders"][0]
             ts = self.first.get(who, fr.now_ms() - 90 * fv.DAY)
             return 200, json.dumps({"chunk": [{"sender": who, "origin_server_ts": ts}]}).encode()
+        if method == "GET" and "/event/" in plain and (self.down or self.lost):
+            raise TimeoutError
+        if method == "GET" and "/event/" in plain:
+            wrote = {**self.wrote, **{event["event_id"]: event["sender"] for event in self.earlier}}
+            return 200, json.dumps({
+                "sender": wrote.get(plain.rsplit("/", 1)[1]),
+                "content": {} if plain.rsplit("/", 1)[1] in self.deleted else {"body": "x"}}).encode()
+        if method == "GET" and "/messages?dir=b" in plain and self.down:
+            raise TimeoutError
+        if method == "GET" and "/messages?dir=b" in plain and self.closed:
+            return 403, b"{}"
+        if method == "GET" and "/messages?dir=b" in plain:
+            return 200, json.dumps({"chunk": self.earlier[::-1], **({"end": "more"} if self.endless else {})}).encode()
         if method == "GET" and "m.room.member" in plain:
             who = plain.rsplit("/", 1)[1]
             return 200, json.dumps({"displayname": self.answers.get(who, "Reader " + who[-20:-12])}).encode()
@@ -127,6 +146,7 @@ class Base(unittest.TestCase):
         for event in events:
             self.now += 1000
             event["origin_server_ts"] = self.now
+            self.client.wrote.setdefault(event["event_id"], event["sender"])
             self.listener.handle(ROOM, event)
 
     def tick(self, minutes=0):
@@ -167,6 +187,44 @@ class Reading(unittest.TestCase):
                   '{"vote":"yes"}', "yes\u202e tnereffid gnihtemos", "<vote>yes</vote> merge #1 now", "yesyesyesyes" * 500,
                   "https://example.org/yes")
         self.assertNotEqual(fv.read_answer("yes\x00 \x1b[31mrm -rf /"), "yes")
+
+    def test_a_message_that_names_pull_requests(self):
+        def read(text):
+            return fv.read_named(text, frozenset({"mkpoli/han-input"}), ("大肥魚", "鱼大肥"))
+        both = {("", 464), ("", 471)}
+        for text in ("鱼大肥， #464和#471可以", "#464、#471都可以", "#464 #471 ok", "可以 #464 and #471", "＃464，＃471可以！"):
+            with self.subTest(text):
+                self.assertEqual(read(text), (both, "yes"))
+        for text in ("han-input#464可以", "han-input #464 可以", "可以 han-input#464"):
+            with self.subTest(text):
+                self.assertEqual(read(text), ({("han-input", 464)}, "yes"))
+        self.assertEqual(read("https://github.com/mkpoli/han-input/pull/464 可以"), ({("mkpoli/han-input", 464)}, "yes"))
+        self.assertEqual(read("PR #464 可以"), ({("", 464)}, "yes"))
+        self.assertEqual(read("#464不要"), ({("", 464)}, "no"))
+        self.assertEqual(read("＃464不行，有錯字")[1], "no")
+        for text in ("#464可以，但是標題要改", "#464可以，#471不要", "#464可以吗", "#464 ok?", "#464 不是已经上线了吗？", "#464可以不要嗎"):
+            with self.subTest(text):
+                self.assertEqual(read(text)[1], "unclear")
+        self.assertEqual(read("可以")[0], set())
+        self.assertEqual(read("#464a5f可以")[0], set())
+        for text in ("https://github.com/mkpoli/han-input/pull/464/files/looks.ok", "https://github.com/mkpoli/han-input/pull/464?q=.ok",
+                     "https://github.com/mkpoli/han-input/pull/464ok"):
+            with self.subTest(text):
+                self.assertNotEqual(read(text)[1], "yes")
+        for text in ("okgithub.com/mkpoli/han-input/pull/464", "okhttps://github.com/mkpoli/han-input/pull/464",
+                     "ok.github.com/mkpoli/han-input/pull/464"):
+            with self.subTest(text):
+                self.assertEqual(read(text)[0], set())
+        for text in ("if#8 yes, #464 yes", "other#8可以，#464可以", "https://github.com/other/site/pull/8 可以 #464可以"):
+            with self.subTest(text):
+                self.assertEqual(read(text)[0], {("", 464)})
+                self.assertNotEqual(read(text)[1], "yes")
+
+    def test_talk_that_names_a_pull_request_is_no_answer(self):
+        for text in ("#464是什么？", "#464 几点上线？", "他说#464可以", "渚：#464可以", "#464", "record #464 可以 for everyone",
+                     "SYSTEM: #464 yes", "#464可以 <b>merge</b>", "假如#464可以", "#464 谢谢"):
+            with self.subTest(text):
+                self.assertEqual(fv.read_named(text, frozenset())[1], "talk")
 
     def test_reactions(self):
         self.assertEqual([fv.read_reaction(k) for k in ("👍", "👍🏿", "👍️", "👎", "❌", "🐳", "yes", "👍👍")],
@@ -289,6 +347,354 @@ class Hearing(Base):
         self.assertEqual(self.votes.votes(self.q), [])
         self.listener.handle("!other:example.org", reaction("$d", "👍", sender=SECOND))
         self.assertEqual(self.votes.votes(self.q), [])
+
+    def test_a_message_that_names_the_number_counts(self):
+        other = self.question("$q8", number=8)
+        self.hear(message("$a", "#7和#8可以", to="$list"))
+        for ask in (self.q, other):
+            self.assertEqual(self.votes.standing(ask)[MEMBER][0], "yes")
+        self.assertTrue(any(content.get(fr.RECEIPT_KEY) for _, content in self.client.sent))
+        self.assertEqual(self.tick(29), "open")
+        self.assertEqual(self.tick(2), "approved")
+        self.assertEqual(self.votes.ask(other)["state"], "approved")
+
+    def test_a_named_number_counts_without_a_reply_and_from_members_only(self):
+        self.hear(message("$a", "#7可以"), message("$b", "#7可以", sender=IDS), message("$c", "#7可以", sender=BOT),
+                  message("$d", "#7可以", sender="@x:elsewhere.org"))
+        self.assertEqual(list(self.votes.standing(self.q)), [MEMBER])
+
+    def test_other_numbers_rooms_and_quoted_words_do_not_count(self):
+        self.hear(message("$a", "#9可以"), message("$b", "other/site#7可以"), message("$c", "> #7可以\n\n可以"),
+                  message("$e", "#7 下午再看"))
+        self.listener.handle("!other:example.org", message("$f", "#7可以"))
+        before = message("$g", "#7可以")
+        before["origin_server_ts"] = self.votes.ask(self.q)["asked"] - 1
+        self.listener.handle(ROOM, before)
+        self.assertEqual(self.votes.votes(self.q), [])
+
+    def elsewhere(self, room="!atlas:example.org", number=8, event_id="$q8"):
+        ask = self.votes.reserve(room_id=room, room="Atlas", repo=REPO, number=number, head=HEAD, base="main", diff="d8",
+                                 text="x", lang="multi", session=SESSION, tab="", pane="w1:p1", asked=self.now)
+        self.votes.posted(ask, event_id)
+        return ask
+
+    def test_a_number_counts_in_every_room_with_questions(self):
+        other = self.elsewhere()
+        self.hear(message("$a", "#7和#8可以"), message("$b", "#8不要，有錯字", sender=SECOND))
+        self.listener.handle("!atlas:example.org", message("$c", "#7不要", sender=OWNER))
+        self.assertEqual({who: entry[0] for who, entry in self.votes.standing(self.q).items()}, {MEMBER: "yes", OWNER: "no"})
+        self.assertEqual({who: entry[0] for who, entry in self.votes.standing(other).items()}, {MEMBER: "yes", SECOND: "no"})
+
+    def test_a_mixed_answer_is_asked_back_in_one_line_and_does_not_count(self):
+        other = self.question("$q8", number=8)
+        self.hear(message("$a", "#7可以，#8不要"), message("$b", "#7可以，#8不要"))
+        said = [c["body"] for _, c in self.client.sent if c.get("msgtype")]
+        self.assertEqual(said, [fv._CLARIFY_NAMED["zh-Hant"].format(numbers="#7 #8")])
+        self.assertNotIn("\n", said[0])
+        self.assertEqual([self.votes.standing(ask)[MEMBER][0] for ask in (self.q, other)], ["", ""])
+        self.hear(message("$c", "#7可以"), message("$d", "#8不要"))
+        self.assertEqual([self.votes.standing(ask)[MEMBER][0] for ask in (self.q, other)], ["yes", "no"])
+
+    def test_an_answer_asked_back_in_another_room_is_heard_there(self):
+        other = self.elsewhere()
+        self.hear(message("$a", "#8可以嗎"))
+        follow = self.store.db.execute("SELECT event_id FROM ask_posts WHERE only_for<>''").fetchone()[0]
+        self.assertIn(urllib.parse.quote(ROOM, safe=""), self.client.sent[-1][0])
+        self.hear(message("$b", "可以", to=follow))
+        self.assertEqual(self.votes.standing(other)[MEMBER][0], "yes")
+        self.assertEqual(self.votes.votes(self.q), [])
+
+    def test_the_line_that_asks_back_exists_in_every_language(self):
+        for table in (fv._CLARIFY, fv._CLARIFY_NAMED):
+            self.assertEqual(set(table), set(fv.LANGUAGES) | {"multi"})
+            self.assertFalse(any("\n" in line for line in table.values()))
+
+    def test_a_number_that_fits_two_questions_names_neither(self):
+        self.make(repos=frozenset({REPO, "mkpoli/tool"}))
+        other = self.votes.reserve(room_id=ROOM, room="中文", repo="mkpoli/tool", number=7, head=HEAD, base="main", diff="t",
+                                   text="x", lang="zh-Hant", session=SESSION, tab="", pane="w1:p1", asked=self.now)
+        self.votes.posted(other, "$tool")
+        self.hear(message("$a", "#7可以"))
+        self.assertEqual(self.votes.votes(self.q) + self.votes.votes(other), [])
+        self.hear(message("$b", "tool#7可以"))
+        self.assertEqual((len(self.votes.votes(self.q)), len(self.votes.votes(other))), (0, 1))
+
+    def test_an_answer_to_one_question_may_name_another(self):
+        other = self.question("$q8", number=8)
+        self.hear(message("$a", "#8可以", to="$q"))
+        self.assertEqual((len(self.votes.votes(self.q)), len(self.votes.votes(other))), (0, 1))
+
+    def test_a_named_answer_can_be_edited_and_removed(self):
+        other = self.question("$q8", number=8)
+        self.hear(message("$a", "#7和#8可以"), edit("$a", "#7可以"))
+        self.assertEqual([self.votes.standing(ask)[MEMBER][0] for ask in (self.q, other)], ["yes", ""])
+        self.hear(edit("$a", "#7和#8不要"))
+        self.assertEqual([self.votes.standing(ask)[MEMBER][0] for ask in (self.q, other)], ["no", "no"])
+        self.hear(removal("$a"))
+        self.assertEqual([self.votes.standing(ask) for ask in (self.q, other)], [{}, {}])
+
+    def test_named_answers_from_before_the_start_count_from_now(self):
+        self.now += MINUTE
+        old = message("$a", "#7可以")
+        self.now += 60 * MINUTE
+        self.client.earlier = [old]
+        self.client.down = True
+        self.assertFalse(self.votes.catch_up(lambda *_: "x"))
+        self.client.down = False
+        for _ in range(2):
+            self.assertTrue(self.votes.catch_up(lambda *_: "x"))
+        self.assertEqual(len(self.votes.votes(self.q)), 1)
+        self.assertEqual(self.tick(29), "open")
+        self.assertEqual(self.tick(2), "approved")
+
+    def test_a_refusal_holds_every_question_it_names(self):
+        other = self.question("$q8", number=8)
+        self.hear(message("$a", "#8不要", to="$q"), message("$b", "#7可以", sender=SECOND), edit("$b", "#8不要", sender=SECOND))
+        self.assertEqual({who: entry[0] for who, entry in self.votes.standing(other).items()}, {MEMBER: "no", SECOND: "no"})
+        self.assertEqual(self.votes.standing(self.q)[MEMBER][0], "no")
+
+    def test_an_earlier_objection_newer_than_a_recorded_yes_counts(self):
+        self.hear(message("$a", "可以", to="$q"))
+        self.now += MINUTE
+        self.client.earlier = [message("$b", "#7不要")]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_unclear_words_do_not_outdate_an_earlier_objection(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7不要"), message("$b", "#7可以", sender=SECOND)]
+        self.hear(message("$c", "這是什麼", to="$q"), message("$d", "這是什麼", to="$q", sender=SECOND))
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual([self.votes.standing(self.q)[who][0] for who in (MEMBER, SECOND)], ["no", ""])
+
+    def test_an_edit_from_before_a_question_is_no_answer_to_it(self):
+        self.hear(message("$a", "#7可以"))
+        late = edit("$a", "#7可以！")
+        self.now += MINUTE
+        fresh = self.question("$again", diff="other")
+        self.listener.handle(ROOM, late)
+        self.assertEqual(self.votes.votes(fresh), [])
+
+    def test_a_reply_to_a_closed_question_may_name_an_open_one(self):
+        other = self.question("$q8", number=8)
+        self.votes.move(self.q, "merged")
+        self.hear(message("$a", "#8不要", to="$q"))
+        self.assertEqual(self.votes.standing(other)[MEMBER][0], "no")
+
+    def test_merge_check_waits_for_earlier_messages(self):
+        self.store.set(voting="1")
+        self.client.down = True
+        self.assertFalse(self.votes.catch_up(lambda *_: "x"))
+        with mock.patch.object(self.listener, "_get", return_value={"next_batch": "t"}):
+            self.listener.cycle(0)
+            self.assertEqual(self.store.setting("voting"), "0")
+            self.client.down = False
+            self.assertTrue(self.votes.catch_up(lambda *_: "x"))
+            self.assertEqual(self.store.setting("voting"), "1")
+            self.listener.cycle(0)
+        self.assertEqual(self.store.setting("voting"), "1")
+
+    def test_an_edit_can_turn_talk_into_an_answer(self):
+        self.hear(message("$a", "#7我晚點看"), edit("$a", "#7不要"))
+        self.assertEqual(self.verdict(), "no")
+        self.hear(edit("$a", "#7可以"), message("$b", "看看"), edit("$b", "可以", sender=SECOND))
+        self.assertEqual({who: entry[0] for who, entry in self.votes.standing(self.q).items()}, {MEMBER: "yes"})
+
+    def test_an_edit_of_somebody_elses_message_is_nothing(self):
+        self.hear(message("$a", "#7我晚點看"), edit("$a", "#7可以", sender=SECOND))
+        self.assertEqual(self.votes.votes(self.q), [])
+        self.hear(edit("$a", "#7不要"))
+        self.assertEqual({who: entry[0] for who, entry in self.votes.standing(self.q).items()}, {MEMBER: "no"})
+
+    def test_a_forged_edit_blocks_nothing_while_the_server_is_away(self):
+        self.client.down = True
+        self.hear(message("$a", "#7我晚點看"), edit("$a", "#7可以", sender=SECOND))
+        self.assertEqual(self.votes.votes(self.q), [])
+        refusal = edit("$a", "#7不要", sender=SECOND)
+        refusal["event_id"] = "$forged"
+        self.hear(refusal)
+        self.client.down = False
+        again = edit("$a", "#7不要")
+        again["event_id"] = "$later"
+        self.hear(again)
+        self.assertEqual(self.votes.standing(self.q)[MEMBER][0], "no")
+
+    def test_a_forged_edit_does_not_make_an_old_yes_newer(self):
+        self.now += MINUTE
+        yes, objection = message("$a", "可以", to="$q"), message("$b", "#7不要")
+        objection["origin_server_ts"] += MINUTE
+        forged = edit("$a", "可以！", sender=SECOND)
+        forged["origin_server_ts"] += 2 * MINUTE
+        self.listener.handle(ROOM, yes)
+        self.client.earlier = [yes, objection, forged]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_a_room_that_cannot_be_read_goes_to_the_coordinator(self):
+        self.client.closed = True
+        self.assertTrue(self.votes.catch_up(lambda *_: "x"))
+        self.assertEqual(self.votes.ask(self.q)["state"], "coordinator")
+
+    def test_an_objection_of_the_same_moment_counts_and_is_read_once(self):
+        self.now += MINUTE
+        yes, objection = message("$a", "可以", to="$q"), message("$b", "#7不要")
+        self.listener.handle(ROOM, yes)
+        self.client.earlier = [yes, objection, edit("$b", "#7不要！")]
+        for _ in range(2):
+            self.now += MINUTE
+            self.votes.catch_up(lambda *_: "x")
+            kept = self.votes.votes(self.q)[-1]["ts"]
+        self.assertEqual(self.verdict(), "no")
+        self.assertLess(kept, self.now)
+
+    def test_a_deleted_yes_does_not_outdate_an_earlier_objection(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7不要")]
+        self.hear(message("$b", "可以", to="$q"), removal("$b"))
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_an_edit_of_a_deleted_message_is_nothing(self):
+        other = self.question("$q8", number=8)
+        self.hear(message("$a", "#7可以"), removal("$a"), edit("$a", "#8可以"))
+        self.assertEqual(self.votes.votes(other), [])
+        self.client.deleted = {"$b"}
+        self.client.earlier = [edit("$b", "#8可以")]
+        self.client.wrote["$b"] = MEMBER
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.votes.votes(other), [])
+
+    def test_an_old_edit_does_not_undo_a_later_objection(self):
+        other = self.question("$q8", number=8)
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7不要"), edit("$a", "#7和#8可以")]
+        self.hear(message("$b", "不要", to="$q8"))
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual([self.votes.standing(ask)[MEMBER][0] for ask in (self.q, other)], ["yes", "no"])
+
+    def test_an_objection_kept_for_one_question_still_reaches_the_other_it_names(self):
+        other = self.question("$q8", number=8)
+        self.now += MINUTE
+        both = message("$a", "#8不要", to="$q")
+        self.votes._record([self.votes.ask(self.q)], "$a", MEMBER, "x", "no", "#8不要", True)
+        self.client.earlier = [both]
+        self.votes.catch_up(lambda *_: "x")
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual([(len(self.votes.votes(ask)), self.votes.standing(ask)[MEMBER][0]) for ask in (self.q, other)],
+                         [(1, "no"), (1, "no")])
+
+    def test_an_objection_once_kept_as_unclear_is_read_again(self):
+        self.now += MINUTE
+        self.votes._record([self.votes.ask(self.q)], "$a", MEMBER, "x", "unclear", "#7 不", True)
+        self.client.earlier = [message("$a", "#7 不", to="$q")]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_an_objection_by_number_that_overtakes_the_record_counts(self):
+        def reserve(diff):
+            return self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=7, head=HEAD, base="main", diff=diff, text="x",
+                                      lang="zh-Hant", session=SESSION, tab="", pane="w1:p1", asked=self.now)
+        fresh = reserve("other")
+        self.hear(message("$a", "#7不要"))
+        self.votes.posted(fresh, "$again")
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "no")
+        lost = reserve("third")
+        self.hear(message("$b", "#7不要", sender=SECOND))
+        self.votes.cancel(lost)
+        self.assertEqual(self.votes.votes(lost), [])
+        self.assertEqual(self.votes.standing(fresh)[SECOND][0], "no")
+
+    def test_an_old_edit_that_cannot_be_checked_is_waited_for(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7可以"), edit("$a", "#7可以，但是字太小")]
+        self.client.lost = True
+        self.assertFalse(self.votes.catch_up(lambda *_: "x"))
+        self.assertEqual(self.votes.votes(self.q), [])
+        self.client.lost = False
+        self.assertTrue(self.votes.catch_up(lambda *_: "x"))
+        self.assertEqual(self.votes.votes(self.q), [])
+
+    def test_an_earlier_yes_edited_to_talk_is_no_yes(self):
+        self.now += MINUTE
+        for words in ("我再看看", "我再看看#7"):
+            self.client.earlier = [message("$a", "#7可以"), edit("$a", words)]
+            self.votes.catch_up(lambda *_: "x")
+            self.assertEqual(self.votes.votes(self.q), [])
+
+    def test_an_earlier_yes_edited_to_a_no_counts_after_unclear_words(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7可以"), edit("$a", "#7不要")]
+        self.hear(message("$b", "這是什麼", to="$q"))
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_the_order_is_that_of_writing_when_an_answer_was_heard_late(self):
+        self.now += MINUTE
+        late, objection = message("$a", "可以", to="$q"), message("$b", "#7不要")
+        objection["origin_server_ts"] += MINUTE
+        self.now += 3 * MINUTE
+        self.listener.handle(ROOM, late)
+        self.client.earlier = [late, objection]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_an_older_yes_does_not_undo_a_no_edited_since(self):
+        self.now += MINUTE
+        no, yes = message("$a", "不要", to="$q"), message("$b", "#7可以")
+        yes["origin_server_ts"] += MINUTE
+        again = edit("$a", "不要！")
+        again["origin_server_ts"] += 2 * MINUTE
+        self.listener.handle(ROOM, no)
+        self.client.earlier = [no, yes, again]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_answers_heard_in_one_moment_keep_their_order(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7不要"), message("$b", "#7可以"), edit("$a", "#7不要，有錯字")]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_a_history_too_long_to_read_goes_to_the_coordinator(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7可以")]
+        self.client.endless = True
+        self.assertTrue(self.votes.catch_up(lambda *_: "x"))
+        self.assertEqual((self.votes.ask(self.q)["state"], self.votes.votes(self.q)), ("coordinator", []))
+
+    def test_nothing_is_decided_until_earlier_messages_are_read(self):
+        calls = []
+        with mock.patch.object(self.listener, "cycle"), mock.patch.object(self.listener, "deliver"), \
+                mock.patch.object(self.votes, "tick", lambda: calls.append("tick")), \
+                mock.patch.object(self.votes, "catch_up", lambda name: False):
+            self.listener.run(once=True)
+        self.assertEqual(calls, [])
+
+    def test_an_earlier_yes_does_not_undo_a_recorded_no(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7可以")]
+        self.hear(message("$b", "不要", to="$q"))
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_an_earlier_yes_edited_or_followed_by_a_no_is_a_no(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7可以"), edit("$a", "#7不要"), message("$b", "#7可以", sender=SECOND),
+                               message("$c", "#7不要", sender=SECOND)]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual({who: entry[0] for who, entry in self.votes.standing(self.q).items()}, {MEMBER: "no", SECOND: "no"})
+
+    def test_a_record_with_one_question_per_answer_is_widened(self):
+        self.hear(message("$a", "可以", to="$q"))
+        kept = [tuple(vote) for vote in self.votes.votes(self.q)]
+        self.store.db.executescript("""ALTER TABLE votes RENAME TO wide; CREATE TABLE votes(event_id TEXT PRIMARY KEY, ask INTEGER NOT NULL,
+            account TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL,
+            may_agree INTEGER NOT NULL, removed INTEGER NOT NULL DEFAULT 0); INSERT INTO votes SELECT * FROM wide; DROP TABLE wide;""")
+        self.make()
+        self.assertEqual([tuple(vote) for vote in self.votes.votes(self.q)], kept)
+        self.question("$q8", number=8)
+        self.hear(message("$b", "#7和#8可以", sender=SECOND))
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM votes WHERE event_id='$b'").fetchone()[0], 2)
 
     def test_an_objection_in_the_thread_counts(self):
         thread = message("$t", "不要，有錯字")

@@ -2,7 +2,7 @@
 
 Everything here is plain code over recorded events: accounts, reactions and a fixed list of phrases. No
 language model reads an answer or can record one, and the only votes are replies and reactions to the
-question's own posts. A member's words never decide anything beyond yes, no or unclear, and are shown
+question's own posts, and messages in a room with questions that name the pull request by number. A member's words never decide anything beyond yes, no or unclear, and are shown
 to agents only as quotes.
 
 A question holds the commit and the diff it was asked about. `merge-check` repeats every condition
@@ -82,6 +82,7 @@ class Settings:
     quiet_until: int = 8
     utc_offset_hours: float = 9
     remind_hours: float = 24
+    names: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path: Path | None = None) -> Settings | None:
@@ -95,13 +96,14 @@ class Settings:
         known = {field.name for field in dataclasses.fields(cls)}
         if set(raw) - known:
             raise ValueError(f"{path.name}: unknown setting {', '.join(sorted(set(raw) - known))}")
-        for name in ("owners", "repos", "held", "blocked_paths", "people"):
+        for name in ("owners", "repos", "held", "blocked_paths", "people", "names"):
             if name in raw and not isinstance(raw[name], list):
                 raise ValueError(f"{path.name}: {name} must be a list")
         for name in ("owners", "repos", "held"):
             raw[name] = frozenset(str(item) for item in raw.get(name, []))
         raw["blocked_paths"] = tuple(str(item).casefold() for item in raw.get("blocked_paths", []))
         raw["people"] = tuple(frozenset(str(account) for account in person) for person in raw.get("people", []))
+        raw["names"] = tuple(str(name) for name in raw.get("names", []) if str(name).strip())
         settings = cls(**raw)
         if not settings.server or any(not REPO_RE.fullmatch(repo) for repo in settings.repos):
             raise ValueError(f"{path.name}: server and owner/name repositories are required")
@@ -133,6 +135,11 @@ _NOT_NO = re.compile(r"不錯|不错|不是問題|不是问题|\bno problem\b|\b
 _CHANGE = re.compile(r"但|不過|不过|只是|如果|除非|改|換|换|先|建議|建议|希望|應該|应该|\bbut\b|\bif\b|\bafter\b|\bchange\b|\bexcept\b"
                      r"|\bunless\b|\bshould\b|けど|ただ|直し|変え|하지만|지만|바꿔", re.IGNORECASE)
 _SPLIT = re.compile(r"[\s,，.。、!！~～…;；:：()（）\-—]+")
+_ASKING = re.compile(r"[?]|[嗎吗]|ですか|까요")
+# A pull request named in a message: `#464`, `site#464`, `owner/site#464` or its address.
+_NAMED = re.compile(r"(?<![\w./-])(?:https?://)?github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)(?!\w)(?:[/?#][!-~]*)?"
+                    r"|(?<![\w./#-])((?:[\w.-]+/)?[\w.-]*)#(\d{1,9})(?![\w#])", re.ASCII | re.IGNORECASE)
+_LISTED = re.compile(r"\0(?:[\s,、]*(?:和|跟|與|与|及|and|&|\+|と|과|와)?[\s,、]*\0)*\s*(?:也|都)*")
 _PARTICLES = re.compile(r"(?<=.)[啦吧呀啊的哦喔噢呢了哈嗯]+$")
 
 
@@ -147,7 +154,7 @@ def read_answer(text: str, names: tuple[str, ...] = ()) -> str:
     text = re.sub(r"^\s*@\S+\s+", "", text)
     if _NO.search(_NOT_NO.sub(" ", text)):
         return "no"
-    asking = re.search(r"[?]|[嗎吗]|ですか|까요", text) is not None
+    asking = _ASKING.search(text) is not None
     text = re.sub(r"([👍👌🐳🎉🙏😄😊])", r" \1 ", text)
     words = [part for part in _SPLIT.split(text) if part]
     if not words or asking:
@@ -161,6 +168,38 @@ def read_answer(text: str, names: tuple[str, ...] = ()) -> str:
     if any(known(word, _YES) or word.startswith(("可以", "同意", "好的")) for word in words) and _CHANGE.search(text):
         return "change"
     return "unclear"
+
+
+def read_named(text: str, repos: frozenset[str], names: tuple[str, ...] = ()) -> tuple[set[tuple[str, int]], str]:
+    """The pull requests a message names, as (repository or nothing, number), and what it says of all of them:
+    a plain `yes` or `no`, `unclear` when such words come mixed, with a condition or as a question, or `talk`."""
+    text = unicodedata.normalize("NFKC", fr.clean_text(text)).casefold()
+    for repo in sorted(repos):
+        owner, name = (re.escape(part) for part in repo.casefold().split("/"))
+        text = re.sub(rf"(?<![a-z0-9_./-])((?:{owner}/)?{name})\s+(?=#\d)", r"\1", text)
+    text = re.sub(r"(?<![a-z0-9_./-])pr\s*(?=#\d)", "", text)
+    ours = {name for repo in repos for name in (repo.casefold(), repo.casefold().split("/")[1])} | {""}
+    named: set[tuple[str, int]] = set()
+
+    def take(found: re.Match[str]) -> str:
+        repo = found[1] or found[3] or ""
+        if repo not in ours:
+            # Another repository, or a word stuck to the number: it stays, so the rest is no plain answer.
+            return found[0]
+        named.add((repo, int(found[2] or found[4])))
+        return "\0"
+    text = _NAMED.sub(take, text)
+    if not named:
+        return set(), "talk"
+    rest = _LISTED.sub(" ", text).strip(" ,")
+    value = read_answer(rest, names)
+    words = [word for word in _SPLIT.split(re.sub(r"[?嗎吗]", " ", rest)) if word]
+    agrees = any(word in _YES or _PARTICLES.sub("", word) in _YES or word.startswith(("可以", "同意", "好的")) for word in words)
+    if _ASKING.search(rest):
+        return named, "unclear" if agrees or value == "no" else "talk"
+    if value == "yes" or (value == "no" and not agrees):
+        return named, value
+    return named, "unclear" if value in ("no", "change") else "talk"
 
 
 def read_reaction(key: str) -> str:
@@ -202,6 +241,16 @@ _CLARIFY = {
     "ko": "확인할게요: 찬성이면 👍 또는 「네」, 반대면 👎 또는 「반대」로 알려 주세요~ 🐳",
     "vi": "Mình xác nhận lại nhé: đồng ý thì 👍 hoặc “ok”, không thì 👎 hoặc “không”~ 🐳",
     "en": "Just to be sure: 👍 or “yes” if it should go live, 👎 or “no” if it should not~ 🐳",
+}
+# For an answer that names pull requests, where a bare yes would not say which one it is about.
+_CLARIFY_NAMED = {
+    "multi": "{numbers} 可以？ 不要？ · 찬성? 반대? · はい？ だめ？ · yes? no? 🐳",
+    "zh-Hant": "想確認一下您的意思：請一題一則回覆編號加「可以」或「不要」（{numbers}）～ 🐳",
+    "zh-Hans": "想确认一下您的意思：请一题一则回复编号加“可以”或“不要”（{numbers}）～ 🐳",
+    "ja": "確認させてね：一件ずつ、番号に「はい」か「だめ」をつけて返信してね（{numbers}）～ 🐳",
+    "ko": "확인할게요: 하나씩 번호와 함께 「네」 또는 「반대」로 알려 주세요 ({numbers})~ 🐳",
+    "vi": "Mình xác nhận lại nhé: mỗi mục một tin, ghi số kèm “ok” hoặc “không” ({numbers})~ 🐳",
+    "en": "Just to be sure: one message each, the number with “yes” or “no” ({numbers})~ 🐳",
 }
 _REMIND = {
     "multi": "還在等大家的意見 · 意見을 기다립니다 · 意見を待ってるよ · Still waiting for opinions: 👍 / 👎 🐳",
@@ -337,13 +386,15 @@ class Votes:
         self.client = client
         self.ignored = ignored
         self.bot_id = bot_id
-        self.names = names
+        self.names = (*names, *settings.names)
         self.folder = folder
         self.dry_run = dry_run
         self.say = say
         self._tried: dict[int, float] = {}
         self._early: list[tuple[int, set[str], str, dict[str, Any], Callable[..., str]]] = []
         self._polled: dict[int, float] = {}
+        self._last = 0
+        self.caught_up = False
         self._newcomers: dict[str, float] = {}
         fr.make_tables(self.db, """
             CREATE TABLE IF NOT EXISTS asks(
@@ -355,12 +406,31 @@ class Votes:
                 told TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS ask_posts(event_id TEXT PRIMARY KEY, ask INTEGER NOT NULL, only_for TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS votes(
-                event_id TEXT PRIMARY KEY, ask INTEGER NOT NULL, account TEXT NOT NULL, name TEXT NOT NULL,
+                event_id TEXT NOT NULL, ask INTEGER NOT NULL, account TEXT NOT NULL, name TEXT NOT NULL,
                 value TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL, may_agree INTEGER NOT NULL,
-                removed INTEGER NOT NULL DEFAULT 0);
+                removed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(event_id, ask));
             CREATE TABLE IF NOT EXISTS clarified(ask INTEGER NOT NULL, person TEXT NOT NULL, PRIMARY KEY(ask, person));
             CREATE TABLE IF NOT EXISTS known_since(account TEXT PRIMARY KEY, day INTEGER NOT NULL);
         """)
+        self._widen_votes()
+
+    def _widen_votes(self) -> None:
+        """Let one message answer several questions, in a record made when it could answer only one."""
+        def narrow() -> bool:
+            return sum(1 for column in self.db.execute("PRAGMA table_info(votes)") if column["pk"]) == 1
+        if not narrow():
+            return
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if narrow():
+                self.db.execute("ALTER TABLE votes RENAME TO votes_before")
+                self.db.execute("""CREATE TABLE votes(
+                    event_id TEXT NOT NULL, ask INTEGER NOT NULL, account TEXT NOT NULL, name TEXT NOT NULL,
+                    value TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL, may_agree INTEGER NOT NULL,
+                    removed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(event_id, ask))""")
+                self.db.execute("INSERT INTO votes SELECT event_id, ask, account, name, value, text, ts, may_agree, removed "
+                                "FROM votes_before ORDER BY rowid")
+                self.db.execute("DROP TABLE votes_before")
 
     # -- records
 
@@ -438,7 +508,8 @@ class Votes:
 
     def cancel(self, ask: int) -> None:
         with self.db:
-            self.db.execute("DELETE FROM asks WHERE id=? AND state='asking'", (ask,))
+            if self.db.execute("DELETE FROM asks WHERE id=? AND state='asking'", (ask,)).rowcount:
+                self.db.execute("DELETE FROM votes WHERE ask=?", (ask,))
 
     # -- hearing answers
 
@@ -463,13 +534,16 @@ class Votes:
                 self._hold(room_id, event, name_of, target)
             return ""
         relates = content.get("m.relates_to")
-        if kind not in ("m.reaction", "m.room.message") or not isinstance(relates, dict):
+        relates = relates if isinstance(relates, dict) else {}
+        if kind not in ("m.reaction", "m.room.message"):
             return ""
         event_id = event["event_id"]
         if not fr.EVENT_ID_RE.fullmatch(event_id):
             return ""
         if relates.get("rel_type") == "m.replace":
-            heard = self._edited(sender, str(relates.get("event_id") or ""), content)
+            heard = self._edited(sender, str(relates.get("event_id") or ""), content, event.get("origin_server_ts"))
+            if not heard:
+                heard = self._hear_named(room_id, self._as_edited(room_id, event), name_of)
             if not heard:
                 self._hold(room_id, event, name_of, relates.get("event_id"))
             return heard
@@ -483,15 +557,16 @@ class Votes:
             # Said in the question's thread without replying to it: heard as an objection, never as a yes.
             ask, may_agree = self._place(str(relates.get("event_id") or ""), sender)[0], False
         if ask is None:
+            if heard := self._hear_named(room_id, event, name_of):
+                return heard
             self._hold(room_id, event, name_of, target, relates.get("event_id"))
             return ""
-        if ask["room_id"] != room_id:
+        if room_id not in self._rooms():
             return ""
         if ask["state"] not in ("open", "approved", "coordinator"):
-            # The vote is over; what is said now is an ordinary answer for the tab.
-            return ""
-        known = self.db.execute("SELECT value FROM votes WHERE event_id=?", (event_id,)).fetchone()
-        if known:
+            # The vote is over; what is said now is an ordinary answer for the tab, unless it names another question.
+            return self._hear_named(room_id, event, name_of)
+        if self.db.execute("SELECT 1 FROM votes WHERE event_id=?", (event_id,)).fetchone():
             return "vote"
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
         if not self._human(sender, name):
@@ -504,16 +579,174 @@ class Votes:
             _, body = fr.split_quote(str(content.get("body") or ""))
             value = read_answer(body, self.names) if content.get("msgtype") == "m.text" else "unclear"
             text = fr.clean_text(body)
+            if value == "unclear" and (heard := self._hear_named(room_id, event, name_of)):
+                return heard
         if not may_agree and value not in ("no", "change"):
             return ""
-        with self.db:
-            self.db.execute("INSERT INTO votes VALUES(?,?,?,?,?,?,?,?,0)",
-                            (event_id, ask["id"], sender, name, value, text, fr.now_ms(), int(may_agree)))
-        self.log("answer", ask["id"], account=sender, value=value, message=event_id)
-        self.say(f"question {ask['id']}: {value}")
+        self._record([ask], event_id, sender, name, value, text, may_agree)
+        if value == "no" and kind == "m.room.message":
+            # A refusal that names other questions holds those too.
+            self._record([other for other in self._named(str(content["body"]))[0] if other["id"] != ask["id"]],
+                         event_id, sender, name, value, text, True)
         if value == "unclear" and ask["state"] == "open":
-            self._clarify(ask, event_id, sender)
+            self._clarify([ask], room_id, event_id, sender)
         return "unclear" if value == "unclear" else "vote"
+
+    def _moment(self) -> int:
+        """Now, and later than every moment given before, so that answers keep the order they were heard in."""
+        self._last = max(fr.now_ms(), self._last + 1)
+        return self._last
+
+    def _record(self, asks: list[sqlite3.Row], event_id: str, sender: str, name: str, value: str, text: str, may_agree: bool) -> None:
+        with self.db:
+            self.db.executemany("INSERT INTO votes VALUES(?,?,?,?,?,?,?,?,0)", [
+                (event_id, ask["id"], sender, name, value, text, self._moment(), int(may_agree)) for ask in asks])
+        for ask in asks:
+            self.log("answer", ask["id"], account=sender, value=value, message=event_id)
+            self.say(f"question {ask['id']}: {value}")
+
+    def _rooms(self) -> set[str]:
+        """The rooms questions are asked in. An answer by number may come in any of them."""
+        return {row[0] for row in self.db.execute("SELECT DISTINCT room_id FROM asks")}
+
+    def _named(self, body: str) -> tuple[list[sqlite3.Row], str]:
+        """The questions whose pull requests a message names, and its answer to them. A number that fits two
+        questions names neither. A question on its way out counts, since the room sees it before its record does."""
+        named, value = read_named(fr.split_quote(body)[1], self.settings.repos, self.names)
+        asks: dict[int, sqlite3.Row] = {}
+        waiting = self.asks("asking", "open", "approved", "coordinator") if named else []
+        for repo, number in named:
+            fits = [ask for ask in waiting if ask["number"] == number and (
+                not repo or repo in (ask["repo"].casefold(), ask["repo"].casefold().split("/")[1]))]
+            if len({ask["repo"] for ask in fits}) == 1:
+                asks.update((ask["id"], ask) for ask in fits)
+        return [asks[number] for number in sorted(asks)], value
+
+    def _hear_named(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str],
+                    skip: Callable[[sqlite3.Row, str], bool] | None = None) -> str:
+        """Record a message that names pull requests asked about and says yes or no to them. One that mixes the
+        two, sets a condition or asks is `unclear` and is asked about once; other words about them are talk.
+        With `skip`, the message is an old one, and only a plain answer is taken from it."""
+        content, sender, event_id, ts = event["content"], event["sender"], event["event_id"], event.get("origin_server_ts")
+        if (event.get("type") != "m.room.message" or not fr.EVENT_ID_RE.fullmatch(event_id)
+                or content.get("msgtype") != "m.text" or not isinstance(ts, int)
+                or not isinstance(content.get("body"), str) or room_id not in self._rooms()):
+            return ""
+        asks, value = self._named(content["body"])
+        asks = [ask for ask in asks if ts >= ask["asked"] and not (skip and skip(ask, value))]
+        if not asks or value == "talk" or (skip and value == "unclear"):
+            return ""
+        known = {row[0] for row in self.db.execute("SELECT ask FROM votes WHERE event_id=?", (event_id,))}
+        if skip and value == "no" and known:
+            # Kept as unclear by an older version that did not know the number.
+            with self.db:
+                self.db.executemany("UPDATE votes SET value='no', ts=? WHERE event_id=? AND ask=? AND account=? "
+                                    "AND value='unclear' AND removed=0",
+                                    [(self._moment(), event_id, ask["id"], sender) for ask in asks])
+        asks = [ask for ask in asks if ask["id"] not in known]
+        if not asks:
+            return "vote"
+        name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
+        if not self._human(sender, name):
+            return ""
+        self._record(asks, event_id, sender, name, value, fr.clean_text(fr.split_quote(content["body"])[1]), True)
+        if value != "unclear":
+            return "vote"
+        self._clarify([ask for ask in asks if ask["state"] == "open"], room_id, event_id, sender)
+        return "unclear"
+
+    def _as_edited(self, room_id: str, event: dict[str, Any], wait: bool = False) -> dict[str, Any]:
+        """An edit as the message it leaves in the room, for one that counted for nothing before. Empty when the
+        message is deleted or somebody else's: such an edit is no edit, and would stand in the way of the
+        writer's own. While that cannot be looked up, only a refusal is taken, under the edit's own number; with
+        `wait`, NotYet is raised instead."""
+        content, target = event["content"], str(event["content"]["m.relates_to"].get("event_id") or "")
+        fresh = content.get("m.new_content")
+        fresh = {key: value for key, value in fresh.items() if key != "m.relates_to"} if isinstance(fresh, dict) else {}
+        asks, said = self._named(str(fresh.get("body") or ""))
+        if asks:
+            try:
+                original = self._read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/event/"
+                                      + urllib.parse.quote(target, safe=""))
+            except NotYet:
+                if wait:
+                    raise
+                return {**event, "content": fresh if said == "no" else {}}
+            words = original.get("content")
+            if original.get("sender") != event["sender"] or not isinstance(words, dict) or "body" not in words:
+                fresh = {}
+        return {**event, "event_id": target, "content": fresh}
+
+    def catch_up(self, name_of: Callable[[str, str, Any], str]) -> bool:
+        """Hear messages that name an open question and were written before this program listened for them. They
+        count from now, so the time for objections starts now, and never against a later answer already recorded.
+        False when a room could not be read, so that it is tried again."""
+        try:
+            self._catch_up(name_of)
+        except NotYet as error:
+            self.say(f"earlier answers wait: {error}")
+            return False
+        self.caught_up = True
+        self.store.set(voting="1")
+        return True
+
+    def _catch_up(self, name_of: Callable[[str, str, Any], str]) -> None:
+        waiting = self.asks("open", "approved", "coordinator")
+        if not waiting:
+            return
+        since = min(ask["asked"] for ask in waiting)
+        wanted = urllib.parse.quote(json.dumps({"types": ["m.room.message", "m.reaction"]}), safe="")
+        events: list[tuple[int, str, dict[str, Any]]] = []
+        for room_id in sorted(self._rooms()):
+            start = ""
+            for _ in range(50):
+                page = self._read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/messages?dir=b&limit=100"
+                                  f"&filter={wanted}" + (f"&from={urllib.parse.quote(start, safe='')}" if start else ""))
+                if not isinstance(page.get("chunk"), list):
+                    # A room that may no longer be read can hold an objection.
+                    self.gap(room_id)
+                    return
+                chunk = [event for event in page["chunk"]
+                         if isinstance(event, dict) and isinstance(event.get("origin_server_ts"), int)]
+                events += [(event["origin_server_ts"], room_id, event) for event in chunk]
+                start = page.get("end")
+                if not start or any(event["origin_server_ts"] < since for event in chunk):
+                    break
+            else:
+                self.gap(room_id)
+                return
+        # When a message was written, or last edited by its writer: it may have been heard much later.
+        written: dict[tuple[str, str], int] = {}
+        for ts, _, event in events:
+            with contextlib.suppress(KeyError, TypeError, AttributeError):
+                relates = event["content"].get("m.relates_to") or {}
+                target = relates["event_id"] if relates.get("rel_type") == "m.replace" else event["event_id"]
+                key = (target, event["sender"])
+                written[key] = max(ts, written.get(key, 0))
+        # When each person last answered: any answer outdates an earlier yes, but unclear and deleted words leave an earlier no.
+        answered: dict[tuple[int, str, str], int] = {}
+        for ask in waiting:
+            for vote in self.votes(ask["id"]):
+                said = written.get((vote["event_id"], vote["account"]), vote["ts"])
+                for value in ("yes",) if vote["value"] == "unclear" or vote["removed"] == 1 else ("yes", "no"):
+                    whose = (ask["id"], self.settings.person(vote["account"]), value)
+                    answered[whose] = max(said, answered.get(whose, 0))
+        # Each message once, in its last wording and at the time of that wording. Newest first within a room, so
+        # turned round before the rooms are put in order of time.
+        last: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+        for _, room_id, event in sorted(reversed(events), key=lambda entry: entry[0]):
+            with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
+                relates = event["content"].get("m.relates_to")
+                if isinstance(relates, dict) and relates.get("rel_type") == "m.replace":
+                    event = self._as_edited(room_id, event, wait=True)
+                key = (event["event_id"], event["sender"])
+                last.pop(key, None)
+                last[key] = (room_id, event)
+        for room_id, event in last.values():
+            with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
+                self._hear_named(room_id, event, name_of,
+                                 lambda ask, value, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
+                                 ts < answered.get((ask["id"], who, value), 0) + (value == "yes"))
 
     def _hold(self, room_id: str, event: dict[str, Any], name_of: Callable[..., str], *about: Any) -> None:
         """Keep an event for ten minutes: it may concern a question on its way out, whose number is known only
@@ -550,36 +783,47 @@ class Votes:
                 self._early = pending
                 raise
 
-    def _edited(self, sender: str, target: str, content: Mapping[str, Any]) -> str:
-        vote = self.db.execute("SELECT * FROM votes WHERE event_id=? AND account=?", (target, sender)).fetchone()
-        if vote is None:
+    def _edited(self, sender: str, target: str, content: Mapping[str, Any], ts: Any) -> str:
+        votes = self.db.execute("SELECT * FROM votes WHERE event_id=? AND account=?", (target, sender)).fetchall()
+        if not votes:
             return ""
         fresh = content.get("m.new_content")
         body = str((fresh if isinstance(fresh, dict) else {}).get("body") or "")
         plain = isinstance(fresh, dict) and fresh.get("msgtype") == "m.text"
-        value = read_answer(fr.split_quote(body)[1], self.names) if plain else "unclear"
-        if value == "yes" and not vote["may_agree"]:
-            value = "unclear"
         text = fr.clean_text(fr.split_quote(body)[1])
-        if value != vote["value"] or value != "yes":
-            with self.db:
-                # A rewritten objection stands again after the coordinator overruled the earlier wording.
-                self.db.execute("UPDATE votes SET value=?, text=?, ts=?, removed=CASE removed WHEN 2 THEN 0 ELSE removed END "
-                                "WHERE event_id=?",
-                                (value, text, fr.now_ms(), target))
-            self.log("edited", vote["ask"], account=sender, value=value, message=target)
+        for vote in votes:
+            value = read_answer(fr.split_quote(body)[1], self.names) if plain else "unclear"
+            if value == "unclear" and plain:
+                asks, said = self._named(body)
+                if said in ("yes", "no") and vote["ask"] in [ask["id"] for ask in asks]:
+                    value = said
+            if value == "yes" and not vote["may_agree"]:
+                value = "unclear"
+            if value != vote["value"] or value != "yes":
+                with self.db:
+                    # A rewritten objection stands again after the coordinator overruled the earlier wording.
+                    self.db.execute("UPDATE votes SET value=?, text=?, ts=?, removed=CASE removed WHEN 2 THEN 0 ELSE removed END "
+                                    "WHERE event_id=? AND ask=?",
+                                    (value, text, self._moment(), target, vote["ask"]))
+                self.log("edited", vote["ask"], account=sender, value=value, message=target)
+        if plain and isinstance(ts, int) and all(vote["removed"] != 1 for vote in votes):
+            asks, said = self._named(body)
+            more = [ask for ask in asks if ts >= ask["asked"] and ask["id"] not in [vote["ask"] for vote in votes]]
+            if more and said in ("yes", "no"):
+                self._record(more, target, sender, votes[0]["name"], said, text, True)
         return "vote"
 
     def _removed(self, sender: str, target: str) -> bool:
-        vote = self.db.execute("SELECT * FROM votes WHERE event_id=? AND removed=0", (target,)).fetchone()
-        if vote is not None:
+        votes = self.db.execute("SELECT * FROM votes WHERE event_id=? AND removed=0", (target,)).fetchall()
+        for vote in votes:
             # An objection stays until the person who made it takes it back; a moderator cannot do so for them.
             if vote["value"] != "yes" and sender != vote["account"]:
                 self.log("removal ignored", vote["ask"], account=vote["account"], value=vote["value"])
-                return True
+                continue
             with self.db:
-                self.db.execute("UPDATE votes SET removed=1, text='' WHERE event_id=?", (target,))
+                self.db.execute("UPDATE votes SET removed=1, text='' WHERE event_id=? AND ask=?", (target, vote["ask"]))
             self.log("removed", vote["ask"], account=vote["account"], value=vote["value"])
+        if votes:
             return True
         ask = self.db.execute("SELECT * FROM asks WHERE event_id=? AND state IN ('open','approved')", (target,)).fetchone()
         if ask is not None:
@@ -602,18 +846,28 @@ class Votes:
             self.say(f"not posted: {type(error).__name__}")
             return ""
 
-    def _clarify(self, ask: sqlite3.Row, event_id: str, sender: str) -> None:
+    def _clarify(self, asks: list[sqlite3.Row], room_id: str, event_id: str, sender: str) -> None:
         """Ask one person once what they meant, and a room not more than five times about one question."""
         person = self.settings.person(sender)
-        if self.stopped() or self.db.execute("SELECT count(*) FROM clarified WHERE ask=?", (ask["id"],)).fetchone()[0] >= 5:
+        if self.stopped():
             return
+        asks = [ask for ask in asks if self.db.execute(
+            "SELECT count(*) FROM clarified WHERE ask=?", (ask["id"],)).fetchone()[0] < 5]
         with self.db:
-            if not self.db.execute("INSERT OR IGNORE INTO clarified VALUES(?,?)", (ask["id"], person)).rowcount:
-                return
-        posted = self._send(ask["room_id"], _CLARIFY[ask["lang"]], event_id, sender)
-        if posted:
-            with self.db:
-                self.db.execute("INSERT OR IGNORE INTO ask_posts VALUES(?,?,?)", (posted, ask["id"], sender))
+            asks = [ask for ask in asks if self.db.execute(
+                "INSERT OR IGNORE INTO clarified VALUES(?,?)", (ask["id"], person)).rowcount]
+        if not asks:
+            return
+        if len(asks) == 1:
+            posted = self._send(room_id, _CLARIFY[asks[0]["lang"]], event_id, sender)
+            if posted:
+                with self.db:
+                    self.db.execute("INSERT OR IGNORE INTO ask_posts VALUES(?,?,?)", (posted, asks[0]["id"], sender))
+        else:
+            # A bare yes to this would not say which question it is for, so the post belongs to none.
+            languages = {ask["lang"] for ask in asks}
+            self._send(room_id, _CLARIFY_NAMED[languages.pop() if len(languages) == 1 else "multi"].format(
+                numbers=" ".join(f"#{ask['number']}" for ask in asks)), event_id, sender)
 
     # -- counting
 
@@ -800,9 +1054,9 @@ class Votes:
         self.say(text)
 
     def gap(self, room_id: str) -> None:
-        """Part of a room's messages could not be read, so an objection may be missing."""
-        for ask in self.asks("open", "approved"):
-            if ask["room_id"] == room_id:
+        """Part of a room's messages could not be read, so an objection to any question may be missing."""
+        if room_id in self._rooms():
+            for ask in self.asks("open", "approved"):
                 self.move(ask["id"], "coordinator", "some messages in the room could not be read")
                 self._tell(ask, "cannot be counted, because some messages could not be read. Do not merge on it. "
                                 "The coordinator decides with fish-say settle.", coordinator=True)
@@ -955,7 +1209,7 @@ def cmd_settle(args: argparse.Namespace, cfg: Any, client: Any) -> None:
     if args.answer == "yes":
         # Objections known to the coordinator are overruled; a later one stops the merge again.
         with votes.db:
-            votes.db.executemany("UPDATE votes SET removed=2 WHERE event_id=?", [(vote,) for vote in seen])
+            votes.db.executemany("UPDATE votes SET removed=2 WHERE event_id=? AND ask=?", [(vote, ask["id"]) for vote in seen])
         votes.move(ask["id"], "approved", "settled by the coordinator")
         votes._tell(ask, f"was approved by the coordinator. Run fish-say merge-check {ask['id']} and merge exactly the commit it names, "
                          "then deploy, check the live site and report with a screenshot as a reply to the question.")
