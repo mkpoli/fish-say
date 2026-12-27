@@ -321,6 +321,32 @@ class Running(Work):
         self.jobs.tick()
         self.assertFalse(picture.exists())
 
+    def test_a_result_waits_while_a_deletion_is_looked_up(self):
+        self.configure(quiet_from="00:00", quiet_until="23:59")
+        self.tools.settings = self.settings
+        fj.call(self.tools, "finish", {"text": "done"})
+        self.configure()
+        self.runs.clear()
+        self.said["$w"]["content"] = {}
+        self.jobs.removed(ROOM, "$w")
+        kept, self.client.request = self.client.request, mock.Mock(side_effect=TimeoutError)
+        self.jobs.tick()
+        self.assertEqual((self.runs, self.row()["state"]), ([], "closing"))
+        self.client.request = kept
+        self.jobs.tick()
+        self.jobs.tick()
+        self.assertEqual((self.runs, self.row()["state"]), ([], "stopped"))
+
+    def test_a_picture_being_drawn_keeps_its_place_in_the_hour(self):
+        for _ in range(fj.MAX_POSTS_PER_HOUR - 1):
+            fj.call(self.tools, "post", {"text": "x"})
+        with self.store.db:
+            self.store.db.execute("INSERT INTO job_posts(job,ts,text,state) VALUES(1,1,'night','held')")
+            self.store.db.execute("INSERT INTO job_posts(job,ts,text,state) VALUES(1,?,'x','drawing')", (fr.now_ms(),))
+        before = len(self.runs)
+        self.jobs.tick()
+        self.assertEqual(len(self.runs), before)
+
     def test_nothing_is_posted_for_a_request_taken_back(self):
         with self.store.db:
             self.store.db.execute("INSERT INTO job_posts(job,ts,text,state) VALUES(1,?,'x','sending')", (fr.now_ms(),))

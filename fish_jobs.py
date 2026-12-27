@@ -382,9 +382,9 @@ class Jobs:
             if job["state"] in ("stopped", "refused"):
                 with self.db:
                     self.db.execute("UPDATE job_posts SET state='dropped' WHERE id=?", (post["id"],))
-            elif not self.settings.quiet(fr.now_ms(), self.tz) and not self.db.execute(
+            elif not job["gone"] and not self.settings.quiet(fr.now_ms(), self.tz) and not self.db.execute(
                     "SELECT 1 FROM job_posts WHERE job=? AND state='sending'", (post["job"],)).fetchone():
-                sent = self.db.execute("SELECT count(*) FROM job_posts WHERE job=? AND state IN ('sent','sending') AND ts>?",
+                sent = self.db.execute("SELECT count(*) FROM job_posts WHERE job=? AND state IN ('sent','sending','drawing') AND ts>?",
                                        (post["job"], fr.now_ms() - 60 * MINUTE)).fetchone()[0]
                 if sent < MAX_POSTS_PER_HOUR or post["final"]:
                     with self.db:
@@ -396,7 +396,7 @@ class Jobs:
             if post["picture"]:
                 Path(post["picture"]).unlink(missing_ok=True)
             self.report(post["job"], f"has a post that did not go out. fish-say jobs {post['job']} shows the work.")
-        for row in self.db.execute("SELECT * FROM jobs WHERE state='closing' AND id NOT IN "
+        for row in self.db.execute("SELECT * FROM jobs WHERE state='closing' AND gone=0 AND id NOT IN "
                                    "(SELECT job FROM job_posts WHERE state IN ('held','sending'))").fetchall():
             self.end(row, "done", "")
             text = (f"is done. The result is in the thread, and its drafts are in {self.settings.folder / str(row['id']) / 'out'} . They are "
@@ -699,8 +699,8 @@ def deliver(db: sqlite3.Connection, job: Mapping[str, Any], post: Mapping[str, A
     """Post one text of a session as an answer to the member, under the rules every fish-say post has.
 
     With `look` nothing is sent: the rules are asked now for a post that waits for the morning."""
-    now = db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()
-    if now is None or now[0] in ENDED:
+    now = db.execute("SELECT state, gone FROM jobs WHERE id=?", (job["id"],)).fetchone()
+    if now is None or now["state"] in ENDED or now["gone"]:
         with db:
             db.execute("UPDATE job_posts SET state='dropped' WHERE id=?", (post["id"],))
         raise JobError("this work has ended; nothing is posted")
@@ -978,7 +978,7 @@ class Tools:
         source = self._inside(picture) if picture else None
         if source and source.suffix not in PICTURES:
             raise JobError("only a picture can be posted")
-        recent = self.db.execute("SELECT count(*) FROM job_posts WHERE job=? AND ts>? AND state IN ('held','sent','sending')",
+        recent = self.db.execute("SELECT count(*) FROM job_posts WHERE job=? AND ts>? AND state IN ('held','sent','sending','drawing')",
                                  (self.number, fr.now_ms() - 60 * MINUTE)).fetchone()[0]
         tried, waits = self.db.execute("SELECT count(*), ifnull(sum(state='held'),0) FROM job_posts WHERE job=? AND (ts>? OR state='held')",
                                        (self.number, fr.now_ms() - 60 * MINUTE)).fetchone()
@@ -986,7 +986,7 @@ class Tools:
             raise JobError("this work has posted enough for this hour; use progress")
         # Counted before anything is drawn or sent, so that failures use up the allowance too.
         with self.db:
-            number = self.db.execute("INSERT INTO job_posts(job,ts,text,final,state) VALUES(?,?,?,?,'refused')",
+            number = self.db.execute("INSERT INTO job_posts(job,ts,text,final,state) VALUES(?,?,?,?,'drawing')",
                                      (self.number, fr.now_ms(), text, final)).lastrowid
         image = ""
         if source:
@@ -994,9 +994,14 @@ class Tools:
             place = self.settings.folder / "posts"
             place.mkdir(exist_ok=True)
             kind = source.suffix[1:]
-            image = self._draw([(source, f"/in.{kind}")], "set -e; ulimit -v 6000000; ulimit -f 2000000; ulimit -t 80; "
-                               f"convert '{kind}:/in.{kind}[0]' -strip -resize '4000x4000>' png:- | head -c {MAX_FILE}",
-                               place / f"{self.number}-{uuid.uuid4().hex[:8]}.png")
+            try:
+                image = self._draw([(source, f"/in.{kind}")], "set -e; ulimit -v 6000000; ulimit -f 2000000; ulimit -t 80; "
+                                   f"convert '{kind}:/in.{kind}[0]' -strip -resize '4000x4000>' png:- | head -c {MAX_FILE}",
+                                   place / f"{self.number}-{uuid.uuid4().hex[:8]}.png")
+            except JobError:
+                with self.db:
+                    self.db.execute("UPDATE job_posts SET state='refused' WHERE id=?", (number,))
+                raise
         held = self.settings.quiet(fr.now_ms(), self.tz) and not self._awake(row)
         with self.db:
             self.db.execute("UPDATE job_posts SET ts=?, picture=?, state=? WHERE id=?", (fr.now_ms(), image, "held" if held else "sending", number))
