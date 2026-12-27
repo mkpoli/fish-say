@@ -1528,7 +1528,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p_settle = sub.add_parser("settle", help="Coordinator tab: decide a question the vote could not settle")
     p_settle.add_argument("ask", type=int, metavar="QUESTION")
-    p_settle.add_argument("answer", choices=("yes", "no"))
+    p_settle.add_argument("answer", choices=("yes", "no", "withdraw"), help="withdraw closes a question nobody answered; it may be asked again")
     p_settle.set_defaults(func=lambda args, cfg: fish_votes.cmd_settle(args, cfg, MatrixClient(cfg)))
 
     p_votes = sub.add_parser("votes", help="Stop or restart voting, or show whether it is on")

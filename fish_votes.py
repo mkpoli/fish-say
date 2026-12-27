@@ -259,6 +259,16 @@ _CLARIFY_NAMED = {
     "vi": "Mình xác nhận lại nhé: mỗi mục một tin, ghi số kèm “ok” hoặc “không” ({numbers})~ 🐳",
     "en": "Just to be sure: one message each, the number with “yes” or “no” ({numbers})~ 🐳",
 }
+# For an answer to a question that was taken back.
+_WITHDRAWN = {
+    "multi": "這一題先收回了，這票不算 · 이 質問은 거두어서 표에 넣지 않아요 · この質問は取り下げたから票には数えないよ · This question was taken back, so the vote does not count 🐳",
+    "zh-Hant": "這一題先收回了，這票就不算囉，之後可能會再問一次～ 🐳",
+    "zh-Hans": "这一题先收回了，这票就不算啦，之后可能会再问一次～ 🐳",
+    "ja": "この質問はいったん取り下げたから、この票は数えないね。また聞くかもしれないよ～ 🐳",
+    "ko": "이 질문은 일단 거둬서 이번 표는 세지 않아요. 나중에 다시 물어볼 수도 있어요~ 🐳",
+    "vi": "Câu hỏi này tạm rút lại rồi nên phiếu này không tính nha, có thể sẽ hỏi lại sau~ 🐳",
+    "en": "This question was taken back for now, so this vote does not count. It may be asked again later~ 🐳",
+}
 _REMIND = {
     "multi": "還在等大家的意見 · 意見을 기다립니다 · 意見を待ってるよ · Still waiting for opinions: 👍 / 👎 🐳",
     "zh-Hant": "這一題還在等大家的意見：可以按👍，不要按👎，回覆也可以～ 🐳",
@@ -380,7 +390,7 @@ class GitHub:
 
 class Votes:
     """The record of questions and answers. States: `asking` (being posted), `open`, `approved`, `coordinator`
-    (the vote could not settle it), `declined`, `blocked` (may no longer be merged), `replaced`, `merged`."""
+    (the vote could not settle it), `declined`, `withdrawn` (closed without an answer), `blocked` (may no longer be merged), `replaced`, `merged`."""
 
     def __init__(self, store: fr.Store, settings: Settings, github: GitHub, *, client: Any = None,
                  ignored: frozenset[str] = frozenset(), bot_id: str = "", names: tuple[str, ...] = (),
@@ -518,6 +528,18 @@ class Votes:
             if self.db.execute("DELETE FROM asks WHERE id=? AND state='asking'", (ask,)).rowcount:
                 self.db.execute("DELETE FROM votes WHERE ask=?", (ask,))
 
+    def withdraw(self, ask: int) -> None:
+        """Close a question nobody has answered. Its version may be asked about again."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("SELECT 1 FROM votes WHERE ask=? AND removed<>1", (ask,)).fetchone():
+                raise VoteError(f"question {ask} has an answer; read fish-say asks {ask}")
+            if not self.db.execute("UPDATE asks SET state='withdrawn', result='withdrawn by the coordinator', decided=? "
+                                   "WHERE id=? AND state IN ('open','coordinator')", (fr.now_ms(), ask)).rowcount:
+                raise VoteError(f"question {ask} is {self.ask(ask)['state']}")
+        row = self.ask(ask)
+        self.log("withdrawn", ask, repo=row["repo"], number=row["number"], commit=row["head"])
+
     # -- hearing answers
 
     def _human(self, sender: str, name: str = "") -> bool:
@@ -572,7 +594,17 @@ class Votes:
             return ""
         if ask["state"] not in ("open", "approved", "coordinator"):
             # The vote is over; what is said now is an ordinary answer for the tab, unless it names another question.
-            return self._hear_named(room_id, event, name_of)
+            heard = self._hear_named(room_id, event, name_of)
+            if heard or ask["state"] != "withdrawn":
+                return heard
+            if kind == "m.reaction":
+                value = read_reaction(str(relates.get("key") or ""))
+            else:
+                value = read_answer(fr.split_quote(str(content.get("body") or ""))[1], self.names) if content.get("msgtype") == "m.text" else ""
+            if value not in ("yes", "no", "change"):
+                return ""
+            return self._late(ask, room_id, ask["event_id"] if kind == "m.reaction" else event_id, sender,
+                              name_of(room_id, sender, content if sender.startswith("@discord_") else {}))
         if self.db.execute("SELECT 1 FROM votes WHERE event_id=?", (event_id,)).fetchone():
             return "vote"
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
@@ -599,6 +631,17 @@ class Votes:
             self._clarify([ask], room_id, event_id, sender)
         return "unclear" if value == "unclear" else "vote"
 
+    def _late(self, ask: sqlite3.Row, room_id: str, event_id: str, sender: str, name: str) -> str:
+        """Tell a member once that the question they answer was withdrawn. The answer is not recorded."""
+        if not self._human(sender, name) or self.stopped():
+            return ""
+        once = (ask["id"], f"late {self.settings.person(sender)}")
+        if (not self.db.execute("SELECT 1 FROM clarified WHERE ask=? AND person=?", once).fetchone()
+                and self._send(room_id, _WITHDRAWN[ask["lang"]], event_id, sender)):
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO clarified VALUES(?,?)", once)
+        return "vote"
+
     def _moment(self) -> int:
         """Now, and later than every moment given before, so that answers keep the order they were heard in."""
         self._last = max(fr.now_ms(), self._last + 1)
@@ -606,8 +649,9 @@ class Votes:
 
     def _record(self, asks: list[sqlite3.Row], event_id: str, sender: str, name: str, value: str, text: str, may_agree: bool) -> None:
         with self.db:
-            self.db.executemany("INSERT INTO votes VALUES(?,?,?,?,?,?,?,?,0)", [
-                (event_id, ask["id"], sender, name, value, text, self._moment(), int(may_agree)) for ask in asks])
+            # The coordinator may have withdrawn a question in another process since it was looked up.
+            self.db.executemany("INSERT INTO votes SELECT ?,?,?,?,?,?,?,?,0 WHERE EXISTS(SELECT 1 FROM asks WHERE id=? AND state<>'withdrawn')", [
+                (event_id, ask["id"], sender, name, value, text, self._moment(), int(may_agree), ask["id"]) for ask in asks])
         for ask in asks:
             self.log("answer", ask["id"], account=sender, value=value, message=event_id)
             self.say(f"question {ask['id']}: {value}")
@@ -623,7 +667,7 @@ class Votes:
         post = self.db.execute("SELECT ts FROM posts WHERE event_id=?", (ask["event_id"],)).fetchone()
         return ts >= (post["ts"] if post else ask["asked"])
 
-    def _named(self, body: str, value: str = "") -> tuple[list[sqlite3.Row], str]:
+    def _named(self, body: str, value: str = "", states: tuple[str, ...] = ("asking", "open", "approved", "coordinator")) -> tuple[list[sqlite3.Row], str]:
         """The questions whose pull requests a message names, and its answer to them. A number that fits two
         questions names neither.
 
@@ -636,7 +680,7 @@ class Votes:
             return self._quoted(quoted, value or read_answer(words, self.names))
         value = value or said
         asks: dict[int, sqlite3.Row] = {}
-        waiting = self.asks("asking", "open", "approved", "coordinator") if named else []
+        waiting = self.asks(*states) if named else []
         for repo, number in named:
             fits = [ask for ask in waiting if ask["number"] == number and (
                 not repo or repo in (ask["repo"].casefold(), ask["repo"].casefold().split("/")[1]))]
@@ -679,6 +723,11 @@ class Votes:
             # An answer that was edited into a refusal unheard holds every question it names, as in `_edited`.
             asks, value = self._named(content["body"], "no")
         asks = [ask for ask in asks if ts >= ask["asked"] and (value != "yes" or self._seen(ask, ts)) and not (skip and skip(ask, value))]
+        if not asks and not skip and value in ("yes", "no"):
+            # The number of a question that was withdrawn, and not asked again since.
+            for ask in self._named(content["body"], states=("withdrawn",))[0]:
+                if ts >= ask["asked"] and not self.db.execute("SELECT 1 FROM asks WHERE repo=? AND number=? AND id>?", (ask["repo"], ask["number"], ask["id"])).fetchone():
+                    return self._late(ask, room_id, event_id, sender, name_of(room_id, sender, content if sender.startswith("@discord_") else {}))
         if not asks or value == "talk" or (skip and value == "unclear"):
             return ""
         known = {row[0] for row in self.db.execute("SELECT ask FROM votes WHERE event_id=?", (event_id,))}
@@ -1252,6 +1301,9 @@ def cmd_settle(args: argparse.Namespace, cfg: Any, client: Any) -> None:
             votes.ready(ask)
             if [tuple(vote) for vote in votes.votes(ask["id"])] != before or votes.ask(args.ask)["state"] != ask["state"]:
                 raise VoteError(f"something new was said; read fish-say asks {args.ask} first")
+        elif args.answer == "withdraw":
+            votes.read_up_to_now()
+            votes.withdraw(ask["id"])
     except (VoteError, NotYet, fr.HerdrError) as error:
         sys.exit(f"not settled: {error}")
     if args.answer == "yes":
@@ -1261,6 +1313,8 @@ def cmd_settle(args: argparse.Namespace, cfg: Any, client: Any) -> None:
         votes.move(ask["id"], "approved", "settled by the coordinator")
         votes._tell(ask, f"was approved by the coordinator. Run fish-say merge-check {ask['id']} and merge exactly the commit it names, "
                          "then deploy, check the live site and report with a screenshot as a reply to the question.")
+    elif args.answer == "withdraw":
+        votes._tell(ask, "was withdrawn by the coordinator without an answer. Do not merge on it. The same version may be asked about again later.")
     else:
         votes.move(ask["id"], "declined", "settled by the coordinator")
         votes._tell(ask, "was declined by the coordinator. Do not merge it.")
