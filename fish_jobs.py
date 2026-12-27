@@ -414,13 +414,13 @@ class Jobs:
         self.end(row, "stopped", why)
         self.report(row["id"], f"was stopped: {why}, {row['tries']} times.")
 
-    def end(self, row: sqlite3.Row, state: str, why: str) -> None:
+    def end(self, row: sqlite3.Row, state: str, why: str, *, keep_picture: bool = False) -> None:
         with self.db:
             self.db.execute("UPDATE jobs SET state=?, why=?, ended=? WHERE id=?", (state, why, fr.now_ms(), row["id"]))
             self.db.execute("DELETE FROM job_links WHERE job=?", (row["id"],))
         self.close_tab(row)
         (self.settings.folder / f"{row['id']}.mcp.json").unlink(missing_ok=True)
-        for picture in (self.settings.folder / "results").glob(f"{row['id']}-*.png"):
+        for picture in () if keep_picture else (self.settings.folder / "results").glob(f"{row['id']}-*.png"):
             picture.unlink(missing_ok=True)
 
     def close_tab(self, row: sqlite3.Row, *, keep: bool = False) -> bool:
@@ -430,7 +430,8 @@ class Jobs:
                 self.herdr._call("tab", "close", row["tab"])
             except fr.HerdrError:
                 try:
-                    if any(agent.get("pane_id") == row["pane"] for agent in self.herdr.agents()):
+                    # A tab may stand open without a session in it.
+                    if row["tab"] in self.herdr.tab_labels() or any(agent.get("pane_id") == row["pane"] for agent in self.herdr.agents()):
                         return False
                 except fr.HerdrError:
                     return False
@@ -823,11 +824,13 @@ def answer(db: sqlite3.Connection, number: int, text: str, checked: str, setting
         with db:
             db.execute("UPDATE jobs SET state='review' WHERE id=? AND state='answering'", (number,))
         raise JobError("not posted: " + fr.clean_text((done.stderr or "").strip(), 600).replace(str(Path.home()), "~"))
+    lost = f"its picture did not go out: {row['picture'].replace(str(Path.home()), '~')}" if done.returncode else ""
     with db:
+        db.execute("UPDATE jobs SET why=? WHERE id=?", (lost, number))
         db.execute("UPDATE jobs SET post_id=? WHERE id=?", (posted[0] if posted else "", number))
         ended = db.execute("UPDATE jobs SET state='done', ended=? WHERE id=? AND state='answering' AND gone=0", (fr.now_ms(), number)).rowcount
     # The words go out before the picture.
-    return (done.stdout.strip() + ("\nThe answer is in the thread, but its picture did not go out: post it by itself." if done.returncode else "")
+    return (done.stdout.strip() + (f"\nThe answer is in the thread, but {lost} . Post it by itself." if lost else "")
             + ("" if ended else "\nThe member seems to have withdrawn the request while this was sent. Look in the thread, and delete the post if they want it gone."))
 
 
@@ -1356,7 +1359,8 @@ def cmd_answer(args: argparse.Namespace, cfg: Any) -> None:
         sys.exit(f"work {args.number}: {error}")
     row = store.db.execute("SELECT * FROM jobs WHERE id=?", (args.number,)).fetchone()
     if row["state"] == "done":
-        Jobs(store, settings, None, fr.Herdr(), member=lambda account: False, bot_id="", tz=cfg.tz).end(row, "done", "")
+        Jobs(store, settings, None, fr.Herdr(), member=lambda account: False, bot_id="", tz=cfg.tz).end(
+            row, "done", row["why"], keep_picture=bool(row["why"]))
 
 
 def cmd_tools(args: argparse.Namespace, cfg: Any, client: Any) -> None:

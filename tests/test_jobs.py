@@ -428,6 +428,11 @@ class Running(Work):
         self.ran = lambda command, **more: subprocess.CompletedProcess(command, 1, "https://matrix.to/#/!room:example.org/$result\n", "no picture")
         self.assertIn("picture did not go out", self.answer())
         self.assertEqual((self.row()["state"], self.row()["post_id"]), ("done", "$result"))
+        kept = self.settings.folder / "results" / "1-a.png"
+        kept.parent.mkdir(exist_ok=True)
+        kept.write_bytes(b"x")
+        self.jobs.end(self.row(), "done", self.row()["why"], keep_picture=True)
+        self.assertTrue(kept.exists())
 
     def test_only_the_projects_tab_and_the_coordinator_read_a_result(self):
         self.finish()
@@ -472,6 +477,15 @@ class Running(Work):
         self.jobs.tick()
         self.assertEqual((self.row()["state"], self.row()["tab"]), ("stopped", ""))
         self.assertIn(("tab", "close", "w1:t7"), self.closed)
+
+    def test_an_open_tab_without_a_session_is_not_forgotten(self):
+        self.herdr.list = [item for item in self.herdr.list if item["pane_id"] != "w1:p7"]
+        with mock.patch.object(self.herdr, "_call", side_effect=fr.HerdrError("busy")):
+            with mock.patch.object(self.herdr, "tab_labels", lambda: {"w1:t7": "job 1"}):
+                self.assertFalse(self.jobs.close_tab(self.row()))
+            with mock.patch.object(self.herdr, "tab_labels", lambda: {}):
+                self.assertTrue(self.jobs.close_tab(self.row()))
+        self.assertEqual(self.row()["tab"], "")
 
     def test_nothing_is_kept_for_ever(self):
         (self.settings.folder / "1" / "out" / "a.md").write_text("x")
