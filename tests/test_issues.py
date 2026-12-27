@@ -57,7 +57,7 @@ class Commands(unittest.TestCase):
         self.assertEqual(json.loads(self.calls[1][1]), {"body": "text"})
 
     def test_a_missing_or_locked_issue_and_a_pull_request_are_refused(self):
-        for answer in ((1, "gh: Not Found (HTTP 404)"), (0, '{"locked": true}'), (0, '{"pull_request": {}}')):
+        for answer in ((1, "gh: Not Found (HTTP 404)"), (0, '{"locked": true}'), (0, '{"pull_request": {}}'), (0, '{"state": "closed"}')):
             with self.subTest(answer=answer), self.assertRaises(fi.Refused):
                 self.run_with(answer).comment("a/ids#12", "text")
         with self.assertRaises(fi.GhError):

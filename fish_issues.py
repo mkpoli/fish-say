@@ -103,8 +103,8 @@ class GitHub:
             raise
         except ValueError:
             raise GhError("unreadable answer") from None
-        if not isinstance(issue, dict) or "pull_request" in issue or issue.get("locked"):
-            raise Refused(f"{place} takes no comments from the chat")
+        if not isinstance(issue, dict) or "pull_request" in issue or issue.get("locked") or issue.get("state") == "closed":
+            raise Refused(f"{place} is closed, locked or a pull request")
         try:
             return int(json.loads(self._call("api", "--method", "POST", f"repos/{repo}/issues/{on}/comments", "--input", "-",
                                              text=json.dumps({"body": body})))["id"])
