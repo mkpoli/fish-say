@@ -46,6 +46,8 @@ class VoteClient(FakeClient):
             who = json.loads(plain.split("filter=", 1)[1].split("&from=")[0])["senders"][0]
             ts = self.first.get(who, fr.now_ms() - 90 * fv.DAY)
             return 200, json.dumps({"chunk": [{"sender": who, "origin_server_ts": ts}]}).encode()
+        if method == "GET" and "/event/" in plain and self.down:
+            raise TimeoutError
         if method == "GET" and "/event/" in plain:
             wrote = {**self.wrote, **{event["event_id"]: event["sender"] for event in self.earlier}}
             return 200, json.dumps({"sender": wrote.get(plain.rsplit("/", 1)[1])}).encode()
@@ -488,6 +490,26 @@ class Hearing(Base):
         self.assertEqual(self.votes.votes(self.q), [])
         self.hear(edit("$a", "#7不要"))
         self.assertEqual({who: entry[0] for who, entry in self.votes.standing(self.q).items()}, {MEMBER: "no"})
+
+    def test_a_forged_edit_blocks_nothing_while_the_server_is_away(self):
+        self.client.down = True
+        self.hear(message("$a", "#7我晚點看"), edit("$a", "#7可以", sender=SECOND))
+        self.client.down = False
+        again = edit("$a", "#7不要")
+        again["event_id"] = "$later"
+        self.hear(again)
+        self.assertEqual(self.votes.standing(self.q)[MEMBER][0], "no")
+
+    def test_a_forged_edit_does_not_make_an_old_yes_newer(self):
+        self.now += MINUTE
+        yes, objection = message("$a", "可以", to="$q"), message("$b", "#7不要")
+        objection["origin_server_ts"] += MINUTE
+        forged = edit("$a", "可以！", sender=SECOND)
+        forged["origin_server_ts"] += 2 * MINUTE
+        self.listener.handle(ROOM, yes)
+        self.client.earlier = [yes, objection, forged]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
 
     def test_an_earlier_yes_edited_to_a_no_counts_after_unclear_words(self):
         self.now += MINUTE

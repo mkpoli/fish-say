@@ -648,15 +648,18 @@ class Votes:
 
     def _as_edited(self, room_id: str, event: dict[str, Any]) -> dict[str, Any]:
         """An edit as the message it leaves in the room, for one that counted for nothing before. Empty when the
-        message is somebody else's: such an edit is no edit, and would stand in the way of the writer's own."""
+        message is somebody else's: such an edit is no edit, and would stand in the way of the writer's own. While
+        that cannot be looked up, the edit keeps its own number."""
         content, target = event["content"], str(event["content"]["m.relates_to"].get("event_id") or "")
         fresh = content.get("m.new_content")
         fresh = {key: value for key, value in fresh.items() if key != "m.relates_to"} if isinstance(fresh, dict) else {}
         if fresh and self._named(str(fresh.get("body") or ""))[0]:
-            with contextlib.suppress(NotYet):
+            try:
                 original = self._read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/event/"
                                       + urllib.parse.quote(target, safe=""))
-                fresh = fresh if original.get("sender") == event["sender"] else {}
+            except NotYet:
+                return {**event, "content": fresh}
+            fresh = fresh if original.get("sender") == event["sender"] else {}
         return {**event, "event_id": target, "content": fresh}
 
     def catch_up(self, name_of: Callable[[str, str, Any], str]) -> bool:
@@ -693,21 +696,22 @@ class Votes:
             else:
                 self.gap(room_id)
                 return
-        # When a message was written, or last edited: it may have been heard much later.
-        written: dict[str, int] = {}
+        # When a message was written, or last edited by its writer: it may have been heard much later.
+        written: dict[tuple[str, str], int] = {}
         for ts, _, event in events:
             with contextlib.suppress(KeyError, TypeError, AttributeError):
                 relates = event["content"].get("m.relates_to") or {}
                 target = relates["event_id"] if relates.get("rel_type") == "m.replace" else event["event_id"]
-                written[target] = max(ts, written.get(target, 0))
+                key = (target, event["sender"])
+                written[key] = max(ts, written.get(key, 0))
         # When each person last answered: any answer outdates an earlier yes, but unclear words leave an earlier no.
         answered: dict[tuple[int, str, str], int] = {}
         for ask in waiting:
             for vote in self.votes(ask["id"]):
-                said = written.get(vote["event_id"], vote["ts"])
+                said = written.get((vote["event_id"], vote["account"]), vote["ts"])
                 for value in ("yes",) if vote["value"] == "unclear" else ("yes", "no"):
-                    key = (ask["id"], self.settings.person(vote["account"]), value)
-                    answered[key] = max(said, answered.get(key, 0))
+                    whose = (ask["id"], self.settings.person(vote["account"]), value)
+                    answered[whose] = max(said, answered.get(whose, 0))
         heard: set[str] = set()
         # Newest first within a room, so turned round before the rooms are put in order of time.
         for _, room_id, event in sorted(reversed(events), key=lambda entry: entry[0]):
