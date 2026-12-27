@@ -156,12 +156,13 @@ class Gate:
             except Exception:  # The bot's own error: it would post a link in place of the picture.
                 raise CardError(f"the card of {description} is no picture") from None
             drawn = str(headers.get("x-han-compose") or "")
-            if drawn not in commits:
-                raise CardError(f"the card of {description} was drawn with {drawn[:8] or 'an unknown engine'}, older than the site; try again later")
+            if drawn and drawn not in commits:
+                raise CardError(f"the card of {description} was drawn with {drawn[:8]}, older than the site; try again later")
             place = self.settings.folder / bot.card_filename(description)
             place.write_bytes(data)
             whole.update(description.encode() + b"\0" + data)
-            lines.append(f"  {description}  {place}")
+            # A card kept from before the site named its engine: only the look can tell.
+            lines.append(f"  {description}  {place}" + ("" if drawn else "  (kept by the site, perhaps drawn with an older engine: look twice)"))
         mark = whole.hexdigest()[:10]
         if seen != mark:
             raise CardError("the IDS bot will answer this post with these cards. Look at each picture:\n" + "\n".join(lines)

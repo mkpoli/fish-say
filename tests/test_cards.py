@@ -115,6 +115,13 @@ class Checked(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertIn("--cards-seen", self.held(body))
 
+    def test_a_card_without_a_header_is_shown_with_a_warning(self):
+        whole = self.gate.get
+        self.gate.get = lambda address: (whole(address)[0], {})
+        said = self.held("⿰木木")
+        self.assertIn("older engine", said)
+        self.gate.check("⿰木木", said.rsplit("--cards-seen ", 1)[1].split()[0])
+
     def test_a_broken_answer_holds_the_post(self):
         self.picture = PNG
         self.assertIn("no picture", self.held("⿰木木"))
