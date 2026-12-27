@@ -198,7 +198,8 @@ class UnansweredTests(unittest.TestCase):
                     "（請加上高麗藏本）", "(could you add this edition)", "@某人 我自己打不出來，請加上這個字", "字頭建議不要用簡化字",
                     "不需要這個按鈕，刪掉吧", "（建議加入高麗藏本）", "@某人 我自己需要匯出功能",
                     "這個字應該加上", "這個應該改成左右結構", "應該可以加上這個字", "应该能搜到这个字", "應該可以做到，希望加上",
-                    "應該是另一個字", "魚 應該是引自那本韻書，請改一下"):
+                    "應該是另一個字", "魚 應該是引自那本韻書，請改一下",
+                    "应该可以做到吗？", "應該能趕上嗎", "應該就是這個字吧？"):
             self.assertEqual(self.left(ask=ask), ["$ask"], ask)
 
     def test_a_member_who_calls_the_bot_to_a_request_gets_it_answered(self):
