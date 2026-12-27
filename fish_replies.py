@@ -939,7 +939,8 @@ class Listener:
                     if not caught_up:
                         caught_up = self.votes.catch_up(self._name)
                     # Only after a sync that succeeded, so a late objection has been read.
-                    self.votes.tick()
+                    if caught_up:
+                        self.votes.tick()
             except (ListenError, sqlite3.OperationalError) as error:
                 if once or getattr(error, "status", 0) in (401, 403):
                     raise
