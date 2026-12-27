@@ -636,7 +636,7 @@ class Votes:
         if not asks or value == "talk" or (skip and value == "unclear"):
             return ""
         if self.db.execute("SELECT 1 FROM votes WHERE event_id=?", (event_id,)).fetchone():
-            return "vote"
+            return "" if skip else "vote"
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
         if not self._human(sender, name):
             return ""
@@ -649,16 +649,17 @@ class Votes:
     def _as_edited(self, room_id: str, event: dict[str, Any]) -> dict[str, Any]:
         """An edit as the message it leaves in the room, for one that counted for nothing before. Empty when the
         message is somebody else's: such an edit is no edit, and would stand in the way of the writer's own. While
-        that cannot be looked up, the edit keeps its own number."""
+        that cannot be looked up, only a refusal is taken, under the edit's own number."""
         content, target = event["content"], str(event["content"]["m.relates_to"].get("event_id") or "")
         fresh = content.get("m.new_content")
         fresh = {key: value for key, value in fresh.items() if key != "m.relates_to"} if isinstance(fresh, dict) else {}
-        if fresh and self._named(str(fresh.get("body") or ""))[0]:
+        asks, said = self._named(str(fresh.get("body") or ""))
+        if asks:
             try:
                 original = self._read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/event/"
                                       + urllib.parse.quote(target, safe=""))
             except NotYet:
-                return {**event, "content": fresh}
+                return {**event, "content": fresh if said == "no" else {}}
             fresh = fresh if original.get("sender") == event["sender"] else {}
         return {**event, "event_id": target, "content": fresh}
 
@@ -687,7 +688,11 @@ class Votes:
             for _ in range(50):
                 page = self._read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/messages?dir=b&limit=100"
                                   f"&filter={wanted}" + (f"&from={urllib.parse.quote(start, safe='')}" if start else ""))
-                chunk = [event for event in page.get("chunk") or []
+                if not isinstance(page.get("chunk"), list):
+                    # A room that may no longer be read can hold an objection.
+                    self.gap(room_id)
+                    return
+                chunk = [event for event in page["chunk"]
                          if isinstance(event, dict) and isinstance(event.get("origin_server_ts"), int)]
                 events += [(event["origin_server_ts"], room_id, event) for event in chunk]
                 start = page.get("end")
@@ -725,7 +730,7 @@ class Votes:
                     event = self._as_edited(room_id, event)
                 if self._hear_named(room_id, event, name_of,
                                     lambda ask, value, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
-                                    ts <= answered.get((ask["id"], who, value), 0)):
+                                    ts < answered.get((ask["id"], who, value), 0) + (value == "yes")):
                     heard.add(event["event_id"])
 
     def _hold(self, room_id: str, event: dict[str, Any], name_of: Callable[..., str], *about: Any) -> None:

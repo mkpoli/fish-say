@@ -34,6 +34,7 @@ class VoteClient(FakeClient):
         self.earlier = []
         self.endless = False
         self.wrote = {}
+        self.closed = False
         self.down = False
 
     def request(self, method, path, *, data=None, content_type=None, timeout=20.0):
@@ -53,6 +54,8 @@ class VoteClient(FakeClient):
             return 200, json.dumps({"sender": wrote.get(plain.rsplit("/", 1)[1])}).encode()
         if method == "GET" and "/messages?dir=b" in plain and self.down:
             raise TimeoutError
+        if method == "GET" and "/messages?dir=b" in plain and self.closed:
+            return 403, b"{}"
         if method == "GET" and "/messages?dir=b" in plain:
             return 200, json.dumps({"chunk": self.earlier[::-1], **({"end": "more"} if self.endless else {})}).encode()
         if method == "GET" and "m.room.member" in plain:
@@ -494,6 +497,10 @@ class Hearing(Base):
     def test_a_forged_edit_blocks_nothing_while_the_server_is_away(self):
         self.client.down = True
         self.hear(message("$a", "#7我晚點看"), edit("$a", "#7可以", sender=SECOND))
+        self.assertEqual(self.votes.votes(self.q), [])
+        refusal = edit("$a", "#7不要", sender=SECOND)
+        refusal["event_id"] = "$forged"
+        self.hear(refusal)
         self.client.down = False
         again = edit("$a", "#7不要")
         again["event_id"] = "$later"
@@ -510,6 +517,23 @@ class Hearing(Base):
         self.client.earlier = [yes, objection, forged]
         self.votes.catch_up(lambda *_: "x")
         self.assertEqual(self.verdict(), "no")
+
+    def test_a_room_that_cannot_be_read_goes_to_the_coordinator(self):
+        self.client.closed = True
+        self.assertTrue(self.votes.catch_up(lambda *_: "x"))
+        self.assertEqual(self.votes.ask(self.q)["state"], "coordinator")
+
+    def test_an_objection_of_the_same_moment_counts_and_is_read_once(self):
+        self.now += MINUTE
+        yes, objection = message("$a", "可以", to="$q"), message("$b", "#7不要")
+        self.listener.handle(ROOM, yes)
+        self.client.earlier = [yes, objection, edit("$b", "#7不要！")]
+        for _ in range(2):
+            self.now += MINUTE
+            self.votes.catch_up(lambda *_: "x")
+            kept = self.votes.votes(self.q)[-1]["ts"]
+        self.assertEqual(self.verdict(), "no")
+        self.assertLess(kept, self.now)
 
     def test_an_earlier_yes_edited_to_a_no_counts_after_unclear_words(self):
         self.now += MINUTE
