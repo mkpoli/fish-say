@@ -207,6 +207,10 @@ class Reading(unittest.TestCase):
                 self.assertEqual(read(text)[1], "unclear")
         self.assertEqual(read("可以")[0], set())
         self.assertEqual(read("#464a5f可以")[0], set())
+        for text in ("https://github.com/mkpoli/han-input/pull/464/files/looks.ok", "https://github.com/mkpoli/han-input/pull/464?q=.ok",
+                     "https://github.com/mkpoli/han-input/pull/464ok"):
+            with self.subTest(text):
+                self.assertNotEqual(read(text)[1], "yes")
         for text in ("okgithub.com/mkpoli/han-input/pull/464", "okhttps://github.com/mkpoli/han-input/pull/464",
                      "ok.github.com/mkpoli/han-input/pull/464"):
             with self.subTest(text):
@@ -585,6 +589,20 @@ class Hearing(Base):
         self.client.earlier = [message("$a", "#7 不", to="$q")]
         self.votes.catch_up(lambda *_: "x")
         self.assertEqual(self.verdict(), "no")
+
+    def test_an_objection_by_number_that_overtakes_the_record_counts(self):
+        def reserve(diff):
+            return self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=7, head=HEAD, base="main", diff=diff, text="x",
+                                      lang="zh-Hant", session=SESSION, tab="", pane="w1:p1", asked=self.now)
+        fresh = reserve("other")
+        self.hear(message("$a", "#7不要"))
+        self.votes.posted(fresh, "$again")
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "no")
+        lost = reserve("third")
+        self.hear(message("$b", "#7不要", sender=SECOND))
+        self.votes.cancel(lost)
+        self.assertEqual(self.votes.votes(lost), [])
+        self.assertEqual(self.votes.standing(fresh)[SECOND][0], "no")
 
     def test_an_old_edit_that_cannot_be_checked_is_waited_for(self):
         self.now += MINUTE

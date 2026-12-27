@@ -137,7 +137,7 @@ _CHANGE = re.compile(r"但|不過|不过|只是|如果|除非|改|換|换|先|�
 _SPLIT = re.compile(r"[\s,，.。、!！~～…;；:：()（）\-—]+")
 _ASKING = re.compile(r"[?]|[嗎吗]|ですか|까요")
 # A pull request named in a message: `#464`, `site#464`, `owner/site#464` or its address.
-_NAMED = re.compile(r"(?<![\w./-])(?:https?://)?github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)(?:/[\w/-]*)?"
+_NAMED = re.compile(r"(?<![\w./-])(?:https?://)?github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)(?!\w)(?:[/?#][!-~]*)?"
                     r"|(?<![\w./#-])((?:[\w.-]+/)?[\w.-]*)#(\d{1,9})(?![\w#])", re.ASCII | re.IGNORECASE)
 _LISTED = re.compile(r"\0(?:[\s,、]*(?:和|跟|與|与|及|and|&|\+|と|과|와)?[\s,、]*\0)*\s*(?:也|都)*")
 _PARTICLES = re.compile(r"(?<=.)[啦吧呀啊的哦喔噢呢了哈嗯]+$")
@@ -508,7 +508,8 @@ class Votes:
 
     def cancel(self, ask: int) -> None:
         with self.db:
-            self.db.execute("DELETE FROM asks WHERE id=? AND state='asking'", (ask,))
+            if self.db.execute("DELETE FROM asks WHERE id=? AND state='asking'", (ask,)).rowcount:
+                self.db.execute("DELETE FROM votes WHERE ask=?", (ask,))
 
     # -- hearing answers
 
@@ -606,19 +607,19 @@ class Votes:
 
     def _rooms(self) -> set[str]:
         """The rooms questions are asked in. An answer by number may come in any of them."""
-        return {row[0] for row in self.db.execute("SELECT DISTINCT room_id FROM asks WHERE state<>'asking'")}
+        return {row[0] for row in self.db.execute("SELECT DISTINCT room_id FROM asks")}
 
     def _named(self, body: str) -> tuple[list[sqlite3.Row], str]:
         """The questions whose pull requests a message names, and its answer to them. A number that fits two
-        questions names neither."""
+        questions names neither. A question on its way out counts, since the room sees it before its record does."""
         named, value = read_named(fr.split_quote(body)[1], self.settings.repos, self.names)
         asks: dict[int, sqlite3.Row] = {}
-        waiting = self.asks("open", "approved", "coordinator") if named else []
+        waiting = self.asks("asking", "open", "approved", "coordinator") if named else []
         for repo, number in named:
             fits = [ask for ask in waiting if ask["number"] == number and (
                 not repo or repo in (ask["repo"].casefold(), ask["repo"].casefold().split("/")[1]))]
-            if len(fits) == 1:
-                asks[fits[0]["id"]] = fits[0]
+            if len({ask["repo"] for ask in fits}) == 1:
+                asks.update((ask["id"], ask) for ask in fits)
         return [asks[number] for number in sorted(asks)], value
 
     def _hear_named(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str],
