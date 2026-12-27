@@ -663,6 +663,59 @@ class Hearing(Base):
                 self.votes.catch_up(lambda *_: "x")
                 self.assertEqual(self.votes.standing(ask)[MEMBER][0], "no")
 
+    def quoting(self, event_id, answer, *, sender=MEMBER, text="【要不要上線？】私用區轉換的喃那宋從5.20更新到5.21：今天新增的1,074個字…"):
+        return message(event_id, f"> {text}\n\n{answer}", sender=sender)
+
+    def worded(self, event_id, text="【要不要上線？】私用區轉換的喃那宋從5.20更新到5.21：今天新增的1,074個字，有1,073個可以寫成IDS。\n看看：x ✴️"):
+        with self.store.db:
+            self.store.db.execute("UPDATE posts SET body=? WHERE event_id=?", (text, event_id))
+
+    def test_a_reply_that_a_bridge_wrote_as_a_quote_counts(self):
+        self.worded("$q")
+        self.hear(self.quoting("$a", "同意"))
+        self.assertEqual(self.votes.standing(self.q)[MEMBER][0], "yes")
+        self.hear(self.quoting("$b", "不要，有錯字", sender=SECOND))
+        self.assertEqual(self.votes.standing(self.q)[SECOND][0], "no")
+
+    def test_a_quoted_answer_from_before_is_found(self):
+        self.worded("$q")
+        self.now += 1000
+        early = self.quoting("$a", "同意")
+        early["origin_server_ts"] = self.now
+        asked = self.quoting("$b", "请问那个无法写出IDS的是哪一个")
+        asked["origin_server_ts"] = self.now + 500
+        self.client.earlier = [asked, early]
+        self.now += 60 * MINUTE
+        for _ in range(2):
+            self.votes.catch_up(lambda *_: "x")
+        self.assertEqual([(vote["event_id"], vote["value"], vote["ts"] >= self.now) for vote in self.votes.votes(self.q)], [("$a", "yes", True)])
+
+    def test_a_quote_that_names_no_question_surely_is_no_yes(self):
+        self.worded("$q")
+        self.hear(self.quoting("$a", "同意", text="【要不要上線？】"), self.quoting("$b", "同意", text="另一件事，跟這個問題沒有關係，只是剛好很長的一句話"),
+                  message("$c", "> 今天天氣很好\n\n同意"))
+        self.assertEqual(self.votes.votes(self.q), [])
+
+    def test_a_quote_of_two_versions_is_asked_about_and_a_refusal_holds(self):
+        self.worded("$q")
+        with self.store.db:
+            self.store.db.execute("UPDATE asks SET state='replaced' WHERE id=?", (self.q,))
+        fresh = self.question("$q2")
+        self.worded("$q2")
+        self.hear(self.quoting("$a", "同意"))
+        self.assertEqual([vote["value"] for vote in self.votes.votes(fresh)], ["unclear"])
+        self.assertEqual(self.votes.tally(self.votes.ask(fresh))[0], "open")
+        self.hear(self.quoting("$b", "不要", sender=SECOND))
+        self.assertEqual(self.votes.standing(fresh)[SECOND][0], "no")
+
+    def test_a_refusal_by_quote_holds_the_version_going_out(self):
+        self.worded("$q")
+        with self.store.db:
+            self.store.db.execute("UPDATE asks SET state='replaced' WHERE id=?", (self.q,))
+        fresh = self.going_out()
+        self.hear(self.quoting("$b", "不要"))
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "no")
+
     def rows(self):
         return [tuple(row) for row in self.store.db.execute("SELECT * FROM votes ORDER BY ask, event_id")]
 

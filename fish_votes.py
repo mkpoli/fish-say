@@ -630,7 +630,10 @@ class Votes:
         The room sees a question on its way out before its record does. It takes a refusal, also one whose number
         fits another question as well, since it may never be posted. It takes no yes, which can be for the version before.
         `value` is the answer when it is known already."""
-        named, said = read_named(fr.split_quote(body)[1], self.settings.repos, self.names)
+        quoted, words = fr.split_quote(body)
+        named, said = read_named(words, self.settings.repos, self.names)
+        if not named and quoted:
+            return self._quoted(quoted, value or read_answer(words, self.names))
         value = value or said
         asks: dict[int, sqlite3.Row] = {}
         waiting = self.asks("asking", "open", "approved", "coordinator") if named else []
@@ -641,6 +644,22 @@ class Votes:
             if len({ask["repo"] for ask in fits}) == 1 or (value == "no" and going_out):
                 asks.update((ask["id"], ask) for ask in fits if value == "no" or ask["state"] != "asking")
         return [asks[number] for number in sorted(asks)], value
+
+    def _quoted(self, quoted: str, value: str) -> tuple[list[sqlite3.Row], str]:
+        """The question whose text a message quotes, and the answer. A bridge writes a reply this way when it cannot name
+        the event. When the text fits several questions, or an earlier one too, a refusal holds each that is open, and a
+        yes is unclear: it may be for the version before."""
+        wanted = fr._plain(quoted).rstrip("….")[:200]
+        if len(wanted) < fr.QUOTE_MATCH:
+            return [], value
+        fits = {row["ask"] for row in self.db.execute(
+            "SELECT ask, body FROM ask_posts JOIN posts USING(event_id) WHERE only_for=''") if fr._plain(row["body"]).startswith(wanted)}
+        if value == "no":
+            # Also the version going out or asked since.
+            pulls = {(ask["repo"], ask["number"]) for ask in map(self.ask, fits)}
+            return [ask for ask in self.asks("asking", "open", "approved", "coordinator") if (ask["repo"], ask["number"]) in pulls], value
+        asks = [ask for ask in self.asks("open", "approved", "coordinator") if ask["id"] in fits]
+        return asks, "unclear" if value == "yes" and len(fits) > 1 else value
 
     def _hear_named(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str],
                     skip: Callable[[sqlite3.Row, str], bool] | None = None) -> str:
