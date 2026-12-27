@@ -16,6 +16,7 @@ import dataclasses
 import datetime
 import fcntl
 import hashlib
+import html
 import json
 import os
 import re
@@ -45,6 +46,7 @@ ISSUE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_state"
 
 SYNC_IDLE_MS = 30_000
 SYNC_QUEUED_MS = 10_000
+SYNC_ISSUE_MS = 1_000
 ALIVE_SECONDS = 180
 # The chat bot waits 15 seconds for a receipt, so one is only sent when it will land well inside that:
 # the age here plus two tries of the timeout.
@@ -69,6 +71,7 @@ _BRIDGED_ID_RE = re.compile(
     rf"(?:@|%40|(?<![A-Za-z0-9]))(?:{_BRIDGED})_[A-Za-z0-9_=.\-/]+(?:(?::|%3A)[A-Za-z0-9.\-]+(?::\d+)?)?", re.IGNORECASE)
 _MAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _ACCOUNT_RE = re.compile(r"@[a-z0-9._=/+-]+:[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.IGNORECASE)
+_PATH_RE = re.compile(r"(?<![\w./:-])(?:~|/(?:home|Users|tmp|mnt|root|media|run))/\w|(?<![A-Za-z])[A-Za-z]:\\{1,2}\w")
 _KEY_RE = re.compile(r"\b(?:sk|ghp|gho|ghs|github_pat|syt|xox[abp])[-_][A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY")
 _BOT_NAME_RE = re.compile(r"[(\[]bot[)\]]\s*$", re.IGNORECASE)
 _SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
@@ -119,17 +122,29 @@ def clean_line(text: str, limit: int = 60) -> str:
     return " ".join(clean_text(text, limit).split())
 
 
+def readings(text: str) -> list[str]:
+    """A text as it is written and as a page would show it: entities, escapes, tags and joined letters resolved."""
+    shown = text
+    for _ in range(3):
+        shown = html.unescape(urllib.parse.unquote(shown))
+    shown = re.sub(r"<!--.*?(?:-->|\Z)|</?[A-Za-z][^<>]*>", "", shown, flags=re.DOTALL)
+    shown = unicodedata.normalize("NFKC", "".join(char for char in shown if unicodedata.category(char) != "Cf"))
+    bare = re.sub(r"\\(?=[!-/:-@\[-`{-~])", "", shown)
+    return list(dict.fromkeys([text, shown, bare, re.sub(r"[*`~]|(?<!\w)_|_(?!\w)", "", bare)]))
+
+
 def private_text(text: str) -> str:
     """What in a text must not leave this computer, in words, or nothing."""
-    home = Path.home()
-    if str(home) in text or re.search(rf"(?:/home/|/Users/){re.escape(home.name)}\b", text):
-        return "a path on this computer"
-    if _BRIDGED_ID_RE.search(text) or _ACCOUNT_RE.search(text):
-        return "an account ID"
-    if _MAIL_RE.search(text):
-        return "a mail address"
-    if _KEY_RE.search(text):
-        return "something that looks like a key"
+    home = re.escape(str(Path.home()))
+    for read in readings(text):
+        if re.search(home, read) or _PATH_RE.search(read):
+            return "a path on a computer"
+        if _BRIDGED_ID_RE.search(read) or _ACCOUNT_RE.search(read):
+            return "an account ID"
+        if _MAIL_RE.search(read):
+            return "a mail address"
+        if _KEY_RE.search(read):
+            return "something that looks like a key"
     return ""
 
 
@@ -959,7 +974,8 @@ class Listener:
         pruned = 0.0
         while True:
             try:
-                self.cycle(0 if once else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
+                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy
+                           else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
                 if self.votes:
                     # Only after a sync that succeeded, so a late objection has been read.

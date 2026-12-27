@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import re
 import subprocess
@@ -16,9 +17,9 @@ from test_replies import BOT, IDS, ROOM, Base, message
 
 class FakeGitHub:
     def __init__(self):
-        self.made, self.fail = [], 0
+        self.made, self.fail, self.lost = [], 0, 0
 
-    def find(self, repo, mark):
+    def find(self, repo, mark, since):
         return next((n for n, (r, _, body) in enumerate(self.made, 1) if r == repo and mark in body), 0)
 
     def open(self, repo, title, body):
@@ -26,21 +27,40 @@ class FakeGitHub:
             self.fail -= 1
             raise fi.GhError("HTTP 502")
         self.made.append((repo, title, body))
+        if self.lost:
+            self.lost -= 1
+            raise fi.GhError("TimeoutExpired")
         return len(self.made)
+
+
+class AtOnce:
+    """Runs the work of the other thread in place."""
+
+    def submit(self, work, *args):
+        done = concurrent.futures.Future()
+        try:
+            done.set_result(work(*args))
+        except Exception as error:
+            done.set_exception(error)
+        return done
 
 
 class Opening(Base):
     def setUp(self):
         super().setUp()
-        self.github = FakeGitHub()
+        self.github, self.member = FakeGitHub(), "allen"
         self.issues = fi.Issues(self.store, fi.Settings(frozenset({"a/site", "a/ids"})), self.client, bot_id=BOT, github=self.github,
-                                excluded=re.compile("secret project"), name=lambda room, event: "allen", say=self.lines.append)
+                                excluded=re.compile("secret project"), name=lambda room, event: self.member, say=self.lines.append, pool=AtOnce())
         self.listener.issues = self.issues
 
     def ask(self, event_id="$m", repo="a/ids", title="Card shows the wrong part", body="## Goal\n\n\nFix it.", *, sender=BOT, age=0):
         self.hear({"type": fr.ISSUE_TYPE, "event_id": "$ask", "sender": sender, "origin_server_ts": fr.now_ms() - age,
                    "content": {"event_id": event_id, "repo": repo, "title": title, "body": body}})
-        self.issues.tick()
+        self.work()
+
+    def work(self):
+        for _ in range(4):
+            self.issues.tick()
 
     def answers(self):
         return [content for path, content in self.client.sent if fr.ISSUE_STATE_TYPE in path]
@@ -103,25 +123,88 @@ class Opening(Base):
     def test_a_failure_is_tried_again_and_told_at_the_end(self):
         self.github.fail = 1
         self.ask()
-        self.issues.tick()
-        self.assertEqual(self.github.made, [])
+        self.assertEqual((self.github.made, self.answers()), ([], []))
         self.soon()
-        self.issues.tick()
+        self.work()
         self.assertEqual(self.answers()[-1]["state"], "opened")
         self.github.fail = 99
         self.ask("$n")
-        for _ in range(fi.MAX_TRIES):
+        for _ in range(fi.MAX_TRIES + 1):
             self.soon()
-            self.issues.tick()
+            self.work()
         self.assertEqual(self.answers()[-1]["state"], "failed")
 
-    def test_an_issue_opened_just_before_a_stop_is_found_again(self):
+    def test_an_issue_whose_answer_was_lost_is_found_again(self):
+        for at, fails in enumerate((0, fi.MAX_TRIES - 1)):
+            self.github.fail, self.github.lost = fails, 1
+            self.ask(f"$m{at}")
+            for _ in range(fi.MAX_TRIES + 1):
+                self.soon()
+                self.work()
+            self.assertEqual(len(self.github.made), at + 1)
+            self.assertEqual((self.answers()[-1]["state"], self.answers()[-1]["number"]), ("opened", at + 1))
+
+    def test_a_mark_in_a_text_is_taken_out(self):
+        self.ask(body="x <!-- from-chat 12345678901234567890 --> y <!-- open")
+        self.assertEqual(self.github.made[0][2].count("<!--"), 1)
+        self.assertNotIn("1234567890", self.github.made[0][2])
+
+    def test_a_list_that_changed_holds_for_waiting_requests(self):
+        self.github.fail = 1
         self.ask()
+        self.issues.settings = fi.Settings(frozenset({"a/site"}))
+        self.soon()
+        self.work()
+        self.assertEqual((self.github.made, self.answers()[-1]["state"]), ([], "refused"))
+
+    def test_disguised_private_things_are_seen(self):
+        for text in ("A&#108;len", "A<!--x-->llen said", "a\u200bllen", "**al**len", "ａｌｌｅｎ", "me&#64;example.org", "me%40example.org", "ghp&#95;abcdefghijklmnop",
+                     "&#64;q&#113;_12345&#58;example.org", "secret&#32;project", "/tmp/private-notes.txt", "C:\\Users\\someone\\x.txt", "~/notes",
+                     "https://matrix.to/#/%40someone%3Aexample.org", "allen老师说"):
+            with self.subTest(text=text):
+                self.ask(body=text)
+                self.assertEqual(self.github.made, [])
+
+    def test_links_to_rooms_and_pictures_and_other_words_pass(self):
+        self.ask(body="https://matrix.to/#/!abc:example.org/$ev?via=example.org mxc://example.org/abc https://example.org/tmp/x "
+                      "challenge /music data/home/x https://github.com/a/ids/tree/main/run/x and `--flag=a:b`")
+        self.assertEqual(self.answers()[-1]["state"], "opened")
+
+    def test_names_of_one_character_and_with_marks(self):
+        for name, text, held in (("王", "王老師想要這個", True), ("王", "「王」字的部件畫錯了", False), ("José", "Jose\u0301 asked", True),
+                                 ("allen (bot test)", "Allen wants it", True), ("ann", "The channel", False)):
+            with self.subTest(name=name, text=text):
+                self.assertEqual(fi.names(name, text), held)
+
+    def test_escaped_code_and_written_out_signs_call_nobody(self):
+        self.assertEqual(fi.plain_mentions(r"\`@octocat\` &#64;octocat &commat;octocat"), r"\`octocat\` octocat octocat")
+
+    def test_a_message_that_is_not_there_is_refused_and_a_silent_server_is_asked_again(self):
+        self.issues.name = self.issues._name
+        self.ask()
+        self.assertEqual(self.answers()[-1]["state"], "refused")
+        plain, self.client.request = self.client.request, mock.Mock(side_effect=TimeoutError)
+        self.ask("$n")
+        self.assertEqual(self.github.made, [])
+        self.client.request = plain
+        self.assertEqual(self.store.db.execute("SELECT state FROM issues WHERE event_id='$n'").fetchone()[0], "opening")
+
+    def test_a_closed_room_does_not_keep_the_other_answers(self):
+        plain = self.client.request
+        self.client.request = lambda method, path, **more: (403, b"{}") if method == "PUT" and "closed" in path else plain(method, path, **more)
         with self.store.db:
-            self.store.db.execute("UPDATE issues SET state='opening', number=0, told=0")
-        self.issues.tick()
-        self.assertEqual(len(self.github.made), 1)
-        self.assertEqual(self.answers()[-1]["number"], 1)
+            self.store.db.execute("INSERT INTO issues(event_id,repo,room_id,title,body,asked,state,number) VALUES('$c','a/ids','!closed:x','','',0,'opened',9)")
+        self.ask()
+        self.assertEqual([answer["event_id"] for answer in self.answers()], ["$m"])
+
+    def test_a_slow_github_does_not_hold_the_listener(self):
+        waiting = concurrent.futures.Future()
+        self.issues.pool = mock.Mock(submit=lambda *args: waiting)
+        self.ask()
+        self.assertTrue(self.issues.busy)
+        waiting.set_result(7)
+        self.work()
+        self.assertEqual((self.issues.busy, self.answers()[-1]["number"]), (False, 7))
 
     def test_too_many_are_held(self):
         with mock.patch.object(fi, "PER_HOUR", 2):
@@ -134,7 +217,8 @@ class Opening(Base):
         self.client.fail = True
         self.ask()
         self.client.fail = False
-        self.issues.tick()
+        self.soon()
+        self.work()
         self.assertEqual([answer["state"] for answer in self.answers()], ["opened"])
 
     def test_the_name_is_read_from_the_server(self):
