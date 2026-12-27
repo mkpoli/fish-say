@@ -35,6 +35,7 @@ class VoteClient(FakeClient):
         self.endless = False
         self.wrote = {}
         self.closed = False
+        self.lost = False
         self.deleted = set()
         self.down = False
 
@@ -48,7 +49,7 @@ class VoteClient(FakeClient):
             who = json.loads(plain.split("filter=", 1)[1].split("&from=")[0])["senders"][0]
             ts = self.first.get(who, fr.now_ms() - 90 * fv.DAY)
             return 200, json.dumps({"chunk": [{"sender": who, "origin_server_ts": ts}]}).encode()
-        if method == "GET" and "/event/" in plain and self.down:
+        if method == "GET" and "/event/" in plain and (self.down or self.lost):
             raise TimeoutError
         if method == "GET" and "/event/" in plain:
             wrote = {**self.wrote, **{event["event_id"]: event["sender"] for event in self.earlier}}
@@ -554,6 +555,31 @@ class Hearing(Base):
         self.client.wrote["$b"] = MEMBER
         self.votes.catch_up(lambda *_: "x")
         self.assertEqual(self.votes.votes(other), [])
+
+    def test_an_old_edit_does_not_undo_a_later_objection(self):
+        other = self.question("$q8", number=8)
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7不要"), edit("$a", "#7和#8可以")]
+        self.hear(message("$b", "不要", to="$q8"))
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual([self.votes.standing(ask)[MEMBER][0] for ask in (self.q, other)], ["yes", "no"])
+
+    def test_an_old_edit_that_cannot_be_checked_is_waited_for(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7可以"), edit("$a", "#7可以，但是字太小")]
+        self.client.lost = True
+        self.assertFalse(self.votes.catch_up(lambda *_: "x"))
+        self.assertEqual(self.votes.votes(self.q), [])
+        self.client.lost = False
+        self.assertTrue(self.votes.catch_up(lambda *_: "x"))
+        self.assertEqual(self.votes.votes(self.q), [])
+
+    def test_an_earlier_yes_edited_to_talk_is_no_yes(self):
+        self.now += MINUTE
+        for words in ("我再看看", "我再看看#7"):
+            self.client.earlier = [message("$a", "#7可以"), edit("$a", words)]
+            self.votes.catch_up(lambda *_: "x")
+            self.assertEqual(self.votes.votes(self.q), [])
 
     def test_an_earlier_yes_edited_to_a_no_counts_after_unclear_words(self):
         self.now += MINUTE

@@ -646,10 +646,11 @@ class Votes:
         self._clarify([ask for ask in asks if ask["state"] == "open"], room_id, event_id, sender)
         return "unclear"
 
-    def _as_edited(self, room_id: str, event: dict[str, Any]) -> dict[str, Any]:
+    def _as_edited(self, room_id: str, event: dict[str, Any], wait: bool = False) -> dict[str, Any]:
         """An edit as the message it leaves in the room, for one that counted for nothing before. Empty when the
-        message is deleted or somebody else's: such an edit is no edit, and would stand in the way of the writer's own. While
-        that cannot be looked up, only a refusal is taken, under the edit's own number."""
+        message is deleted or somebody else's: such an edit is no edit, and would stand in the way of the
+        writer's own. While that cannot be looked up, only a refusal is taken, under the edit's own number; with
+        `wait`, NotYet is raised instead."""
         content, target = event["content"], str(event["content"]["m.relates_to"].get("event_id") or "")
         fresh = content.get("m.new_content")
         fresh = {key: value for key, value in fresh.items() if key != "m.relates_to"} if isinstance(fresh, dict) else {}
@@ -659,6 +660,8 @@ class Votes:
                 original = self._read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/event/"
                                       + urllib.parse.quote(target, safe=""))
             except NotYet:
+                if wait:
+                    raise
                 return {**event, "content": fresh if said == "no" else {}}
             words = original.get("content")
             if original.get("sender") != event["sender"] or not isinstance(words, dict) or "body" not in words:
@@ -719,21 +722,22 @@ class Votes:
                 for value in ("yes",) if vote["value"] == "unclear" or vote["removed"] == 1 else ("yes", "no"):
                     whose = (ask["id"], self.settings.person(vote["account"]), value)
                     answered[whose] = max(said, answered.get(whose, 0))
-        heard: set[str] = set()
-        # Newest first within a room, so turned round before the rooms are put in order of time.
+        # Each message once, in its last wording and at the time of that wording. Newest first within a room, so
+        # turned round before the rooms are put in order of time.
+        last: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
         for _, room_id, event in sorted(reversed(events), key=lambda entry: entry[0]):
             with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
                 relates = event["content"].get("m.relates_to")
-                relates = relates if isinstance(relates, dict) else {}
-                if relates.get("rel_type") == "m.replace":
-                    if relates.get("event_id") in heard:
-                        self._edited(event["sender"], relates["event_id"], event["content"], event["origin_server_ts"])
-                        continue
-                    event = self._as_edited(room_id, event)
-                if self._hear_named(room_id, event, name_of,
-                                    lambda ask, value, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
-                                    ts < answered.get((ask["id"], who, value), 0) + (value == "yes")):
-                    heard.add(event["event_id"])
+                if isinstance(relates, dict) and relates.get("rel_type") == "m.replace":
+                    event = self._as_edited(room_id, event, wait=True)
+                key = (event["event_id"], event["sender"])
+                last.pop(key, None)
+                last[key] = (room_id, event)
+        for room_id, event in last.values():
+            with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
+                self._hear_named(room_id, event, name_of,
+                                 lambda ask, value, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
+                                 ts < answered.get((ask["id"], who, value), 0) + (value == "yes"))
 
     def _hold(self, room_id: str, event: dict[str, Any], name_of: Callable[..., str], *about: Any) -> None:
         """Keep an event for ten minutes: it may concern a question on its way out, whose number is known only
