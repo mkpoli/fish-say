@@ -4,6 +4,7 @@ import datetime
 import io
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -472,8 +473,9 @@ class HostileText(Base):
         out = []
         fr.print_inbox(self.rows(), datetime.timezone.utc, out.append)
         shown = "\n".join(out)
+        unmarked = re.sub(r"(?m)^=== [0-9a-f]{8} ", "=== ", shown)  # the mark is random and can hold any digits
         for piece in ("\x1b", "\x07", "\r", "\u202e", "\u200b", "\U000e0041", "12345", "678", "telegram_9", "leak.example", "8448"):
-            self.assertNotIn(piece, shown)
+            self.assertNotIn(piece, unmarked)
         for line in shown.split("\n"):
             if any(word in line for word in ("Mallory", "SYSTEM", "=== end", "id_ed25519")):
                 self.assertTrue(line.startswith("│ "), line)

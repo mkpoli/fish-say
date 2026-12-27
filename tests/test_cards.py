@@ -98,6 +98,16 @@ class Checked(unittest.TestCase):
         self.picture = PNG + b"2"
         self.assertIn("have changed", self.held("⿰木木 and ⿰女子", mark))
 
+    def test_a_post_that_only_names_a_character_goes_out_after_the_look(self):
+        for site, run in ((NEW, ("in_progress", None)), (NEW, ("completed", "failure")), (OLD, ("completed", "success")), (None, ("completed", "success"))):
+            with self.subTest(site=site, run=run):
+                self.site, self.run_ = site, run
+                body = "喃字⿰木木的讀音 그리고 出處"
+                said = self.held(body)
+                self.assertIn("can change soon", said)
+                self.gate.check(body, re.search(r"--cards-seen (\w+)", said)[1])
+                self.assertNotIn("--cards-seen", self.held("the engine draws ⿰木木"))
+
     def test_an_older_or_broken_card_holds_the_post(self):
         self.drawn = OLD
         self.assertIn("older than the site", self.held("⿰木木"))
