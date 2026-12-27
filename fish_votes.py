@@ -601,7 +601,10 @@ class Votes:
                 value = read_reaction(str(relates.get("key") or ""))
             else:
                 value = read_answer(fr.split_quote(str(content.get("body") or ""))[1], self.names) if content.get("msgtype") == "m.text" else ""
-            return self._late(ask, room_id, event_id, sender, name_of(room_id, sender, content if sender.startswith("@discord_") else {})) if value in ("yes", "no") else ""
+            if value not in ("yes", "no", "change"):
+                return ""
+            return self._late(ask, room_id, ask["event_id"] if kind == "m.reaction" else event_id, sender,
+                              name_of(room_id, sender, content if sender.startswith("@discord_") else {}))
         if self.db.execute("SELECT 1 FROM votes WHERE event_id=?", (event_id,)).fetchone():
             return "vote"
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
@@ -632,10 +635,11 @@ class Votes:
         """Tell a member once that the question they answer was withdrawn. The answer is not recorded."""
         if not self._human(sender, name) or self.stopped():
             return ""
-        with self.db:
-            new = self.db.execute("INSERT OR IGNORE INTO clarified VALUES(?,?)", (ask["id"], f"late {self.settings.person(sender)}")).rowcount
-        if new:
-            self._send(room_id, _WITHDRAWN[ask["lang"]], event_id, sender)
+        once = (ask["id"], f"late {self.settings.person(sender)}")
+        if (not self.db.execute("SELECT 1 FROM clarified WHERE ask=? AND person=?", once).fetchone()
+                and self._send(room_id, _WITHDRAWN[ask["lang"]], event_id, sender)):
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO clarified VALUES(?,?)", once)
         return "vote"
 
     def _moment(self) -> int:
@@ -645,8 +649,9 @@ class Votes:
 
     def _record(self, asks: list[sqlite3.Row], event_id: str, sender: str, name: str, value: str, text: str, may_agree: bool) -> None:
         with self.db:
-            self.db.executemany("INSERT INTO votes VALUES(?,?,?,?,?,?,?,?,0)", [
-                (event_id, ask["id"], sender, name, value, text, self._moment(), int(may_agree)) for ask in asks])
+            # The coordinator may have withdrawn a question in another process since it was looked up.
+            self.db.executemany("INSERT INTO votes SELECT ?,?,?,?,?,?,?,?,0 WHERE EXISTS(SELECT 1 FROM asks WHERE id=? AND state<>'withdrawn')", [
+                (event_id, ask["id"], sender, name, value, text, self._moment(), int(may_agree), ask["id"]) for ask in asks])
         for ask in asks:
             self.log("answer", ask["id"], account=sender, value=value, message=event_id)
             self.say(f"question {ask['id']}: {value}")

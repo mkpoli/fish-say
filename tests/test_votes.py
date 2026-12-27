@@ -1152,9 +1152,16 @@ class Commands(Base):
         number = self.votes.ask(self.q)["number"]
         self.hear(reaction("$a", "👍"), message("$b", "可以", to="$q"), message("$c", f"#{number} 不要"), message("$d", "這個字在哪裡？", to="$q"))
         self.assertEqual(lines()[before:], [fv._WITHDRAWN[self.votes.ask(self.q)["lang"]]])
+        self.assertEqual([content["m.relates_to"]["m.in_reply_to"]["event_id"] for _, content in self.client.sent if "body" in content][before:], ["$q"])
         self.hear(message("$e", f"#{number} 不要", sender=SECOND))
         self.assertEqual(len(lines()) - before, 2)
         self.assertEqual((self.votes.votes(self.q), self.votes.ask(self.q)["state"]), ([], "withdrawn"))
+
+    def test_a_vote_that_crosses_the_withdrawal_is_not_recorded(self):
+        ask = self.votes.ask(self.q)
+        self.withdraw()
+        self.votes._record([ask], "$x", MEMBER, "a", "yes", "", True)
+        self.assertEqual(self.votes.votes(self.q), [])
 
     def test_a_rewritten_objection_stands_again_after_settling(self):
         self.hear(message("$n", "不要，字小", to="$q"))
