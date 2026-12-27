@@ -204,6 +204,9 @@ class UnansweredTests(unittest.TestCase):
             self.assertFalse(asked(talk, "$theirs"), talk)
         for ask in ("鱼，能不能加上這本書", "能不能加上這本書，大肥魚", "殿下能不能加上這本書", "能不能請 mkpoli 加上這本書", "> 字表上線了，請看這裡\n\n能不能加上這本書"):
             self.assertTrue(asked(ask), ask)
+        for ask in ("貴站考慮別的本子嗎？", "群主大大，没收的典籍以后也会考虑补切吧？", "這個需要站長定奪，能不能加上", "这两部书挑几个本子，加进 roadmap",
+                    "隸書文獻好像沒有加 請RM"):
+            self.assertTrue(asked(ask), ask)
         self.assertTrue(asked("能不能加上這本書", "$ours"))
         called = row("大肥鱼", "@a:example.org", "$call", self.T - 60_000, "")
         self.assertTrue(asked("能不能加上這本書", "", called))

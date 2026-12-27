@@ -281,8 +281,10 @@ _OWN_THINGS_RE = re.compile(r"^@\S+\s[\s\S]*我自己")
 # A message to the bot, and a short one that sends it to the message above.
 _TO_BOT_RE = re.compile(r"^@?[大肥笨]{0,2}[魚鱼](?!部)")
 _CALL_RE = re.compile(_TO_BOT_RE.pattern + r"(?=[^\n]*[查看答回幫帮])[^\n]{1,20}$")
-# The bot or the owner by name, wherever it stands in the line.
-_NAMES_US_RE = re.compile(r"[肥笨傻][魚鱼鯨鲸]|@[肥笨]?[魚鱼]|殿下|まくぽり|胡妹|\bmkpoli\b|\bbig ?fat ?fish\b", re.IGNORECASE)
+# The bot or the owner by name or title, or as the site, wherever it stands in the line.
+_NAMES_US_RE = re.compile(r"[肥笨傻][魚鱼鯨鲸]|@[肥笨]?[魚鱼]|殿下|まくぽり|胡妹|\bmkpoli\b|\bbig ?fat ?fish\b|[貴贵]站|群主|站[長长主]", re.IGNORECASE)
+# 「挑几个本子加进 roadmap」 asks for what only the bot and the owner do.
+_ROADMAP_RE = re.compile(r"(?:加|收|放|添|列|[请請])[^\n]{0,12}(?:road ?map|\brm\b|路[線线][圖图]|收[錄录][計计][畫划])|(?:road ?map|\brm\b|路[線线][圖图])[^\n]{0,8}(?:加|收|添|改|[補补])", re.IGNORECASE | re.ASCII)
 # 「魚韻怎麼分」 speaks of the character or its rhyme.
 _FISH_WORD_RE = re.compile(r"^[魚鱼](?:[部韻韵模虞語语類类旁鱗鳞]|字(?!幫|帮))")
 # A question back, which answers nothing.
@@ -306,7 +308,7 @@ def _asks(body: str) -> bool:
 
 
 def _to_us(body: str) -> bool:
-    return bool(_TO_BOT_RE.search(body) and not _FISH_WORD_RE.search(body) or _NAMES_US_RE.search(body))
+    return bool(_TO_BOT_RE.search(body) and not _FISH_WORD_RE.search(body) or _NAMES_US_RE.search(body) or _ROADMAP_RE.search(body))
 
 
 def _taken_up(row: Mapping[str, Any], body: str, later: Iterable[Mapping[str, Any]], direct: Mapping[str, int], answered_by: Iterable[str]) -> bool:
