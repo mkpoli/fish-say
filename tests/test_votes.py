@@ -604,6 +604,119 @@ class Hearing(Base):
         self.assertEqual(self.votes.votes(lost), [])
         self.assertEqual(self.votes.standing(fresh)[SECOND][0], "no")
 
+    def going_out(self, repo=REPO, diff="other"):
+        return self.votes.reserve(room_id=ROOM, room="中文", repo=repo, number=7, head=HEAD, base="main", diff=diff, text="x",
+                                  lang="zh-Hant", session=SESSION, tab="", pane="w1:p1", asked=self.now)
+
+    def test_an_objection_holds_both_when_one_question_may_never_be_posted(self):
+        self.make(repos=frozenset({REPO, "mkpoli/tool"}))
+        for reply in ({}, {"to": "$q"}):
+            with self.subTest(reply=reply):
+                other = self.going_out("mkpoli/tool")
+                self.hear(message(f"$a{len(reply)}", "#7不要", sender=(MEMBER, SECOND)[len(reply)], **reply))
+                self.assertEqual(self.votes.standing(other)[(MEMBER, SECOND)[len(reply)]][0], "no")
+                self.votes.cancel(other)
+                self.assertEqual(self.votes.standing(self.q)[(MEMBER, SECOND)[len(reply)]][0], "no")
+
+    def test_a_yes_does_not_reach_a_version_on_its_way_out(self):
+        fresh = self.going_out()
+        self.hear(message("$a", "#7可以"))
+        self.assertEqual(self.votes.standing(self.q)[MEMBER][0], "yes")
+        self.votes.posted(fresh, "$again")
+        self.assertEqual(self.votes.votes(fresh), [])
+        self.hear(message("$b", "#7可以"))
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "yes")
+
+    def test_a_yes_from_before_the_post_is_not_found_later(self):
+        fresh = self.going_out()
+        early = message("$a", "#7可以")
+        self.hear(early)
+        self.now += 1000
+        self.votes.posted(fresh, "$again")
+        self.client.earlier = [early]
+        self.now += MINUTE
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.votes.votes(fresh), [])
+
+    def test_a_refusal_turned_into_a_yes_does_not_agree_to_an_unseen_version(self):
+        fresh = self.going_out()
+        self.hear(message("$a", "#7不要"), edit("$a", "#7可以"))
+        self.now += 1000
+        self.votes.posted(fresh, "$again")
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "")
+        self.assertEqual(self.votes.tally(self.votes.ask(fresh))[0], "open")
+        self.hear(edit("$a", "可以，#7可以"))
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "yes")
+
+    def test_a_refusal_edited_in_while_nobody_listened_is_found(self):
+        self.hear(message("$a", "可以", to="$q"))
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                ask = self.going_out() if replaced else self.q
+                self.now += 1000
+                late = edit("$a", "不要，#7可以明天再合")
+                late["origin_server_ts"] = self.now
+                self.client.earlier = [late]
+                self.now += 1000
+                if replaced:
+                    self.votes.posted(ask, "$again")
+                self.votes.catch_up(lambda *_: "x")
+                self.assertEqual(self.votes.standing(ask)[MEMBER][0], "no")
+
+    def rows(self):
+        return [tuple(row) for row in self.store.db.execute("SELECT * FROM votes ORDER BY ask, event_id")]
+
+    def test_reading_the_room_again_changes_no_vote(self):
+        self.question("$q8", number=8)
+        said = [message("$a", "#7可以，#8不要"), message("$b", "#7不要", sender=SECOND), message("$c", "#7和#8可以", sender=SECOND),
+                message("$d", "不要，#8先等等", to="$q"), message("$e", "#7可以嗎", sender=OWNER)]
+        self.hear(*said)
+        self.store.db.execute("UPDATE votes SET removed=2 WHERE event_id='$b'")
+        before = self.rows()
+        self.client.earlier = said[::-1]
+        self.now += MINUTE
+        for _ in range(2):
+            self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.rows(), before)
+
+    def test_a_refusal_reworded_while_nobody_listened_stands_again(self):
+        for at, overruled in enumerate((False, True)):
+            with self.subTest(overruled=overruled):
+                first, name = message(f"$no{at}", "#7不要"), f"$no{at}"
+                self.hear(first)
+                if overruled:
+                    self.store.db.execute("UPDATE votes SET removed=2 WHERE value='no'")
+                else:
+                    self.hear(message("$yes", "#7可以"))
+                self.now += 1000
+                late = edit(name, "#7不要，仍有錯字")
+                late["origin_server_ts"] = self.now
+                self.client.earlier = [late, first]
+                self.now += 1000
+                self.votes.catch_up(lambda *_: "x")
+                self.assertEqual(self.votes.standing(self.q)[MEMBER][0], "no")
+
+    def test_an_answer_edited_into_a_refusal_holds_the_version_going_out(self):
+        self.hear(message("$a", "可以", to="$q"))
+        fresh = self.going_out()
+        self.hear(edit("$a", "不要，#7可以明天再合"))
+        self.votes.posted(fresh, "$again")
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "no")
+
+    def test_a_yes_for_a_number_that_also_goes_out_elsewhere_counts_for_neither(self):
+        self.make(repos=frozenset({REPO, "mkpoli/tool"}))
+        other = self.going_out("mkpoli/tool")
+        self.hear(message("$a", "#7可以"))
+        self.assertEqual(self.votes.votes(self.q) + self.votes.votes(other), [])
+
+    def test_the_end_of_an_address_is_no_answer(self):
+        base = f"https://github.com/{REPO}/pull/7"
+        for text, value in ((base + "/files/可以", "talk"), (base + "/可以", "talk"), (base + "?x=可以", "talk"), (base + "?可以", "talk"), (base + "?👍", "talk"), (base + "/files/👍", "talk"), (base + "/files 👍", "yes"), (base + "/files/不要", "no"),
+                            (base + "可以", "yes"), (base + " 可以", "yes"), (base + "/files 可以", "yes"), (base + "/files，可以", "yes"),
+                            (base + "/files\n可以", "yes"), (base + "/files。可以", "yes")):
+            with self.subTest(text=text):
+                self.assertEqual(fv.read_named(text, frozenset({REPO})), ({(REPO, 7)}, value))
+
     def test_an_old_edit_that_cannot_be_checked_is_waited_for(self):
         self.now += MINUTE
         self.client.earlier = [message("$a", "#7可以"), edit("$a", "#7可以，但是字太小")]
