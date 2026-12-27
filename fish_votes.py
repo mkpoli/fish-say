@@ -674,7 +674,10 @@ class Votes:
         The room sees a question on its way out before its record does. It takes a refusal, also one whose number
         fits another question as well, since it may never be posted. It takes no yes, which can be for the version before.
         `value` is the answer when it is known already."""
-        named, said = read_named(fr.split_quote(body)[1], self.settings.repos, self.names)
+        quoted, words = fr.split_quote(body)
+        named, said = read_named(words, self.settings.repos, self.names)
+        if not named and quoted:
+            return self._quoted(quoted, value or read_answer(words, self.names), states)
         value = value or said
         asks: dict[int, sqlite3.Row] = {}
         waiting = self.asks(*states) if named else []
@@ -685,6 +688,37 @@ class Votes:
             if len({ask["repo"] for ask in fits}) == 1 or (value == "no" and going_out):
                 asks.update((ask["id"], ask) for ask in fits if value == "no" or ask["state"] != "asking")
         return [asks[number] for number in sorted(asks)], value
+
+    def _quoted(self, quoted: str, value: str, states: tuple[str, ...]) -> tuple[list[sqlite3.Row], str]:
+        """The question whose text a message quotes, and the answer. A bridge writes a reply this way when it cannot name
+        the event. When the text fits several questions, or an earlier one too, a refusal holds each that is open, and a
+        yes is unclear: it may be for the version before."""
+        fits = self._fits(quoted)
+        if value == "no":
+            # Also the version going out or asked since.
+            pulls = {(ask["repo"], ask["number"]) for ask in map(self.ask, fits)}
+            return [ask for ask in self.asks(*states) if (ask["repo"], ask["number"]) in pulls
+                    or (ask["state"] == "asking" and self._same(fr._plain(quoted).rstrip("…."), fr._plain(ask["text"])))], value
+        asks = [ask for ask in self.asks(*states) if ask["id"] in fits and ask["state"] != "asking"]
+        return asks, "unclear" if value == "yes" and asks and len(fits) > 1 else value
+
+    def _fits(self, quoted: str) -> set[int]:
+        """The questions, also those that are over, whose post begins with the quoted text."""
+        wanted = fr._plain(quoted).rstrip("….")
+        return set() if len(wanted) < fr.QUOTE_MATCH else {row["ask"] for row in self.db.execute(
+            "SELECT ask, body FROM ask_posts JOIN posts USING(event_id) WHERE only_for=''") if fr._plain(row["body"]).startswith(wanted)}
+
+    def _sure(self, body: str) -> bool:
+        """Whether an answer may be, or become by an edit, a yes: its quote fits one version alone, or it names the number."""
+        quoted, words = fr.split_quote(body)
+        return len(self._fits(quoted)) < 2 or bool(read_named(words, self.settings.repos, self.names)[0])
+
+    @staticmethod
+    def _same(quoted: str, text: str) -> bool:
+        """Whether a quote is of a post with this text, which stands there before a link and under a heading, in each language."""
+        quoted, text = (re.sub(r"【[^】]*】|\[[^\]]*\?\]", "", part) for part in (quoted, text))
+        at = quoted.find(text[:fr.QUOTE_MATCH]) if text else -1
+        return at >= 0 and (quoted[at:].startswith(text) or text.startswith(quoted[at:]))
 
     def _hear_named(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str],
                     skip: Callable[[sqlite3.Row, str], bool] | None = None) -> str:
@@ -725,7 +759,7 @@ class Votes:
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
         if not self._human(sender, name):
             return ""
-        self._record(asks, event_id, sender, name, value, text, True)
+        self._record(asks, event_id, sender, name, value, text, self._sure(content["body"]))
         if value != "unclear":
             return "vote"
         self._clarify([ask for ask in asks if ask["state"] == "open"], room_id, event_id, sender)
@@ -873,7 +907,8 @@ class Votes:
                 asks, said = self._named(body)
                 if said in ("yes", "no") and vote["ask"] in [ask["id"] for ask in asks]:
                     value = said
-            if value == "yes" and not (vote["may_agree"] and self._seen(self.ask(vote["ask"]), ts)):
+            named = [ask["id"] for ask in self._named(body)[0]] if read_named(fr.split_quote(body)[1], self.settings.repos, self.names)[0] else []
+            if value == "yes" and not ((vote["may_agree"] or vote["ask"] in named) and self._seen(self.ask(vote["ask"]), ts)):
                 value = "unclear"
             if value != vote["value"] or value != "yes":
                 with self.db:
@@ -888,7 +923,7 @@ class Votes:
             asks, said = self._named(body, whole)
             more = [ask for ask in asks if ts >= ask["asked"] and (said != "yes" or self._seen(ask, ts)) and ask["id"] not in [vote["ask"] for vote in votes]]
             if more and said in ("yes", "no"):
-                self._record(more, target, sender, votes[0]["name"], said, text, True)
+                self._record(more, target, sender, votes[0]["name"], said, text, self._sure(body))
         return "vote"
 
     def _removed(self, sender: str, target: str) -> bool:
