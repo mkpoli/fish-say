@@ -663,6 +663,39 @@ class Hearing(Base):
                 self.votes.catch_up(lambda *_: "x")
                 self.assertEqual(self.votes.standing(ask)[MEMBER][0], "no")
 
+    def rows(self):
+        return [tuple(row) for row in self.store.db.execute("SELECT * FROM votes ORDER BY ask, event_id")]
+
+    def test_reading_the_room_again_changes_no_vote(self):
+        self.question("$q8", number=8)
+        said = [message("$a", "#7可以，#8不要"), message("$b", "#7不要", sender=SECOND), message("$c", "#7和#8可以", sender=SECOND),
+                message("$d", "不要，#8先等等", to="$q"), message("$e", "#7可以嗎", sender=OWNER)]
+        self.hear(*said)
+        self.store.db.execute("UPDATE votes SET removed=2 WHERE event_id='$b'")
+        before = self.rows()
+        self.client.earlier = said[::-1]
+        self.now += MINUTE
+        for _ in range(2):
+            self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.rows(), before)
+
+    def test_a_refusal_reworded_while_nobody_listened_stands_again(self):
+        for at, overruled in enumerate((False, True)):
+            with self.subTest(overruled=overruled):
+                first, name = message(f"$no{at}", "#7不要"), f"$no{at}"
+                self.hear(first)
+                if overruled:
+                    self.store.db.execute("UPDATE votes SET removed=2 WHERE value='no'")
+                else:
+                    self.hear(message("$yes", "#7可以"))
+                self.now += 1000
+                late = edit(name, "#7不要，仍有錯字")
+                late["origin_server_ts"] = self.now
+                self.client.earlier = [late, first]
+                self.now += 1000
+                self.votes.catch_up(lambda *_: "x")
+                self.assertEqual(self.votes.standing(self.q)[MEMBER][0], "no")
+
     def test_an_answer_edited_into_a_refusal_holds_the_version_going_out(self):
         self.hear(message("$a", "可以", to="$q"))
         fresh = self.going_out()

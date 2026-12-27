@@ -653,8 +653,10 @@ class Votes:
                 or not isinstance(content.get("body"), str) or room_id not in self._rooms()):
             return ""
         asks, value = self._named(content["body"])
+        text = fr.clean_text(fr.split_quote(content["body"])[1])
         if (skip and value == "unclear" and read_answer(fr.split_quote(content["body"])[1], self.names) == "no"
-                and self.db.execute("SELECT 1 FROM votes WHERE event_id=? AND account=?", (event_id, sender)).fetchone()):
+                and self.db.execute("SELECT 1 FROM votes WHERE event_id=? AND account=? AND (text<>? OR value='no') AND removed<>1",
+                                    (event_id, sender, text)).fetchone()):
             # An answer that was edited into a refusal unheard holds every question it names, as in `_edited`.
             asks, value = self._named(content["body"], "no")
         asks = [ask for ask in asks if ts >= ask["asked"] and (value != "yes" or self._seen(ask, ts)) and not (skip and skip(ask, value))]
@@ -662,18 +664,19 @@ class Votes:
             return ""
         known = {row[0] for row in self.db.execute("SELECT ask FROM votes WHERE event_id=?", (event_id,))}
         if skip and value == "no" and known:
-            # Kept as unclear by an older version that did not know the number, or edited while nobody listened.
+            # Kept as unclear by an older version that did not know the number, or reworded while nobody listened.
+            # A message that says what it said before changes nothing.
             with self.db:
-                self.db.executemany("UPDATE votes SET value='no', ts=? WHERE event_id=? AND ask=? AND account=? "
-                                    "AND value<>'no' AND removed=0",
-                                    [(self._moment(), event_id, ask["id"], sender) for ask in asks])
+                self.db.executemany("UPDATE votes SET value='no', text=?, ts=?, removed=0 WHERE event_id=? AND ask=? AND account=? "
+                                    "AND removed<>1 AND (text<>? OR (value='unclear' AND removed=0))",
+                                    [(text, self._moment(), event_id, ask["id"], sender, text) for ask in asks])
         asks = [ask for ask in asks if ask["id"] not in known]
         if not asks:
             return "vote"
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
         if not self._human(sender, name):
             return ""
-        self._record(asks, event_id, sender, name, value, fr.clean_text(fr.split_quote(content["body"])[1]), True)
+        self._record(asks, event_id, sender, name, value, text, True)
         if value != "unclear":
             return "vote"
         self._clarify([ask for ask in asks if ask["state"] == "open"], room_id, event_id, sender)
