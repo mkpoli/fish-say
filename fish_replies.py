@@ -35,6 +35,8 @@ from typing import Any
 # Content keys on the bot account's own events. The first asks a chat bot sharing the account to leave
 # direct replies to the agent; the second, on a reaction, says that one reply has been taken.
 RELAY_KEY = "io.github.mkpoli.fish_say.relay"
+# On a post that comes by timer, such as a reminder or a daily report. The bridges do not translate it.
+SCHEDULED_KEY = "org.glyphatlas.scheduled"
 RECEIPT_KEY = "io.github.mkpoli.fish_say.receipt"
 RECEIPT_EMOJI = "📨"
 # An event of the bot account that names a member's message and the post it goes on with, for a message

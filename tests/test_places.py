@@ -47,6 +47,11 @@ class TestPlaces(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.send(items, "--image", str(self.image))
 
+    def test_a_post_by_timer_is_marked_in_every_part(self):
+        for args, marked in (((), False), (("--scheduled",), True)):
+            parts = self.send([ITEM], "--image", str(self.image), *args)
+            self.assertEqual([part.get("org.glyphatlas.scheduled", False) for part in parts], [marked, marked])
+
     def test_places_need_a_picture(self):
         with self.assertRaises(SystemExit):
             self.send([ITEM])
