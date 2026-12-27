@@ -45,6 +45,7 @@ from pathlib import Path
 
 import fish_cards
 import fish_findings
+import fish_issues
 import fish_replies
 import fish_votes
 
@@ -149,6 +150,7 @@ class Config:
     replies: fish_replies.Settings = dataclasses.field(default_factory=fish_replies.Settings)
     findings: fish_findings.Settings | None = None
     cards: fish_cards.Settings | None = None
+    issues: fish_issues.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -233,6 +235,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         replies=fish_replies.Settings.load(raw["replies"] if isinstance(raw.get("replies"), dict) else {}),
         findings=fish_findings.Settings.load(raw["findings"], merged_emojis.values()) if isinstance(raw.get("findings"), dict) else None,
         cards=fish_cards.Settings.load(raw.get("cards")),
+        issues=fish_issues.Settings.load(raw.get("issues")),
     )
 
 

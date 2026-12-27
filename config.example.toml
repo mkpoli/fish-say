@@ -91,3 +91,7 @@ site_hosts = ["example.org"]
 # Each address answers {"han_compose": "<full commit>"}.
 # [cards.sites]
 # "ids.example.org" = "https://ids.example.org/api/version"
+
+[issues]
+# Repositories in which the listener opens issues the chat bot asks for. Without this table none are opened.
+repos = ["owner/site", "owner/other-site"]
