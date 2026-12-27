@@ -935,22 +935,27 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
 def bot_answer(client: MatrixClient, rid: str, event_id: str, own: str) -> tuple[str, str] | None:
     """The newest reply of the chat bot itself to a message, as its event ID and text. Posts of the tabs carry a mark and
     do not count. The post goes out when the room cannot be read."""
+    newest = None
+    if not own:
+        return newest
     rq, eq = urllib.parse.quote(rid, safe=""), urllib.parse.quote(event_id, safe="")
-    seen = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/context/{eq}?limit=0", allow_error=True) or {}
-    token, newest = seen.get("end"), None
-    for _ in range(ANSWER_PAGES):
-        if not token:
-            break
-        page = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?dir=f&limit=100&from={urllib.parse.quote(token, safe='')}",
-                          allow_error=True) or {}
-        for event in page.get("chunk") or []:
-            content = event.get("content") or {}
-            relates = content.get("m.relates_to")
-            above = relates.get("m.in_reply_to") if isinstance(relates, dict) else None
-            if (event.get("type") == "m.room.message" and event.get("sender") == own and content.get(fish_replies.RELAY_KEY) is not True
-                    and isinstance(above, dict) and above.get("event_id") == event_id and "m.new_content" not in content):
-                newest = (str(event.get("event_id") or ""), str(content.get("body") or "")[:300])
-        token = page.get("end") if page.get("chunk") else None
+    only = urllib.parse.quote(json.dumps({"types": ["m.room.message"], "senders": [own]}, separators=(",", ":")), safe="")
+    with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+        seen = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/context/{eq}?limit=0", allow_error=True) or {}
+        token = seen.get("end")
+        for _ in range(ANSWER_PAGES):
+            if not token:
+                break
+            page = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?dir=f&limit=100&filter={only}&from={urllib.parse.quote(token, safe='')}",
+                              allow_error=True) or {}
+            for event in page.get("chunk") or []:
+                content = event.get("content") or {}
+                relates = content.get("m.relates_to")
+                above = relates.get("m.in_reply_to") if isinstance(relates, dict) else None
+                if (event.get("type") == "m.room.message" and event.get("sender") == own and content.get(fish_replies.RELAY_KEY) is not True
+                        and isinstance(above, dict) and above.get("event_id") == event_id and "m.new_content" not in content):
+                    newest = (str(event.get("event_id") or ""), str(content.get("body") or "")[:300])
+            token = page.get("end")
     return newest
 
 

@@ -30,9 +30,11 @@ class BotAnswerTests(unittest.TestCase):
                 sent.append(body)
                 return {"event_id": "$new"}
             if "/context/" in path:
-                return None if fails else {"end": "a"}
+                if fails:
+                    raise TimeoutError
+                return {"end": "a"}
             if "/messages?" in path:
-                return {"chunk": chunk, "end": "b"} if "from=a" in path else {"chunk": []}
+                return {"chunk": chunk, "end": "b"} if "from=a" in path else {"chunk": []}  # The last page has no end.
             return {"sender": "@someone:example.org"}
 
         with (tempfile.TemporaryDirectory() as folder, mock.patch.object(fish_say.MatrixClient, "resolve_room", return_value="!r:example.org"),
