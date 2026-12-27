@@ -431,7 +431,7 @@ class Running(Work):
         kept = self.settings.folder / "results" / "1-a.png"
         kept.parent.mkdir(exist_ok=True)
         kept.write_bytes(b"x")
-        self.jobs.end(self.row(), "done", self.row()["why"], keep_picture=True)
+        self.jobs.end(self.row(), "done", self.row()["why"])
         self.assertTrue(kept.exists())
 
     def test_only_the_projects_tab_and_the_coordinator_read_a_result(self):
@@ -478,14 +478,29 @@ class Running(Work):
         self.assertEqual((self.row()["state"], self.row()["tab"]), ("stopped", ""))
         self.assertIn(("tab", "close", "w1:t7"), self.closed)
 
-    def test_an_open_tab_without_a_session_is_not_forgotten(self):
-        self.herdr.list = [item for item in self.herdr.list if item["pane_id"] != "w1:p7"]
-        with mock.patch.object(self.herdr, "_call", side_effect=fr.HerdrError("busy")):
-            with mock.patch.object(self.herdr, "tab_labels", lambda: {"w1:t7": "job 1"}):
-                self.assertFalse(self.jobs.close_tab(self.row()))
-            with mock.patch.object(self.herdr, "tab_labels", lambda: {}):
-                self.assertTrue(self.jobs.close_tab(self.row()))
-        self.assertEqual(self.row()["tab"], "")
+    def test_a_tab_counts_as_closed_only_when_it_is_gone(self):
+        self.herdr.list = []
+        for error, gone in (("busy", False), ('{"error":{"code":"tab_not_found"}}', True)):
+            with mock.patch.object(self.herdr, "_call", side_effect=fr.HerdrError(error)):
+                self.assertEqual(self.jobs.close_tab(self.row()), gone)
+            self.assertEqual(self.row()["tab"], "" if gone else "w1:t7")
+
+    def test_a_picture_that_did_not_go_out_is_kept_when_the_end_comes_late(self):
+        self.finish()
+        kept = self.settings.folder / "results" / "1-a.png"
+        kept.parent.mkdir(exist_ok=True)
+        kept.write_bytes(b"x")
+        def ran(command, **more):
+            self.jobs.removed(ROOM, "$w")
+            return subprocess.CompletedProcess(command, 1, "https://matrix.to/#/!room:example.org/$result\n", "no picture")
+        self.ran = ran
+        self.answer()
+        start = fr.now_ms()
+        with mock.patch.object(fr, "now_ms", lambda: start + 11 * fj.MINUTE):
+            self.jobs.tick()
+        self.assertEqual(self.row()["state"], "done")
+        self.assertIn(fj.NOT_SENT, self.row()["why"])
+        self.assertTrue(kept.exists())
 
     def test_nothing_is_kept_for_ever(self):
         (self.settings.folder / "1" / "out" / "a.md").write_text("x")

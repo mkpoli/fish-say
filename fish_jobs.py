@@ -63,6 +63,7 @@ MAX_DRAFT = 60_000
 STEP_EVERY = 10 * MINUTE
 # A result nobody answers with is given up after this, and everything of a work is deleted this long after its end.
 REVIEW_DAYS, KEEP_DAYS = 7, 30
+NOT_SENT = "its picture did not go out"
 # No session works longer than this.
 MAX_RUN = DAY
 MIN_FREE = 5_000_000_000
@@ -414,13 +415,14 @@ class Jobs:
         self.end(row, "stopped", why)
         self.report(row["id"], f"was stopped: {why}, {row['tries']} times.")
 
-    def end(self, row: sqlite3.Row, state: str, why: str, *, keep_picture: bool = False) -> None:
+    def end(self, row: sqlite3.Row, state: str, why: str) -> None:
         with self.db:
             self.db.execute("UPDATE jobs SET state=?, why=?, ended=? WHERE id=?", (state, why, fr.now_ms(), row["id"]))
             self.db.execute("DELETE FROM job_links WHERE job=?", (row["id"],))
         self.close_tab(row)
         (self.settings.folder / f"{row['id']}.mcp.json").unlink(missing_ok=True)
-        for picture in () if keep_picture else (self.settings.folder / "results").glob(f"{row['id']}-*.png"):
+        # A picture that did not go out is still to be posted by hand.
+        for picture in () if why.startswith(NOT_SENT) else (self.settings.folder / "results").glob(f"{row['id']}-*.png"):
             picture.unlink(missing_ok=True)
 
     def close_tab(self, row: sqlite3.Row, *, keep: bool = False) -> bool:
@@ -428,12 +430,8 @@ class Jobs:
         if row["tab"]:
             try:
                 self.herdr._call("tab", "close", row["tab"])
-            except fr.HerdrError:
-                try:
-                    # A tab may stand open without a session in it.
-                    if row["tab"] in self.herdr.tab_labels() or any(agent.get("pane_id") == row["pane"] for agent in self.herdr.agents()):
-                        return False
-                except fr.HerdrError:
+            except fr.HerdrError as error:
+                if "tab_not_found" not in str(error):
                     return False
             # Its number may belong to another tab later.
             with self.db:
@@ -468,7 +466,7 @@ class Jobs:
             if row["post_id"]:
                 # It went out while a deletion was looked up, and the request is still there.
                 if not row["gone"]:
-                    self.end(row, "done", "")
+                    self.end(row, "done", row["why"])
                 continue
             with self.db:
                 self.db.execute("UPDATE jobs SET state='review' WHERE id=? AND state='answering'", (row["id"],))
@@ -824,7 +822,7 @@ def answer(db: sqlite3.Connection, number: int, text: str, checked: str, setting
         with db:
             db.execute("UPDATE jobs SET state='review' WHERE id=? AND state='answering'", (number,))
         raise JobError("not posted: " + fr.clean_text((done.stderr or "").strip(), 600).replace(str(Path.home()), "~"))
-    lost = f"its picture did not go out: {row['picture'].replace(str(Path.home()), '~')}" if done.returncode else ""
+    lost = f"{NOT_SENT}: {row['picture'].replace(str(Path.home()), '~')}" if done.returncode else ""
     with db:
         db.execute("UPDATE jobs SET why=? WHERE id=?", (lost, number))
         db.execute("UPDATE jobs SET post_id=? WHERE id=?", (posted[0] if posted else "", number))
@@ -1359,8 +1357,7 @@ def cmd_answer(args: argparse.Namespace, cfg: Any) -> None:
         sys.exit(f"work {args.number}: {error}")
     row = store.db.execute("SELECT * FROM jobs WHERE id=?", (args.number,)).fetchone()
     if row["state"] == "done":
-        Jobs(store, settings, None, fr.Herdr(), member=lambda account: False, bot_id="", tz=cfg.tz).end(
-            row, "done", row["why"], keep_picture=bool(row["why"]))
+        Jobs(store, settings, None, fr.Herdr(), member=lambda account: False, bot_id="", tz=cfg.tz).end(row, "done", row["why"])
 
 
 def cmd_tools(args: argparse.Namespace, cfg: Any, client: Any) -> None:
