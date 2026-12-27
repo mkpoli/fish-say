@@ -1,5 +1,6 @@
 import argparse
 import base64
+import http.client
 import json
 import re
 import sys
@@ -26,6 +27,10 @@ class Bot:
 
     def card_url(self, description):
         return f"https://ids.example.org/og/{description}.png"
+
+    def png_dimensions(self, data):
+        if not data.startswith(PNG) or len(data) < 9:
+            raise RuntimeError
 
     def card_filename(self, description):
         return f"{ord(description[1]):x}.png"
@@ -100,10 +105,28 @@ class Checked(unittest.TestCase):
         self.assertIn("no picture", self.held("⿰木木"))
 
     def test_a_card_cannot_show_another_style_or_the_python_version(self):
-        for body in ("engine的Python版修好⿰木木", "The engine: ⿰木木 in Woodblock is fixed", "組字：木版體的⿰木木"):
+        for body in ("Woodblock: ⿰木木 is fixed.", "engine: ⿰木木 in regular is fixed.", "engine：楷书「⿰木木」已修好。", "engine：楷書体の「⿰木木」を修正しました。",
+                     "engine: ⿰木木 파이썬版 수정.", "명조 ⿰木木 고쳤습니다", "engine的Python版修好⿰木木", "The engine: ⿰木木 in Woodblock is fixed", "組字：木版體的⿰木木"):
             with self.subTest(body=body):
                 self.assertIn("always in Sans", self.held(body))
         self.gate.check("The engine: ⿰木木 in Woodblock https://ids.mkpo.li/x")
+        for body in ("engine: ⿰木木 in sans-serif is fixed.", "engine: 수정해서 ⿰木木 표시가 좋아졌습니다.", "明朝的書裡寫作⿰木木", "這個字楷書寫作⿰木木",
+                     "A Python script found ⿰木木"):
+            with self.subTest(body=body):
+                self.assertIn("--cards-seen", self.held(body))
+
+    def test_a_broken_answer_holds_the_post(self):
+        self.picture = PNG
+        self.assertIn("no picture", self.held("⿰木木"))
+        whole = self.gate.get
+        for part in ("version", ".png"):
+            def get(address, part=part):
+                if address.endswith(part):
+                    raise http.client.IncompleteRead(b"")
+                return whole(address)
+            with self.subTest(part=part):
+                self.gate.get = get
+                self.held("⿰木木")
 
     def test_a_bot_that_cannot_be_read_holds_the_post(self):
         self.gate._bot = None

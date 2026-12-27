@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
+import http.client
 import importlib.util
 import json
 import re
@@ -19,8 +20,11 @@ from typing import Any
 
 MAX_CARD = 10 * 1024 * 1024
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
-_PYTHON_RE = re.compile(r"(?<![a-z])python(?![a-z])", re.IGNORECASE)
-_STYLE_RE = re.compile(r"木[版板][體体]?|[宋明楷][體体]|仿宋|手[寫写書书][體体]|筆寫|明朝|教科書体|목판|명조|해서|(?<![a-z])(?:woodblock|serif|fangsong|regular script|pen[- ]writing)(?![a-z])",
+_PYTHON_RE = re.compile(r"(?<![a-z])python(?![a-z])|파이썬|파이선", re.IGNORECASE)
+_STYLE_RE = re.compile(r"木[版板]|[宋明楷][體体書书]|楷[書书]|仿宋|手[寫写書书][體体]|筆寫|明朝体|教科書体|목판|명조|해서체|(?<![a-z])(?:woodblock|(?<!sans[ -])(?<!sans)serif"
+                       r"|fangsong|(?:in|the) regular(?! expression)|regular (?:script|style)|kaiti|songti|mincho|pen[- ]writing)(?![a-z])", re.IGNORECASE)
+# Words of a post that says a drawing was changed.
+_DRAWN_RE = re.compile(r"修[好復复正]|改[好進进善]|[畫画][出得法]|直[しりっ]|描[くきけ]|고[쳤쳐치]|수정|그[려리]|(?<![a-z])(?:fix(?:ed|es)?|draws?|drawn|repaired|corrected|improved)(?![a-z])",
                        re.IGNORECASE)
 
 
@@ -95,8 +99,8 @@ class Gate:
         about = bool(self.settings.about.search(body))
         if not wanted and not about:
             return
-        if wanted and about:
-            other = _PYTHON_RE.search(body) or _STYLE_RE.search(body)
+        if wanted:
+            other = (_PYTHON_RE.search(body) if about else None) or (_STYLE_RE.search(body) if about or _DRAWN_RE.search(body) else None)
             if other:
                 raise CardError(f"the IDS bot will draw {' '.join(wanted)}, always in Sans and with the website's engine, so its card cannot show "
                                 f"what this post says about {other[0]!r}. Leave the description out, or add your own picture and the "
@@ -131,7 +135,7 @@ class Gate:
                 commit = str(json.loads(self.get(address)[0])["han_compose"])
                 if not _COMMIT_RE.fullmatch(commit):
                     raise ValueError
-            except (OSError, ValueError, KeyError, TypeError) as error:
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as error:
                 raise CardError(f"{name} does not say which engine it draws with ({type(error).__name__}); try again when it does") from None
             if commit != newest:
                 behind.append(f"{name} draws with {commit[:8]}, the newest is {newest[:8]}")
@@ -145,10 +149,12 @@ class Gate:
         for description in wanted:
             try:
                 data, headers = self.get(bot.card_url(description))
-            except (OSError, ValueError) as error:
+            except (OSError, http.client.HTTPException, ValueError) as error:
                 raise CardError(f"the card of {description} could not be fetched ({type(error).__name__}); the bot would post none or an old one") from None
-            if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise CardError(f"the card of {description} is no picture")
+            try:
+                bot.png_dimensions(data)
+            except Exception:  # The bot's own error: it would post a link in place of the picture.
+                raise CardError(f"the card of {description} is no picture") from None
             drawn = str(headers.get("x-han-compose") or "")
             if drawn not in commits:
                 raise CardError(f"the card of {description} was drawn with {drawn[:8] or 'an unknown engine'}, older than the site; try again later")
