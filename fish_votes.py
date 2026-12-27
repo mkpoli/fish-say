@@ -137,7 +137,7 @@ _CHANGE = re.compile(r"但|不過|不过|只是|如果|除非|改|換|换|先|�
 _SPLIT = re.compile(r"[\s,，.。、!！~～…;；:：()（）\-—]+")
 _ASKING = re.compile(r"[?]|[嗎吗]|ですか|까요")
 # A pull request named in a message: `#464`, `site#464`, `owner/site#464` or its address.
-_NAMED = re.compile(r"(?:https?://)?github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)(?:/[\w/-]*)?"
+_NAMED = re.compile(r"(?<![\w./-])(?:https?://)?github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)(?:/[\w/-]*)?"
                     r"|(?<![\w./#-])((?:[\w.-]+/)?[\w.-]*)#(\d{1,9})(?![\w#])", re.ASCII | re.IGNORECASE)
 _LISTED = re.compile(r"\0(?:[\s,、]*(?:和|跟|與|与|及|and|&|\+|と|과|와)?[\s,、]*\0)*\s*(?:也|都)*")
 _PARTICLES = re.compile(r"(?<=.)[啦吧呀啊的哦喔噢呢了哈嗯]+$")
@@ -636,6 +636,12 @@ class Votes:
         if not asks or value == "talk" or (skip and value == "unclear"):
             return ""
         known = {row[0] for row in self.db.execute("SELECT ask FROM votes WHERE event_id=?", (event_id,))}
+        if skip and value == "no" and known:
+            # Kept as unclear by an older version that did not know the number.
+            with self.db:
+                self.db.executemany("UPDATE votes SET value='no', ts=? WHERE event_id=? AND ask=? AND account=? "
+                                    "AND value='unclear' AND removed=0",
+                                    [(self._moment(), event_id, ask["id"], sender) for ask in asks])
         asks = [ask for ask in asks if ask["id"] not in known]
         if not asks:
             return "vote"

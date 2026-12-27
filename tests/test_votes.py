@@ -207,6 +207,10 @@ class Reading(unittest.TestCase):
                 self.assertEqual(read(text)[1], "unclear")
         self.assertEqual(read("可以")[0], set())
         self.assertEqual(read("#464a5f可以")[0], set())
+        for text in ("okgithub.com/mkpoli/han-input/pull/464", "okhttps://github.com/mkpoli/han-input/pull/464",
+                     "ok.github.com/mkpoli/han-input/pull/464"):
+            with self.subTest(text):
+                self.assertEqual(read(text)[0], set())
         for text in ("if#8 yes, #464 yes", "other#8可以，#464可以", "https://github.com/other/site/pull/8 可以 #464可以"):
             with self.subTest(text):
                 self.assertEqual(read(text)[0], {("", 464)})
@@ -574,6 +578,13 @@ class Hearing(Base):
         self.votes.catch_up(lambda *_: "x")
         self.assertEqual([(len(self.votes.votes(ask)), self.votes.standing(ask)[MEMBER][0]) for ask in (self.q, other)],
                          [(1, "no"), (1, "no")])
+
+    def test_an_objection_once_kept_as_unclear_is_read_again(self):
+        self.now += MINUTE
+        self.votes._record([self.votes.ask(self.q)], "$a", MEMBER, "x", "unclear", "#7 不", True)
+        self.client.earlier = [message("$a", "#7 不", to="$q")]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
 
     def test_an_old_edit_that_cannot_be_checked_is_waited_for(self):
         self.now += MINUTE
