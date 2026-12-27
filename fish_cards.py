@@ -24,7 +24,7 @@ _PYTHON_RE = re.compile(r"(?<![a-z])python(?![a-z])|파이썬|파이선", re.IGN
 _STYLE_RE = re.compile(r"木[版板]|[宋明楷][體体書书]|楷[書书]|仿宋|手[寫写書书][體体]|筆寫|明朝体|教科書体|목판|명조|해서체|(?<![a-z])(?:woodblock|(?<!sans[ -])(?<!sans)serif"
                        r"|fangsong|(?:in|the) regular(?! expression)|regular (?:script|style)|kaiti|songti|mincho|pen[- ]writing)(?![a-z])", re.IGNORECASE)
 # Words of a post that says a drawing was changed.
-_DRAWN_RE = re.compile(r"修[好復复正]|改[好進进善]|[畫画][出得法]|直[しりっ]|描[くきけ]|고[쳤쳐치]|수정|그[려리]|(?<![a-z])(?:fix(?:ed|es)?|draws?|drawn|repaired|corrected|improved)(?![a-z])",
+_DRAWN_RE = re.compile(r"修[好復复正]|改[好進进善]|[畫画][出得法]|直[しりっ]|描[くきけ]|고[쳤쳐치]|수정|그[려린릴립렸]|그리(?!고)|(?<![a-z])(?:fix(?:ed|es)?|draws?|drawn|repaired|corrected|improved)(?![a-z])",
                        re.IGNORECASE)
 
 
@@ -105,9 +105,15 @@ class Gate:
                 raise CardError(f"the IDS bot will draw {' '.join(wanted)}, always in Sans and with the website's engine, so its card cannot show "
                                 f"what this post says about {other[0]!r}. Leave the description out, or add your own picture and the "
                                 "https://ids.mkpo.li/ link of the description: then the bot stays silent")
-        commits = self._versions()
+        # A post on the engine is untrue while a site is behind. One that only names a character is not: its sender looks at the cards.
+        try:
+            commits, doubt = self._versions(), ""
+        except CardError as error:
+            if about:
+                raise
+            commits, doubt = set(), str(error)
         if wanted:
-            self._cards(bot, wanted, commits, seen)
+            self._cards(bot, wanted, commits, seen, doubt)
 
     def _newest(self) -> str:
         """The commit of the newest engine package. It moves only when a file of the package changes."""
@@ -143,7 +149,7 @@ class Gate:
             raise CardError("an engine is out of date: " + "; ".join(behind) + ". Update and deploy it first, then post")
         return {newest}
 
-    def _cards(self, bot: Any, wanted: list[str], commits: set[str], seen: str) -> None:
+    def _cards(self, bot: Any, wanted: list[str], commits: set[str], seen: str, doubt: str) -> None:
         self.settings.folder.mkdir(parents=True, exist_ok=True)
         lines, whole = [], hashlib.sha256()
         for description in wanted:
@@ -156,7 +162,7 @@ class Gate:
             except Exception:  # The bot's own error: it would post a link in place of the picture.
                 raise CardError(f"the card of {description} is no picture") from None
             drawn = str(headers.get("x-han-compose") or "")
-            if drawn and drawn not in commits:
+            if drawn and commits and drawn not in commits:
                 raise CardError(f"the card of {description} was drawn with {drawn[:8]}, older than the site; try again later")
             place = self.settings.folder / bot.card_filename(description)
             place.write_bytes(data)
@@ -165,6 +171,7 @@ class Gate:
             lines.append(f"  {description}  {place}" + ("" if drawn else "  (kept by the site, perhaps drawn with an older engine: look twice)"))
         mark = whole.hexdigest()[:10]
         if seen != mark:
-            raise CardError("the IDS bot will answer this post with these cards. Look at each picture:\n" + "\n".join(lines)
+            warning = f"\nTake care, the drawing can change soon: {doubt}." if doubt else ""
+            raise CardError("the IDS bot will answer this post with these cards. Look at each picture:\n" + "\n".join(lines) + warning
                             + f"\nIf they show what the post says, send it again with --cards-seen {mark}"
                             + (" (the cards have changed since you looked)" if seen else ""))
