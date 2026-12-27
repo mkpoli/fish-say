@@ -564,6 +564,17 @@ class Hearing(Base):
         self.votes.catch_up(lambda *_: "x")
         self.assertEqual([self.votes.standing(ask)[MEMBER][0] for ask in (self.q, other)], ["yes", "no"])
 
+    def test_an_objection_kept_for_one_question_still_reaches_the_other_it_names(self):
+        other = self.question("$q8", number=8)
+        self.now += MINUTE
+        both = message("$a", "#8不要", to="$q")
+        self.votes._record([self.votes.ask(self.q)], "$a", MEMBER, "x", "no", "#8不要", True)
+        self.client.earlier = [both]
+        self.votes.catch_up(lambda *_: "x")
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual([(len(self.votes.votes(ask)), self.votes.standing(ask)[MEMBER][0]) for ask in (self.q, other)],
+                         [(1, "no"), (1, "no")])
+
     def test_an_old_edit_that_cannot_be_checked_is_waited_for(self):
         self.now += MINUTE
         self.client.earlier = [message("$a", "#7可以"), edit("$a", "#7可以，但是字太小")]

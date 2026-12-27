@@ -635,8 +635,10 @@ class Votes:
         asks = [ask for ask in asks if ts >= ask["asked"] and not (skip and skip(ask, value))]
         if not asks or value == "talk" or (skip and value == "unclear"):
             return ""
-        if self.db.execute("SELECT 1 FROM votes WHERE event_id=?", (event_id,)).fetchone():
-            return "" if skip else "vote"
+        known = {row[0] for row in self.db.execute("SELECT ask FROM votes WHERE event_id=?", (event_id,))}
+        asks = [ask for ask in asks if ask["id"] not in known]
+        if not asks:
+            return "vote"
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
         if not self._human(sender, name):
             return ""
