@@ -357,6 +357,8 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(said("麻煩哪位老師登入後手動取消標記。 ✴️"), ["agent-gave-up"])
         self.assertEqual(said("這個字是「甲」嗎？ ✴️"), ["agent-question"])
         self.assertEqual(said("四十卷已經上線。 ✴️"), [])
+        self.assertEqual(said("抱歉，這件拖了兩天：您分享的這篇文章，當時程式打不開就擱下了。現在專門安排去讀，讀完在這裡告訴您。 ✴️"), [])
+        self.assertEqual(said("當時沒看到。現在程式打不開這一頁。 ✴️"), ["agent-gave-up"])
 
     def test_quotes_edits_and_ignored_senders_do_not_count(self):
         self.assertEqual(said("> 頁面打不開了\n\n好的", "@member:example.org"), [])

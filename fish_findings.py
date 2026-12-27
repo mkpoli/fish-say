@@ -256,6 +256,8 @@ _AGENT_GAVE_UP_RE = re.compile(
     r"|(?:我們|我们|我這邊|我这边|程式|程序)[^。！？\n]{0,10}(?:[改讀读打寫写]不(?:了|到|開|开)|無法|无法|沒辦法|没办法)"
     r"|\b(?:we|I|the publisher) (?:can(?:'|’)?t|cannot|(?:am|are|is) unable)\b"
     r"|\b(?:please|could (?:a|any|some)\w*)\b[^.!?\n]{0,80}\b(?:log in|sign in|by hand|clear the flag)\b", re.IGNORECASE)
+# What did not work back then is told in an apology, by an agent that has the work now.
+_BACK_THEN_RE = re.compile(r"(?:[當当]時|[當当]时|那[時时])[^，。！？\n]*")
 
 
 # What asks for something, in the words members use. It finds about half; the rest needs a reader.
@@ -383,7 +385,7 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
             if _QUESTION_RE.search(re.sub(r"https?://\S+", " ", body)):
                 # Whether our own data or a second model had the answer takes reading, so these are one entry.
                 hits.append(Hit("agent-question", "Agents ask members questions; check that they tried to answer them first", repo, **place))
-            if _AGENT_GAVE_UP_RE.search(body):
+            if _AGENT_GAVE_UP_RE.search(_BACK_THEN_RE.sub("", body)):
                 key = hashlib.sha256(str(row["event_id"]).encode()).hexdigest()[:8]
                 hits.append(Hit(f"agent-gave-up:{key}", "An agent hands work to members or says it cannot do it", repo, **place))
             continue
