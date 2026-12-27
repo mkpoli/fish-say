@@ -16,6 +16,8 @@ blocked_paths = []
 
 # Accounts that belong to one person and count as one vote.
 people = []
+# More names members call the bot by, besides bot_names in config.toml.
+names = []
 
 # Yes votes needed, from members first seen in the rooms active_days ago. Any open objection holds the merge.
 yes_needed = 1

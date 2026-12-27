@@ -930,11 +930,14 @@ class Listener:
         self.store.recover()
         failures = 0
         pruned = 0.0
+        caught_up = False
         while True:
             try:
                 self.cycle(0 if once else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
                 if self.votes:
+                    if not caught_up:
+                        caught_up = self.votes.catch_up(self._name)
                     # Only after a sync that succeeded, so a late objection has been read.
                     self.votes.tick()
             except (ListenError, sqlite3.OperationalError) as error:
