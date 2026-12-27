@@ -542,6 +542,8 @@ class Votes:
         if relates.get("rel_type") == "m.replace":
             heard = self._edited(sender, str(relates.get("event_id") or ""), content, event.get("origin_server_ts"))
             if not heard:
+                heard = self._hear_named(room_id, self._as_edited(room_id, event), name_of)
+            if not heard:
                 self._hold(room_id, event, name_of, relates.get("event_id"))
             return heard
         reply = relates.get("m.in_reply_to")
@@ -625,7 +627,8 @@ class Votes:
         two, sets a condition or asks is `unclear` and is asked about once; other words about them are talk.
         With `skip`, the message is an old one, and only a plain answer is taken from it."""
         content, sender, event_id, ts = event["content"], event["sender"], event["event_id"], event.get("origin_server_ts")
-        if (event.get("type") != "m.room.message" or content.get("msgtype") != "m.text" or not isinstance(ts, int)
+        if (event.get("type") != "m.room.message" or not fr.EVENT_ID_RE.fullmatch(event_id)
+                or content.get("msgtype") != "m.text" or not isinstance(ts, int)
                 or not isinstance(content.get("body"), str) or room_id not in self._rooms()):
             return ""
         asks, value = self._named(content["body"])
@@ -642,6 +645,19 @@ class Votes:
             return "vote"
         self._clarify([ask for ask in asks if ask["state"] == "open"], room_id, event_id, sender)
         return "unclear"
+
+    def _as_edited(self, room_id: str, event: dict[str, Any]) -> dict[str, Any]:
+        """An edit as the message it leaves in the room, for one that counted for nothing before. Empty when the
+        message is somebody else's: such an edit is no edit, and would stand in the way of the writer's own."""
+        content, target = event["content"], str(event["content"]["m.relates_to"].get("event_id") or "")
+        fresh = content.get("m.new_content")
+        fresh = {key: value for key, value in fresh.items() if key != "m.relates_to"} if isinstance(fresh, dict) else {}
+        if fresh and self._named(str(fresh.get("body") or ""))[0]:
+            with contextlib.suppress(NotYet):
+                original = self._read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/event/"
+                                      + urllib.parse.quote(target, safe=""))
+                fresh = fresh if original.get("sender") == event["sender"] else {}
+        return {**event, "event_id": target, "content": fresh}
 
     def catch_up(self, name_of: Callable[[str, str, Any], str]) -> bool:
         """Hear messages that name an open question and were written before this program listened for them. They
@@ -660,14 +676,8 @@ class Votes:
         waiting = self.asks("open", "approved", "coordinator")
         if not waiting:
             return
-        # When each person last answered: any answer outdates an earlier yes, but unclear words leave an earlier no.
-        answered: dict[tuple[int, str, str], int] = {}
-        for ask in waiting:
-            for vote in self.votes(ask["id"]):
-                for value in ("yes",) if vote["value"] == "unclear" else ("yes", "no"):
-                    answered[ask["id"], self.settings.person(vote["account"]), value] = vote["ts"]
         since = min(ask["asked"] for ask in waiting)
-        wanted = urllib.parse.quote(json.dumps({"types": ["m.room.message"]}), safe="")
+        wanted = urllib.parse.quote(json.dumps({"types": ["m.room.message", "m.reaction"]}), safe="")
         events: list[tuple[int, str, dict[str, Any]]] = []
         for room_id in sorted(self._rooms()):
             start = ""
@@ -683,6 +693,21 @@ class Votes:
             else:
                 self.gap(room_id)
                 return
+        # When a message was written, or last edited: it may have been heard much later.
+        written: dict[str, int] = {}
+        for ts, _, event in events:
+            with contextlib.suppress(KeyError, TypeError, AttributeError):
+                relates = event["content"].get("m.relates_to") or {}
+                target = relates["event_id"] if relates.get("rel_type") == "m.replace" else event["event_id"]
+                written[target] = max(ts, written.get(target, 0))
+        # When each person last answered: any answer outdates an earlier yes, but unclear words leave an earlier no.
+        answered: dict[tuple[int, str, str], int] = {}
+        for ask in waiting:
+            for vote in self.votes(ask["id"]):
+                said = written.get(vote["event_id"], vote["ts"])
+                for value in ("yes",) if vote["value"] == "unclear" else ("yes", "no"):
+                    key = (ask["id"], self.settings.person(vote["account"]), value)
+                    answered[key] = max(said, answered.get(key, 0))
         heard: set[str] = set()
         # Newest first within a room, so turned round before the rooms are put in order of time.
         for _, room_id, event in sorted(reversed(events), key=lambda entry: entry[0]):
@@ -692,10 +717,11 @@ class Votes:
                 if relates.get("rel_type") == "m.replace":
                     if relates.get("event_id") in heard:
                         self._edited(event["sender"], relates["event_id"], event["content"], event["origin_server_ts"])
-                elif fr.EVENT_ID_RE.fullmatch(event["event_id"]) and self._hear_named(
-                        room_id, event, name_of,
-                        lambda ask, value, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
-                        ts <= answered.get((ask["id"], who, value), 0)):
+                        continue
+                    event = self._as_edited(room_id, event)
+                if self._hear_named(room_id, event, name_of,
+                                    lambda ask, value, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
+                                    ts <= answered.get((ask["id"], who, value), 0)):
                     heard.add(event["event_id"])
 
     def _hold(self, room_id: str, event: dict[str, Any], name_of: Callable[..., str], *about: Any) -> None:

@@ -33,6 +33,7 @@ class VoteClient(FakeClient):
         self.first = {}
         self.earlier = []
         self.endless = False
+        self.wrote = {}
         self.down = False
 
     def request(self, method, path, *, data=None, content_type=None, timeout=20.0):
@@ -45,6 +46,9 @@ class VoteClient(FakeClient):
             who = json.loads(plain.split("filter=", 1)[1].split("&from=")[0])["senders"][0]
             ts = self.first.get(who, fr.now_ms() - 90 * fv.DAY)
             return 200, json.dumps({"chunk": [{"sender": who, "origin_server_ts": ts}]}).encode()
+        if method == "GET" and "/event/" in plain:
+            wrote = {**self.wrote, **{event["event_id"]: event["sender"] for event in self.earlier}}
+            return 200, json.dumps({"sender": wrote.get(plain.rsplit("/", 1)[1])}).encode()
         if method == "GET" and "/messages?dir=b" in plain and self.down:
             raise TimeoutError
         if method == "GET" and "/messages?dir=b" in plain:
@@ -133,6 +137,7 @@ class Base(unittest.TestCase):
         for event in events:
             self.now += 1000
             event["origin_server_ts"] = self.now
+            self.client.wrote.setdefault(event["event_id"], event["sender"])
             self.listener.handle(ROOM, event)
 
     def tick(self, minutes=0):
@@ -471,6 +476,46 @@ class Hearing(Base):
             self.assertEqual(self.store.setting("voting"), "1")
             self.listener.cycle(0)
         self.assertEqual(self.store.setting("voting"), "1")
+
+    def test_an_edit_can_turn_talk_into_an_answer(self):
+        self.hear(message("$a", "#7我晚點看"), edit("$a", "#7不要"))
+        self.assertEqual(self.verdict(), "no")
+        self.hear(edit("$a", "#7可以"), message("$b", "看看"), edit("$b", "可以", sender=SECOND))
+        self.assertEqual({who: entry[0] for who, entry in self.votes.standing(self.q).items()}, {MEMBER: "yes"})
+
+    def test_an_edit_of_somebody_elses_message_is_nothing(self):
+        self.hear(message("$a", "#7我晚點看"), edit("$a", "#7可以", sender=SECOND))
+        self.assertEqual(self.votes.votes(self.q), [])
+        self.hear(edit("$a", "#7不要"))
+        self.assertEqual({who: entry[0] for who, entry in self.votes.standing(self.q).items()}, {MEMBER: "no"})
+
+    def test_an_earlier_yes_edited_to_a_no_counts_after_unclear_words(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7可以"), edit("$a", "#7不要")]
+        self.hear(message("$b", "這是什麼", to="$q"))
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_the_order_is_that_of_writing_when_an_answer_was_heard_late(self):
+        self.now += MINUTE
+        late, objection = message("$a", "可以", to="$q"), message("$b", "#7不要")
+        objection["origin_server_ts"] += MINUTE
+        self.now += 3 * MINUTE
+        self.listener.handle(ROOM, late)
+        self.client.earlier = [late, objection]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_an_older_yes_does_not_undo_a_no_edited_since(self):
+        self.now += MINUTE
+        no, yes = message("$a", "不要", to="$q"), message("$b", "#7可以")
+        yes["origin_server_ts"] += MINUTE
+        again = edit("$a", "不要！")
+        again["origin_server_ts"] += 2 * MINUTE
+        self.listener.handle(ROOM, no)
+        self.client.earlier = [no, yes, again]
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
 
     def test_answers_heard_in_one_moment_keep_their_order(self):
         self.now += MINUTE
