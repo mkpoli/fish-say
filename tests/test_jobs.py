@@ -1,6 +1,7 @@
 import datetime
 import base64
 import codecs
+import dataclasses
 import io
 import json
 import subprocess
@@ -27,7 +28,7 @@ class Work(Base):
         super().setUp()
         self.place = tempfile.TemporaryDirectory()
         self.addCleanup(self.place.cleanup)
-        self.said, self.spawned, self.closed, self.members = {}, [], [], {MEMBER}
+        self.said, self.spawned, self.closed, self.members, self.moved = {}, [], [], {MEMBER}, {}
         plain = self.client.request
 
         def request(method, path, **more):
@@ -65,7 +66,7 @@ class Work(Base):
 
     def got(self, url, limit, hosts, only):
         self.fetched = url, only
-        return b"<p>hi <a href='/next?page=2#x'>next</a>", "text/html"
+        return b"<p>hi <a href='/next?page=2#x'>next</a>", "text/html", self.moved.get(url, url)
 
     def row(self, number=1):
         return self.store.db.execute("SELECT * FROM jobs WHERE id=?", (number,)).fetchone()
@@ -284,6 +285,62 @@ class Running(Work):
         with self.assertRaises(fj.JobError):
             fj.call(self.tools, "fetch", {"url": "https://books.example/scan.pdf?x=1"})
 
+    def test_links_of_a_moved_page_and_of_answers_to_results_are_known(self):
+        self.hear(message("$m", "https://old.example/start", to="$w"))
+        self.moved["https://old.example/start"] = "https://new.example/book/"
+        fj.call(self.tools, "fetch", {"url": "https://old.example/start"})
+        fj.call(self.tools, "fetch", {"url": "https://new.example/next?page=2"})
+        with self.assertRaises(fj.JobError):
+            fj.call(self.tools, "fetch", {"url": "https://old.example/next?page=2"})
+        fj.call(self.tools, "post", {"text": "first result"})
+        self.store.add_post("$result", ROOM, "中文", fr.Origin("w1:p7", JOB, "job"), "", "first result", True)
+        self.hear(message("$n", "see http://[2606:4700:4700::1111]/x", to="$result"))
+        fj.call(self.tools, "fetch", {"url": "http://[2606:4700:4700::1111]/x"})
+        self.assertEqual(self.fetched[0], "http://[2606:4700:4700::1111]/x")
+
+    def test_failed_drawings_use_up_the_allowance(self):
+        (self.settings.folder / "1" / "files" / "a.png").write_bytes(b"x")
+        drawn = []
+        self.tools.run = lambda command, **more: drawn.append(1) or subprocess.CompletedProcess(command, 1, b"", b"")
+        for _ in range(fj.MAX_TRIED_PER_HOUR + 3):
+            with self.assertRaises(fj.JobError):
+                fj.call(self.tools, "post", {"text": "x", "picture": "files/a.png"})
+        self.assertEqual(len(drawn), fj.MAX_TRIED_PER_HOUR)
+
+    def test_a_post_under_way_counts_and_a_lost_one_is_cleaned(self):
+        picture = self.settings.folder / "lost.png"
+        picture.write_bytes(b"x")
+        for _ in range(fj.MAX_POSTS_PER_HOUR - 1):
+            fj.call(self.tools, "post", {"text": "x"})
+        with self.store.db:
+            self.store.db.execute("INSERT INTO job_posts(job,ts,text,picture,state) VALUES(1,?,'x',?,'sending')", (fr.now_ms(), str(picture)))
+        with self.assertRaisesRegex(fj.JobError, "enough"):
+            fj.call(self.tools, "post", {"text": "x"})
+        with self.store.db:
+            self.store.db.execute("UPDATE job_posts SET ts=ts-600000 WHERE state='sending'")
+        self.jobs.tick()
+        self.assertFalse(picture.exists())
+
+    def test_nothing_is_posted_for_a_request_taken_back(self):
+        with self.store.db:
+            self.store.db.execute("INSERT INTO job_posts(job,ts,text,state) VALUES(1,?,'x','sending')", (fr.now_ms(),))
+        old = self.row()
+        self.jobs.end(old, "stopped", "gone")
+        with self.assertRaisesRegex(fj.JobError, "ended"):
+            fj.deliver(self.store.db, old, self.store.db.execute("SELECT * FROM job_posts").fetchone(), self.settings, self.ran)
+        self.assertEqual(self.runs, [])
+
+    def test_a_deletion_is_remembered_over_a_restart(self):
+        self.said["$w"]["content"] = {}
+        self.jobs.removed(ROOM, "$w")
+        kept, self.client.request = self.client.request, mock.Mock(side_effect=TimeoutError)
+        self.jobs.tick()
+        self.assertEqual(self.row()["state"], "running")
+        self.client.request = kept
+        self.configure()
+        self.jobs.tick()
+        self.assertEqual(self.row()["state"], "stopped")
+
     def test_what_must_not_leave_is_held_back(self):
         for text in (f"see {Path.home()}/.ssh/id", "write to someone@example.com", "ghp_abcdefghijklmnopqrstu", "-----BEGIN OPENSSH PRIVATE KEY-----"):
             for name in ("post", "finish", "progress"):
@@ -485,6 +542,7 @@ class Opening(Work):
                     fj.start(self.store, self.settings, number, self.herdr, run)
                 self.assertIn(("tab", "close", "w1:t7"), self.closed)
                 self.assertEqual((self.herdr.typed, self.row(number)["state"]), ([], "stopped"))
+                self.assertFalse((self.settings.folder / f"{number}.mcp.json").exists())
 
     def test_the_project_is_found_by_issue_then_by_words(self):
         row = {"issue": "https://github.com/a/atlas/issues/1", "want": "score", "body": ""}
@@ -509,6 +567,9 @@ class Fetching(unittest.TestCase):
         for url in ("https://books.example.org/1", "http://img.BOOKS.example.org./a.jpg", "http://books。example.org/page", "http://ｂooks.example．org/"):
             with self.subTest(url=url), self.assertRaisesRegex(fj.JobError, "open copy"):
                 fj.download(url, 10, settings.closed_hosts, connect=mock.Mock(side_effect=AssertionError))
+        settings = fj.Settings.load({"enabled": True, "workspace": "w1", "projects": {"a": {"path": "/x"}}, "closed_hosts": ["Bücher.example"]})
+        self.assertTrue(fj.under("bücher.example", settings.closed_hosts) and fj.under("img.xn--bcher-kva.example", settings.closed_hosts))
+        settings = dataclasses.replace(settings, closed_hosts=("books.example.org",))
         self.assertFalse(fj.under("mybooks.example.org", settings.closed_hosts))
         sock = mock.Mock()
         sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 302 Found\r\nLocation: https://books.example.org/2\r\nContent-Length: 0\r\n\r\n")
