@@ -54,6 +54,8 @@ DEFAULT_CONFIG_PATH = Path.home() / ".config" / "fish-say" / "config.toml"
 DEFAULT_USER_AGENT = "fish-say/0.1"
 DEFAULT_MAX_LENGTH = 1800
 ANSWER_PAGES = 5
+# Set by the chat bot on a line that only holds the place of somebody else's answer.
+PLACEHOLDER_KEY = "io.github.mkpoli.fish_bot.placeholder"
 
 _URL_RE = re.compile(r"https?://\S+")
 _QUOTED_CHAR_RE = re.compile(r"[「『\"'`].?[」』\"'`]")
@@ -934,7 +936,7 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
 
 def bot_answer(client: MatrixClient, rid: str, event_id: str, own: str) -> tuple[str, str] | None:
     """The newest reply of the chat bot itself to a message, as its event ID and text. Posts of the tabs carry a mark and
-    do not count. The post goes out when the room cannot be read."""
+    do not count, nor does a line that only says a tab will answer. The post goes out when the room cannot be read."""
     newest = None
     if not own:
         return newest
@@ -952,7 +954,7 @@ def bot_answer(client: MatrixClient, rid: str, event_id: str, own: str) -> tuple
                 content = event.get("content") or {}
                 relates = content.get("m.relates_to")
                 above = relates.get("m.in_reply_to") if isinstance(relates, dict) else None
-                if (event.get("type") == "m.room.message" and event.get("sender") == own and content.get(fish_replies.RELAY_KEY) is not True
+                if (event.get("type") == "m.room.message" and event.get("sender") == own and not any(content.get(mark) is True for mark in (fish_replies.RELAY_KEY, PLACEHOLDER_KEY))
                         and isinstance(above, dict) and above.get("event_id") == event_id and "m.new_content" not in content):
                     newest = (str(event.get("event_id") or ""), str(content.get("body") or "")[:300])
             token = page.get("end")

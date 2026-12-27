@@ -66,7 +66,7 @@ class BotAnswerTests(unittest.TestCase):
         self.assertIn("$two", told)
 
     def test_other_posts_do_not_hold_it(self) -> None:
-        others = [said("$1", "a post of a tab", **{fish_replies.RELAY_KEY: True}), said("$2", "somebody else", sender="@a:example.org"),
+        others = [said("$1", "a post of a tab", **{fish_replies.RELAY_KEY: True}), said("$6", "等負責的夥伴答覆您", **{fish_say.PLACEHOLDER_KEY: True}), said("$2", "somebody else", sender="@a:example.org"),
                   said("$3", "another question", to="$other"), said("$4", "* edited", **{"m.new_content": {"body": "edited"}}),
                   {"type": "m.room.message", "event_id": "$5", "sender": OWN, "content": {"body": "no reply"}}]
         _, sent = self.send(others, "--reply-to", "$ask", "x")
