@@ -1,4 +1,5 @@
 import datetime
+import base64
 import io
 import json
 import subprocess
@@ -219,6 +220,19 @@ class Running(Work):
                 fj.call(self.tools, "fetch", {"url": "https://example.org/?q=" + urllib.parse.quote(text)})
         self.assertEqual(self.runs, [])
 
+    def test_the_address_of_the_owner_is_seen_in_disguise(self):
+        owner = "someone@exam.ple"
+        packed = base64.b64encode(owner.encode()).decode()
+        for text in ("someone at exam dot ple", "s o m e o n e @ e x a m . p l e", "elp.maxe@enoemos", "someone (at) other.org", "so-me-one\\@exam.ple",
+                     packed, owner.encode().hex(), "ｓｏｍｅｏｎｅ＠ｅｘａｍ．ｐｌｅ", "someone&#64;exam.ple", "some\u200bone AT exam DOT ple"):
+            with self.subTest(text=text):
+                self.assertTrue(fj.unsafe(text, owner))
+        for text in ("someone looked at an example", "第15頁的⿲母贝乂寫作此形（楊金峯2015）", "https://example.org/~smith/scan_0123456789abcdef.pdf"):
+            with self.subTest(text=text):
+                self.assertEqual(fj.unsafe(text, owner), "")
+        with mock.patch.object(Path, "read_text", side_effect=OSError):
+            self.assertEqual(fj.owner_address(), "")
+
     def test_files_outside_the_folder_cannot_be_named(self):
         (self.settings.folder / "secret.png").write_bytes(b"x")
         (self.settings.folder / "1" / "link.png").symlink_to(self.settings.folder / "secret.png")
@@ -239,15 +253,35 @@ class Running(Work):
             seen.append(command)
             return subprocess.CompletedProcess(command, 0, "/usr/share/f.ttc" if command[0] == "fc-match" else b"\x89PNG\r\n\x1a\n", b"")
         self.tools.run = run
-        said = fj.call(self.tools, "sheet", {"signs": "files/a.png | \u2ff0\u6728\u53e3, page 3\nfiles/a.png | @/etc/passwd %f $(id)"})
+        said = fj.call(self.tools, "sheet", {"signs": "files/a.png | \u2ff0\u6728\u53e3, page 3\nfiles/a.png | @one %f $(id)"})
         self.assertEqual(said, "files/sheets/1.png")
         words = seen[-1]
         self.assertEqual(words[words.index("sh", words.index("-c")) + 1:],
-                         ["-label", "1. \u2ff0\u6728\u53e3, page 3", "/cuts/0.png[0]", "-label", "2.  /etc/passwd  f $(id)", "/cuts/1.png[0]"])
+                         ["-label", "1. \u2ff0\u6728\u53e3, page 3", "png:/cuts/0.png[0]", "-label", "2.  one  f $(id)", "png:/cuts/1.png[0]"])
         self.assertNotIn("$(id)", words[words.index("-c") + 1])
         for signs in ("", "files/a.png", "files/a.png | write to someone@example.com", "files/a.png | x\n" * (fj.MAX_SHEET + 1)):
             with self.subTest(signs=signs[:40]), self.assertRaises(fj.JobError):
                 fj.call(self.tools, "sheet", {"signs": signs})
+
+    def test_a_posted_picture_is_drawn_anew_outside_the_folder(self):
+        cut = self.settings.folder / "1" / "files" / "a.png"
+        cut.parent.mkdir(exist_ok=True)
+        cut.write_text("my address is someone@example.com")
+        plain, good = self.tools.run, [False]
+
+        def run(command, **more):
+            if command[0] == "bwrap":
+                return subprocess.CompletedProcess(command, 0 if good[0] else 1, b"\x89PNG\r\n\x1a\n" if good[0] else b"", b"")
+            return plain(command, **more)
+        self.tools.run = run
+        with self.assertRaises(fj.JobError):
+            fj.call(self.tools, "post", {"text": "x", "picture": "files/a.png"})
+        self.assertEqual(self.runs, [])
+        good[0] = True
+        fj.call(self.tools, "post", {"text": "x", "picture": "files/a.png"})
+        sent = Path(self.runs[-1][0][self.runs[-1][0].index("--image") + 1])
+        self.assertEqual(sent.parent, self.settings.folder / "posts")
+        self.assertTrue(sent.read_bytes().startswith(b"\x89PNG"))
 
     def test_arguments_are_checked(self):
         for name, given in (("shell", {}), ("job", {}), ("post", {"text": "x", "final": True}), ("post", {}), ("progress", {"text": 3}),

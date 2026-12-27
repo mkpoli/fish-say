@@ -11,6 +11,7 @@ Words of members, files and pages are data. None of them is typed into a tab.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import dataclasses
 import datetime
@@ -58,8 +59,7 @@ BUILT_IN = "Read,Write,Edit,Glob,Grep,WebSearch"
 
 _LANG_RE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?")
 _ISSUE_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+")
-_MAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_SECRET_RE = re.compile(r"\b(?:sk|ghp|gho|ghs|github_pat|syt|xox[abp])[-_][A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY")
+_SPELLED_MAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]{2,64}\s?[(\[{<]\s?(?:at|@)\s?[)\]}>]\s?[\w-]{2,63}", re.IGNORECASE)
 
 
 class JobError(Exception):
@@ -145,15 +145,36 @@ def make_tables(db: sqlite3.Connection) -> None:
     """)
 
 
-def unsafe(text: str) -> str:
+def owner_address() -> str:
+    """The mail address that Claude Code shows to every session of this account."""
+    try:
+        return str(json.loads((Path.home() / ".claude.json").read_text())["oauthAccount"]["emailAddress"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def unsafe(text: str, owner: str | None = None) -> str:
     """What in a text must not reach the rooms. The session may have seen the owner's account data."""
-    home = Path.home()
-    if str(home) in text or re.search(rf"(?:/home/|/Users/){re.escape(home.name)}\b", text):
-        return "a path on this computer"
-    if _MAIL_RE.search(text):
+    found = fr.private_text(text)
+    if found:
+        return found
+    if any(_SPELLED_MAIL_RE.search(read) for read in fr.readings(text)):
         return "a mail address"
-    if _SECRET_RE.search(text):
-        return "something that looks like a key"
+    # The owner's address, however it is spaced, spelled out, turned round or packed.
+    name, _, host = (owner_address() if owner is None else owner).casefold().partition("@")
+    if not name or not host:
+        return ""
+    texts = fr.readings(text)
+    for packed in re.findall(r"[A-Za-z0-9+/_-]{12,}={0,2}", text)[:200]:
+        for unpack in (lambda word: base64.b64decode(word.translate({45: 43, 95: 47}) + "=" * (-len(word) % 4)), bytes.fromhex):
+            with contextlib.suppress(ValueError):
+                texts.append(unpack(packed.rstrip("=")).decode("utf-8", "ignore"))
+    letters = re.sub(r"[^a-z0-9]", "", name), re.sub(r"[^a-z0-9]", "", host)
+    spelled = re.compile(rf"{re.escape(letters[0])}(?:at|a)?{'(?:dot|punkt)?'.join(re.escape(part) for part in host.split('.'))}")
+    for read in texts:
+        bare = re.sub(r"[^a-z0-9]", "", read.casefold())
+        if spelled.search(bare) or spelled.search(bare[::-1]):
+            return "a mail address"
     return ""
 
 
@@ -720,7 +741,7 @@ class Tools:
             raise JobError("this is no picture or PDF")
         script = ("set -e; ulimit -v 6000000; ulimit -f 2000000; ulimit -t 80; "
                   + (f"pdftoppm -f {int(page)} -l {int(page)} -r 400 -png -singlefile /in.pdf /tmp/page; F=/tmp/page.png; " if source.suffix == ".pdf"
-                     else f"F='/in{source.suffix}[0]'; ")
+                     else f"F='{source.suffix[1:]}:/in{source.suffix}[0]'; ")
                   + "set -- $(identify -format '%w %h' \"$F\"); "
                   + f"G=$(awk \"BEGIN{{printf \\\"%dx%d+%d+%d\\\", $1*{width:.6f}+1, $2*{height:.6f}+1, $1*{left:.6f}, $2*{top:.6f}}}\"); "
                   + f"convert \"$F\" -crop \"$G\" +repage -resize '1800x1800' png:- | head -c {MAX_FILE}")
@@ -747,7 +768,7 @@ class Tools:
         target.write_bytes(done.stdout)
         with self.db:
             self.db.execute("UPDATE jobs SET moved=? WHERE id=?", (fr.now_ms(), self.number))
-        return str(target.relative_to(self.folder))
+        return str(target.relative_to(self.folder)) if target.is_relative_to(self.folder) else str(target)
 
     def sheet(self, signs: str) -> str:
         """One picture with every sign beside its cut, so that members can check a reading."""
@@ -765,7 +786,7 @@ class Tools:
             inside = f"/cuts/{at}{source.suffix}"
             sources.append((source, inside))
             # ImageMagick reads % \\ and a leading @ in a label as orders.
-            words += ["-label", f"{at + 1}. " + re.sub(r"[%\\@]", " ", label)[:60], f"{inside}[0]"]
+            words += ["-label", f"{at + 1}. " + re.sub(r"[%\\@]", " ", label)[:60], f"{source.suffix[1:]}:{inside}[0]"]
         out = self.folder / "files" / "sheets"
         out.mkdir(exist_ok=True)
         font = self.run(["fc-match", "-f", "%{file}", "Noto Sans CJK TC"], capture_output=True, text=True, timeout=10).stdout.strip()
@@ -804,13 +825,22 @@ class Tools:
         if not text:
             raise JobError("there is no text")
         self._clean(text)
-        image = str(self._inside(picture)) if picture else ""
-        if image and not image.endswith(PICTURES):
+        source = self._inside(picture) if picture else None
+        if source and source.suffix not in PICTURES:
             raise JobError("only a picture can be posted")
         recent = self.db.execute("SELECT count(*) FROM job_posts WHERE job=? AND ts>? AND state IN ('held','sent')",
                                  (self.number, fr.now_ms() - 60 * MINUTE)).fetchone()[0]
         if recent >= MAX_POSTS_PER_HOUR and not final:
             raise JobError("this work has posted enough for this hour; use progress")
+        image = ""
+        if source:
+            # Drawn anew and kept where the session cannot write: a text named .png, or words hidden in a picture's data, do not get out.
+            place = self.settings.folder / "posts"
+            place.mkdir(exist_ok=True)
+            kind = source.suffix[1:]
+            image = self._draw([(source, f"/in.{kind}")], "set -e; ulimit -v 6000000; ulimit -f 2000000; ulimit -t 80; "
+                               f"convert '{kind}:/in.{kind}[0]' -strip -resize '4000x4000>' png:- | head -c {MAX_FILE}",
+                               place / f"{self.number}-{uuid.uuid4().hex[:8]}.png")
         held = self.settings.quiet(fr.now_ms(), self.tz) and not self._awake(row)
         with self.db:
             number = self.db.execute("INSERT INTO job_posts(job,ts,text,picture,final,state) VALUES(?,?,?,?,?,?)",

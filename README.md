@@ -72,6 +72,7 @@ fish-say listen --dry-run   # one pass over the rooms that sends, types and save
 - **Untrusted text:** the notice never contains chat text or member names. The inbox quotes them, without control characters or account IDs of the usual bridges (QQ, Discord, Telegram, IRC, WeCom, WeChat, Signal, WhatsApp, Slack).
 - **Sharing the account with a chat bot:** with `receipts = true`, posts carry `io.github.mkpoli.fish_say.relay`, and a direct reply that is taken gets a 📨 reaction carrying `io.github.mkpoli.fish_say.receipt`. The bot should wait 15 seconds for that reaction before answering such a reply, and stay out when it comes.
 - **Handover from the chat bot:** for a message that is no reply to a post but goes on with it, the bot sends an event `io.github.mkpoli.fish_say.handover` holding `event_id` (the message) and `post_id`. Only the bot account's own event counts, for a message and a post in the same room, and never for a merge question or a counted vote. The listener reads the message from the server, queues it for the tab and answers with the same 📨 reaction. No reaction is sent when the tab is gone.
+- **Issues for the chat bot:** with an `[issues]` table, the bot can send `io.github.mkpoli.fish_say.issue` holding `event_id` (the member's message), `repo`, `title` and `body`. The listener opens the issue with `gh` and answers with `io.github.mkpoli.fish_say.issue_state`: `opened` with `number` and `url`, `refused` with `why`, or `failed`. Only listed repositories are used, one issue for each message and repository. A text with the member's name, an account ID, a mail address, a local path or a key is refused, and `@` before a name is left out.
 
 Settings are in the `[replies]` table of the config. `listen` needs `bot_user_id`, and a service reads the homeserver and token from the config file, since it does not see variables set in a shell. To run it as a user service:
 
@@ -104,6 +105,32 @@ fish-say votes stop          # stops the whole thing; `votes start` resumes
 - **Silence:** one reminder after a day, then the coordinator tab.
 
 Decisions are logged in `~/.local/state/fish-say/votes.jsonl`.
+
+## Work for chat members
+
+With a `[jobs]` table, a request that the chat bot hands over (`io.github.mkpoli.fish_say.work`) starts a session of its own in a herdr tab. Accounts seen for 30 days start at once; other requests wait for `fish-say job-allow N yes`. Three run at a time and eight start in a day, and the rest wait in a queue that the member is told about.
+
+The session has no shell and reads and writes only its own folder, which holds a copy of the committed files of the project. Everything else goes through the tools of `fish-say job-tools N`:
+
+| Tool | What it does | Its limit |
+|---|---|---|
+| `request`, `messages` | the member's words and files | that thread only |
+| `progress` | the step shown to the member | one sentence, checked |
+| `fetch` | downloads a page, PDF or picture | public addresses, size, no `closed_hosts` |
+| `picture`, `sheet` | enlarges a place, puts signs beside their cuts | drawn without network or files of this computer |
+| `second_reading` | another model reads one picture | it sees that picture only |
+| `post`, `finish` | writes into the thread | six an hour, no names of accounts, paths, addresses or keys |
+
+Results are drafts. The tab that owns the project gets a notice, checks what is in `out/`, and does what needs rights. List only projects whose files may be read by strangers, since a result can quote them.
+
+```bash
+fish-say jobs            # what runs and what waits
+fish-say jobs 3          # one work with its steps
+fish-say job-allow 3 yes # let a waiting one start
+fish-say job-stop 3      # end one and close its tab
+```
+
+Try it with `posting = false` first: everything runs, and nothing is sent to a room.
 
 ## Testing
 

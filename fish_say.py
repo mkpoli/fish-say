@@ -44,6 +44,7 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 import fish_findings
+import fish_issues
 import fish_jobs
 import fish_replies
 import fish_votes
@@ -148,6 +149,7 @@ class Config:
     model_emojis: dict[str, str] = dataclasses.field(default_factory=lambda: dict(MODEL_EMOJIS))
     replies: fish_replies.Settings = dataclasses.field(default_factory=fish_replies.Settings)
     findings: fish_findings.Settings | None = None
+    issues: fish_issues.Settings | None = None
     jobs: fish_jobs.Settings | None = None
 
 
@@ -232,6 +234,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         model_emojis=merged_emojis,
         replies=fish_replies.Settings.load(raw["replies"] if isinstance(raw.get("replies"), dict) else {}),
         findings=fish_findings.Settings.load(raw["findings"], merged_emojis.values()) if isinstance(raw.get("findings"), dict) else None,
+        issues=fish_issues.Settings.load(raw.get("issues")),
         jobs=fish_jobs.Settings.load(raw.get("jobs")),
     )
 

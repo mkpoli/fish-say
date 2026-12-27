@@ -79,3 +79,26 @@ site_hosts = ["example.org"]
 # Without one the coordinator is told.
 [findings.owners]
 # my-bot = "My bot"
+
+[issues]
+# Repositories in which the listener opens issues the chat bot asks for. Without this table none are opened.
+repos = ["owner/site", "owner/other-site"]
+
+# Work that chat members ask for. It runs in confined sessions. Off without `enabled = true`.
+[jobs]
+enabled = false
+# The herdr workspace in which the tabs open.
+workspace = "w1"
+# at_once = 3
+# per_day = 8
+# max_age_days = 7
+# Results wait during these hours, unless the member is writing in the thread.
+# quiet_from = "23:50"
+# quiet_until = "08:00"
+# false for a trial: nothing is sent to a room.
+# posting = true
+# Hosts whose terms forbid programs, with everything below them.
+# closed_hosts = ["books.example.org"]
+# Only projects whose files strangers may read.
+# [jobs.projects]
+# site = { path = "~/projects/site", about = "The website and its data", tab = "Site" }

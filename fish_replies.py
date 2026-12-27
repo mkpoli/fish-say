@@ -16,6 +16,7 @@ import dataclasses
 import datetime
 import fcntl
 import hashlib
+import html
 import json
 import os
 import re
@@ -41,10 +42,14 @@ RECEIPT_EMOJI = "📨"
 HANDOVER_TYPE = "io.github.mkpoli.fish_say.handover"
 # Sent by the chat bot: a member's message asks for work on this computer (fish_jobs).
 WORK_TYPE = "io.github.mkpoli.fish_say.work"
+# Sent by the chat bot: an issue for a repository it cannot write to (fish_issues), and the answer.
+ISSUE_TYPE = "io.github.mkpoli.fish_say.issue"
+ISSUE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_state"
 
 SYNC_IDLE_MS = 30_000
 SYNC_QUEUED_MS = 10_000
 SYNC_WORK_MS = 3_000
+SYNC_ISSUE_MS = 1_000
 ALIVE_SECONDS = 180
 # The chat bot waits 15 seconds for a receipt, so one is only sent when it will land well inside that:
 # the age here plus two tries of the timeout.
@@ -67,6 +72,10 @@ _PLATFORMS = {"qq": "QQ", "discord": "Discord", "telegram": "Telegram", "irc": "
 _BRIDGED = "|".join(_PLATFORMS)
 _BRIDGED_ID_RE = re.compile(
     rf"(?:@|%40|(?<![A-Za-z0-9]))(?:{_BRIDGED})_[A-Za-z0-9_=.\-/]+(?:(?::|%3A)[A-Za-z0-9.\-]+(?::\d+)?)?", re.IGNORECASE)
+_MAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}\.\w")
+_ACCOUNT_RE = re.compile(r"@[a-z0-9._=/+-]+:[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.IGNORECASE)
+_PATH_RE = re.compile(r"(?<![\w./:-])(?:~|/(?:home|Users|tmp|mnt|root|media|run|var|etc|opt|srv|usr|proc))/\w|(?<![A-Za-z])[A-Za-z]:\\{1,2}\w")
+_KEY_RE = re.compile(r"\b(?:sk|ghp|gho|ghs|github_pat|syt|xox[abp])[-_][A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY")
 _BOT_NAME_RE = re.compile(r"[(\[]bot[)\]]\s*$", re.IGNORECASE)
 _SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
@@ -114,6 +123,35 @@ def clean_text(text: str, limit: int = MAX_TEXT) -> str:
 
 def clean_line(text: str, limit: int = 60) -> str:
     return " ".join(clean_text(text, limit).split())
+
+
+def readings(text: str) -> list[str]:
+    """A text as it is written and as a page would show it: entities, escapes, tags and joined letters resolved."""
+    shown = text
+    for _ in range(3):
+        shown = html.unescape(urllib.parse.unquote(shown))
+    # With its links and tags still there, since an address can stand in them.
+    whole = shown
+    shown = re.sub(r"<!--.*?(?:-->|\Z)|</?[A-Za-z][^<>]*>", "", shown, flags=re.DOTALL)
+    shown = re.sub(r"!?\[([^\[\]]*)\](?:\([^()\s]*(?:\s[^()]*)?\)|\[[^\[\]]*\])", r"\1", shown)
+    shown = unicodedata.normalize("NFKC", "".join(char for char in shown if unicodedata.category(char) != "Cf"))
+    bare = re.sub(r"\\(?=[!-/:-@\[-`{-~])", "", shown)
+    return list(dict.fromkeys([text, whole, shown, bare, re.sub(r"[*`~]|(?<!\w)_|_(?!\w)", "", bare)]))
+
+
+def private_text(text: str) -> str:
+    """What in a text must not leave this computer, in words, or nothing."""
+    home = re.escape(str(Path.home()))
+    for read in readings(text):
+        if re.search(home, read) or _PATH_RE.search(read):
+            return "a path on a computer"
+        if _BRIDGED_ID_RE.search(read) or _ACCOUNT_RE.search(read):
+            return "an account ID"
+        if _MAIL_RE.search(read):
+            return "a mail address"
+        if _KEY_RE.search(read):
+            return "something that looks like a key"
+    return ""
 
 
 def split_quote(body: str) -> tuple[str, str]:
@@ -535,8 +573,9 @@ class Settings:
 class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
                  say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
-                 jobs: Any = None) -> None:
+                 issues: Any = None, jobs: Any = None) -> None:
         self.client = client
+        self.issues = issues
         self.jobs = jobs
         self.votes = votes
         self.findings = findings
@@ -604,7 +643,8 @@ class Listener:
                        voting="1" if self.votes and self.votes.caught_up else "0", read_to=str(read_to))
 
     def _types(self) -> list[str]:
-        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *([WORK_TYPE] if self.jobs else []),
+        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE,
+                *([ISSUE_TYPE] if self.issues else []), *([WORK_TYPE] if self.jobs else []),
                 *(["m.reaction"] if self.votes else [])]
 
     def _incomplete(self, room_id: str) -> None:
@@ -643,6 +683,10 @@ class Listener:
         content = event["content"]
         if event.get("type") == HANDOVER_TYPE:
             self._handed_over(room_id, event)
+            return
+        if event.get("type") == ISSUE_TYPE:
+            if self.issues:
+                self.issues.hear(room_id, event)
             return
         if event.get("type") == WORK_TYPE:
             if self.jobs:
@@ -955,7 +999,8 @@ class Listener:
         pruned = 0.0
         while True:
             try:
-                self.cycle(0 if once else SYNC_WORK_MS if self.jobs and self.jobs.sessions()
+                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy
+                           else SYNC_WORK_MS if self.jobs and self.jobs.sessions()
                            else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
                 if self.votes:
@@ -975,6 +1020,13 @@ class Listener:
                 self.say(f"deliver: {error}")
                 time.sleep(5)
                 self.store.recover()
+            if self.issues:
+                try:
+                    self.issues.tick()
+                except sqlite3.OperationalError as error:
+                    self.say(f"issues: {error}")
+            if once and self.issues:
+                self.issues.finish()
             if self.jobs:
                 try:
                     self.jobs.tick()
@@ -1096,6 +1148,15 @@ def _findings(store: Store, cfg: Any, rooms: Callable[[int], list[Any]] | None) 
     return fish_findings.Finder(store, cfg.findings, rooms, bot_id=cfg.bot_user_id, ignored=cfg.replies.ignored_senders)
 
 
+def _issues(store: Store, cfg: Any, client: Any) -> Any:
+    """The opener of issues for the chat bot, or None when it is off."""
+    import fish_issues
+
+    if cfg.issues is None:
+        return None
+    return fish_issues.Issues(store, cfg.issues, client, bot_id=cfg.bot_user_id, excluded=cfg.exclude_text_pattern)
+
+
 def _jobs(store: Store, cfg: Any, client: Any, votes: Any) -> Any:
     """The work members ask for, or None when it is off."""
     import fish_jobs
@@ -1134,7 +1195,7 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
             sys.exit("another fish-say listen is running")
         try:
             votes = _votes(store, cfg, client, directory)
-            Listener(client, store, cfg.replies, Herdr(), votes=votes, jobs=_jobs(store, cfg, client, votes),
-                     findings=_findings(store, cfg, rooms)).run(once=args.once)
+            Listener(client, store, cfg.replies, Herdr(), votes=votes, issues=_issues(store, cfg, client),
+                     jobs=_jobs(store, cfg, client, votes), findings=_findings(store, cfg, rooms)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")
