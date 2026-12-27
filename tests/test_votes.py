@@ -711,6 +711,19 @@ class Hearing(Base):
         self.assertEqual([vote["value"] for vote in self.votes.votes(fresh)], ["yes"])
         self.hear(self.quoting("$b", "不要", sender=SECOND))
         self.assertEqual(self.votes.standing(fresh)[SECOND][0], "no")
+        self.hear(edit("$b", "可以", sender=SECOND))
+        self.assertNotEqual(self.votes.standing(fresh)[SECOND][0], "yes")
+
+    def test_a_question_withdrawn_after_an_earlier_version_still_gets_its_line(self):
+        self.worded("$q")
+        with self.store.db:
+            self.store.db.execute("UPDATE asks SET state='replaced' WHERE id=?", (self.q,))
+        fresh = self.question("$q2")
+        self.worded("$q2")
+        self.votes.withdraw(fresh)
+        before = len(self.client.sent)
+        self.hear(self.quoting("$a", "同意"))
+        self.assertEqual([content["body"] for _, content in self.client.sent[before:] if "body" in content], [fv._WITHDRAWN["zh-Hant"]])
 
     def test_a_long_quote_of_something_else_is_no_answer(self):
         start = "同樣的開頭" * 50
@@ -724,7 +737,10 @@ class Hearing(Base):
         with self.store.db:
             self.store.db.execute("UPDATE asks SET text=? WHERE id=?", (words, fresh))
         self.hear(self.quoting("$a", "同意", text="【要不要上線？】" + words, sender=SECOND), self.quoting("$b", "不要", text="【要不要上線？】" + words))
+        self.hear(self.quoting("$c", "不要", text="【要不要上線？】" + words[:22] + "另一件完全不同的事"))
         self.assertEqual([(vote["event_id"], vote["value"]) for vote in self.votes.votes(fresh)], [("$b", "no")])
+        self.hear(self.quoting("$d", "不要", text="【要不要上線？】" + words + "\n> 看看：https://github.com/mk…", sender=SECOND))
+        self.assertEqual(len(self.votes.votes(fresh)), 2)
 
     def test_a_vote_by_quote_on_a_withdrawn_question_gets_one_line(self):
         self.worded("$q")

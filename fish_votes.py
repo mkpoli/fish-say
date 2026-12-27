@@ -693,18 +693,26 @@ class Votes:
         """The question whose text a message quotes, and the answer. A bridge writes a reply this way when it cannot name
         the event. When the text fits several questions, or an earlier one too, a refusal holds each that is open, and a
         yes is unclear: it may be for the version before."""
-        wanted = fr._plain(quoted).rstrip("….")
-        if len(wanted) < fr.QUOTE_MATCH:
-            return [], value
-        fits = {row["ask"] for row in self.db.execute(
-            "SELECT ask, body FROM ask_posts JOIN posts USING(event_id) WHERE only_for=''") if fr._plain(row["body"]).startswith(wanted)}
+        fits = self._fits(quoted)
         if value == "no":
             # Also the version going out or asked since.
             pulls = {(ask["repo"], ask["number"]) for ask in map(self.ask, fits)}
             return [ask for ask in self.asks(*states) if (ask["repo"], ask["number"]) in pulls
-                    or (ask["state"] == "asking" and fr._plain(ask["text"])[:fr.QUOTE_MATCH] in wanted)], value
+                    or (ask["state"] == "asking" and self._same(fr._plain(quoted).rstrip("…."), fr._plain(ask["text"])))], value
         asks = [ask for ask in self.asks(*states) if ask["id"] in fits and ask["state"] != "asking"]
-        return asks, "unclear" if value == "yes" and len(fits) > 1 else value
+        return asks, "unclear" if value == "yes" and asks and len(fits) > 1 else value
+
+    def _fits(self, quoted: str) -> set[int]:
+        """The questions, also those that are over, whose post begins with the quoted text."""
+        wanted = fr._plain(quoted).rstrip("….")
+        return set() if len(wanted) < fr.QUOTE_MATCH else {row["ask"] for row in self.db.execute(
+            "SELECT ask, body FROM ask_posts JOIN posts USING(event_id) WHERE only_for=''") if fr._plain(row["body"]).startswith(wanted)}
+
+    @staticmethod
+    def _same(quoted: str, text: str) -> bool:
+        """Whether a quote is of a post with this text, which stands between a heading and a link there."""
+        at = quoted.find(text[:fr.QUOTE_MATCH]) if text else -1
+        return at >= 0 and (quoted[at:].startswith(text) or text.startswith(quoted[at:]))
 
     def _hear_named(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str],
                     skip: Callable[[sqlite3.Row, str], bool] | None = None) -> str:
@@ -745,8 +753,9 @@ class Votes:
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
         if not self._human(sender, name):
             return ""
-        # A yes to a quote that fits two versions stays unclear when only its wording is edited.
-        sure = value != "unclear" or read_answer(fr.split_quote(content["body"])[1], self.names) != "yes"
+        # No edit makes a yes of an answer whose quote fits two versions, unless it names the number.
+        quoted, words = fr.split_quote(content["body"])
+        sure = len(self._fits(quoted)) < 2 or bool(read_named(words, self.settings.repos, self.names)[0])
         self._record(asks, event_id, sender, name, value, text, sure)
         if value != "unclear":
             return "vote"
