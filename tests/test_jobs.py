@@ -1,5 +1,6 @@
 import datetime
 import base64
+import codecs
 import io
 import json
 import subprocess
@@ -45,7 +46,7 @@ class Work(Base):
         self.settings = fj.Settings("w1", (fj.Project("site", Path("/nowhere"), "score", "部首"), fj.Project("atlas", Path("/nowhere"))),
                                     Path(self.place.name), **{"quiet_from": "00:00", "quiet_until": "00:00", **more})
         self.jobs = fj.Jobs(self.store, self.settings, self.client, self.herdr, member=lambda account: account in self.members,
-                            bot_id=BOT, tz=NOON, coordinator="coord", ignored=frozenset({IDS}), spawn=self.spawned.append, say=self.lines.append)
+                            bot_id=BOT, tz=NOON, coordinator="coord", ignored=frozenset({IDS}), spawn=self.spawn, say=self.lines.append)
         self.make()
         self.listener.jobs = self.jobs
 
@@ -53,6 +54,18 @@ class Work(Base):
         self.said.setdefault(event_id, {**message(event_id, body, sender=writer, ts=ts), "room_id": room})
         self.hear({"type": fr.WORK_TYPE, "event_id": f"$r{event_id[1:]}", "sender": sender, "origin_server_ts": fr.now_ms(),
                    "content": {"event_id": event_id, **content}})
+
+    def spawn(self, command, number):
+        """The two processes of the listener: a start is noted, a waiting post is sent in place."""
+        if command == "job-start":
+            self.spawned.append(number)
+            return
+        post = self.store.db.execute("SELECT * FROM job_posts WHERE id=?", (number,)).fetchone()
+        fj.deliver(self.store.db, self.row(post["job"]), post, self.settings, self.ran)
+
+    def got(self, url, limit, hosts, only):
+        self.fetched = url, only
+        return b"<p>hi <a href='/next?page=2#x'>next</a>", "text/html"
 
     def row(self, number=1):
         return self.store.db.execute("SELECT * FROM jobs WHERE id=?", (number,)).fetchone()
@@ -69,7 +82,7 @@ class Work(Base):
         (self.settings.folder / str(number) / "files").mkdir(parents=True)
         (self.settings.folder / str(number) / "out").mkdir()
         self.runs = []
-        return fj.Tools(self.store, self.settings, number, self.client, NOON, run=self.ran, get=lambda url, limit, hosts: (b"<p>hi", "text/html"))
+        return fj.Tools(self.store, self.settings, number, self.client, NOON, run=self.ran, get=self.got)
 
     def ran(self, command, **more):
         self.runs.append((command, more))
@@ -147,7 +160,14 @@ class Taking(Work):
         self.ask()
         self.jobs.tick()
         self.running()
-        self.hear({"type": "m.room.redaction", "event_id": "$gone", "sender": MEMBER, "redacts": "$w", "content": {}})
+        gone = {"type": "m.room.redaction", "event_id": "$gone", "sender": OTHER, "redacts": "$w", "content": {}}
+        self.jobs.removed(OTHER, "$w")
+        self.hear(gone)
+        self.jobs.tick()
+        self.assertEqual(self.row()["state"], "running", "the server still has the message")
+        self.said["$w"]["content"] = {}
+        self.hear(gone)
+        self.jobs.tick()
         self.assertEqual(self.row()["state"], "stopped")
         self.assertIn(("tab", "close", "w1:t7"), self.closed)
         self.assertFalse((self.settings.folder / "1" / "files").exists())
@@ -207,9 +227,62 @@ class Running(Work):
         self.configure(quiet_from="00:00", quiet_until="23:59")
         self.tools.settings = self.settings
         self.assertIn("morning", fj.call(self.tools, "post", {"text": "one"}))
-        self.assertEqual(self.runs, [])
+        self.assertEqual([command[-2] for command, _ in self.runs], ["--dry-run"])
         self.hear(message("$m", "are you there?", to="$w"))
         self.assertEqual(fj.call(self.tools, "post", {"text": "two"}).split("\n")[0], "posted")
+
+    def test_the_morning_sends_no_more_than_an_hour_allows(self):
+        self.configure(quiet_from="00:00", quiet_until="23:59")
+        self.tools.settings = self.settings
+        for _ in range(fj.MAX_POSTS_PER_HOUR):
+            fj.call(self.tools, "post", {"text": "x"})
+        with self.assertRaisesRegex(fj.JobError, "enough"):
+            fj.call(self.tools, "post", {"text": "x"})
+        with self.store.db:
+            self.store.db.execute("UPDATE job_posts SET ts=ts-7200000")
+        with self.assertRaisesRegex(fj.JobError, "enough"):
+            fj.call(self.tools, "post", {"text": "still waiting ones count"})
+        with self.store.db:
+            self.store.db.execute("INSERT INTO job_posts(job,ts,text,state) VALUES(1,0,'seventh','held')")
+        self.configure()
+        self.runs.clear()
+        self.jobs.tick()
+        self.jobs.tick()
+        self.assertEqual(len(self.runs), fj.MAX_POSTS_PER_HOUR)
+
+    def test_finished_work_keeps_its_place_until_its_tab_is_closed(self):
+        self.configure(quiet_from="00:00", quiet_until="23:59", at_once=1)
+        self.tools.settings = self.settings
+        fj.call(self.tools, "finish", {"text": "done"})
+        self.ask("$w2")
+        self.jobs.tick()
+        self.assertEqual((self.row()["state"], self.row(2)["state"], self.spawned), ("closing", "waiting", [1]))
+
+    def test_a_trial_sends_nothing_at_all(self):
+        self.configure(posting=False)
+        self.tools.settings = self.settings
+        before = len(self.client.sent)
+        fj.call(self.tools, "progress", {"text": "trial output"})
+        fj.call(self.tools, "finish", {"text": "trial output"})
+        self.jobs.tick()
+        self.assertEqual((len(self.client.sent), self.runs), (before, []))
+
+    def test_only_named_addresses_and_open_sites_are_fetched(self):
+        self.configure(open_hosts=("wiki.example.org",))
+        self.tools.settings = self.settings
+        for url in ("https://evil.example/?q=1,2,3", "https://web.wiki.example.org/save/https://evil.example/x", "https://notwiki.example.org/"):
+            with self.subTest(url=url), self.assertRaisesRegex(fj.JobError, "only addresses"):
+                fj.call(self.tools, "fetch", {"url": url})
+        fj.call(self.tools, "fetch", {"url": "https://zh.wiki.example.org/wiki/A"})
+        self.assertEqual(self.fetched[1], ("wiki.example.org",))
+        fj.call(self.tools, "fetch", {"url": "https://zh.wiki.example.org/next?page=2"})
+        with self.assertRaises(fj.JobError):
+            fj.call(self.tools, "fetch", {"url": "https://books.example/scan.pdf"})
+        self.hear(message("$m", "here: https://Books.example/scan.pdf。", to="$w"))
+        fj.call(self.tools, "fetch", {"url": "https://books.example/scan.pdf"})
+        self.assertEqual(self.fetched[1], ())
+        with self.assertRaises(fj.JobError):
+            fj.call(self.tools, "fetch", {"url": "https://books.example/scan.pdf?x=1"})
 
     def test_what_must_not_leave_is_held_back(self):
         for text in (f"see {Path.home()}/.ssh/id", "write to someone@example.com", "ghp_abcdefghijklmnopqrstu", "-----BEGIN OPENSSH PRIVATE KEY-----"):
@@ -224,7 +297,8 @@ class Running(Work):
         owner = "someone@exam.ple"
         packed = base64.b64encode(owner.encode()).decode()
         for text in ("someone at exam dot ple", "s o m e o n e @ e x a m . p l e", "elp.maxe@enoemos", "someone (at) other.org", "so-me-one\\@exam.ple",
-                     packed, owner.encode().hex(), "ｓｏｍｅｏｎｅ＠ｅｘａｍ．ｐｌｅ", "someone&#64;exam.ple", "some\u200bone AT exam DOT ple"):
+                     packed, owner.encode().hex(), ",".join(str(ord(char)) for char in owner), " ".join(f"0x{ord(char):02x}" for char in owner),
+                     " ".join(f"{ord(char):08b}" for char in owner), " ".join(f"{ord(char):o}" for char in owner), codecs.encode(owner, "rot13"), "ｓｏｍｅｏｎｅ＠ｅｘａｍ．ｐｌｅ", "someone&#64;exam.ple", "some\u200bone AT exam DOT ple"):
             with self.subTest(text=text):
                 self.assertTrue(fj.unsafe(text, owner))
         for text in ("someone looked at an example", "第15頁的⿲母贝乂寫作此形（楊金峯2015）", "https://example.org/~smith/scan_0123456789abcdef.pdf"):
@@ -281,7 +355,21 @@ class Running(Work):
         fj.call(self.tools, "post", {"text": "x", "picture": "files/a.png"})
         sent = Path(self.runs[-1][0][self.runs[-1][0].index("--image") + 1])
         self.assertEqual(sent.parent, self.settings.folder / "posts")
-        self.assertTrue(sent.read_bytes().startswith(b"\x89PNG"))
+        self.assertIn("--reply-image", self.runs[-1][0])
+        self.assertFalse(sent.exists(), "it is in the room now")
+
+    def test_refused_pictures_are_deleted_and_counted(self):
+        cut = self.settings.folder / "1" / "files" / "a.png"
+        cut.write_bytes(b"x")
+        self.tools.run = lambda command, **more: subprocess.CompletedProcess(
+            command, 0 if command[0] == "bwrap" else 1, b"\x89PNG\r\n\x1a\n" if command[0] == "bwrap" else "", b"" if command[0] == "bwrap" else "no")
+        said = []
+        for _ in range(fj.MAX_TRIED_PER_HOUR + 3):
+            with self.assertRaises(fj.JobError) as caught:
+                fj.call(self.tools, "post", {"text": "x", "picture": "files/a.png"})
+            said.append(str(caught.exception))
+        self.assertEqual(sum("enough" in line for line in said), 3)
+        self.assertEqual(list((self.settings.folder / "posts").iterdir()), [])
 
     def test_arguments_are_checked(self):
         for name, given in (("shell", {}), ("job", {}), ("post", {"text": "x", "final": True}), ("post", {}), ("progress", {"text": 3}),
@@ -294,6 +382,8 @@ class Running(Work):
             fj.call(self.tools, "post", {"text": "x"})
         with self.assertRaisesRegex(fj.JobError, "enough"):
             fj.call(self.tools, "post", {"text": "x"})
+        with self.store.db:
+            self.store.db.executemany("INSERT INTO job_links VALUES(1,?)", [("https://example.org/a.sh",), ("https://example.org/b",)])
         self.assertIn("files/1/file.html", fj.call(self.tools, "fetch", {"url": "https://example.org/a.sh"}))
         with mock.patch.object(fj, "MAX_FOLDER", 6), self.assertRaisesRegex(fj.JobError, "limit"):
             fj.call(self.tools, "fetch", {"url": "https://example.org/b"})
@@ -369,6 +459,33 @@ class Opening(Work):
         config = Path(command[command.index("--mcp-config") + 1])
         self.assertFalse(config.is_relative_to(self.settings.folder / "1"))
 
+    def test_a_request_taken_back_while_opening_leaves_no_session(self):
+        for at in ("tab", "agent"):
+            with self.subTest(at=at):
+                self.ask(f"$x{at}")
+                self.jobs.tick()
+                number = self.store.db.execute("SELECT max(id) FROM jobs").fetchone()[0]
+                self.closed.clear()
+                self.herdr.typed.clear()
+
+                def stop():
+                    self.jobs.end(self.row(number), "stopped", "gone")
+
+                def opened(*args):
+                    if at == "tab":
+                        stop()
+                    return {"tab": {"tab_id": "w1:t7"}, "root_pane": {"pane_id": "w1:p7"}}
+
+                def run(command, **more):
+                    if at == "agent":
+                        stop()
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                self.herdr._bin, self.herdr._result = "herdr", opened
+                with mock.patch.object(fj, "MIN_FREE", 0), mock.patch.object(fj, "_copy_project"), self.assertRaisesRegex(fj.JobError, "ended"):
+                    fj.start(self.store, self.settings, number, self.herdr, run)
+                self.assertIn(("tab", "close", "w1:t7"), self.closed)
+                self.assertEqual((self.herdr.typed, self.row(number)["state"]), ([], "stopped"))
+
     def test_the_project_is_found_by_issue_then_by_words(self):
         row = {"issue": "https://github.com/a/atlas/issues/1", "want": "score", "body": ""}
         self.assertEqual(fj.pick_project(self.settings, row).name, "atlas")
@@ -389,14 +506,20 @@ class Fetching(unittest.TestCase):
 
     def test_a_library_that_forbids_programs_is_not_asked(self):
         settings = fj.Settings.load({"enabled": True, "workspace": "w1", "projects": {"a": {"path": "/x"}}, "closed_hosts": ["Books.example.org"]})
-        for url in ("https://books.example.org/1", "http://img.BOOKS.example.org./a.jpg"):
+        for url in ("https://books.example.org/1", "http://img.BOOKS.example.org./a.jpg", "http://books。example.org/page", "http://ｂooks.example．org/"):
             with self.subTest(url=url), self.assertRaisesRegex(fj.JobError, "open copy"):
                 fj.download(url, 10, settings.closed_hosts, connect=mock.Mock(side_effect=AssertionError))
-        self.assertFalse(fj.closed("mybooks.example.org", settings.closed_hosts))
+        self.assertFalse(fj.under("mybooks.example.org", settings.closed_hosts))
         sock = mock.Mock()
         sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 302 Found\r\nLocation: https://books.example.org/2\r\nContent-Length: 0\r\n\r\n")
         with mock.patch("socket.getaddrinfo", return_value=[(0, 0, 0, "", ("93.184.216.34", 80))]), self.assertRaisesRegex(fj.JobError, "open copy"):
             fj.download("http://example.org/", 100, settings.closed_hosts, connect=mock.Mock(return_value=sock))
+
+    def test_an_open_site_does_not_lead_elsewhere(self):
+        sock = mock.Mock()
+        sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/?q=1\r\nContent-Length: 0\r\n\r\n")
+        with mock.patch("socket.getaddrinfo", return_value=[(0, 0, 0, "", ("93.184.216.34", 80))]), self.assertRaisesRegex(fj.JobError, "leads on"):
+            fj.download("http://example.org/", 100, (), ("example.org",), connect=mock.Mock(return_value=sock))
 
     def test_a_redirect_into_this_network_is_refused(self):
         sock = mock.Mock()

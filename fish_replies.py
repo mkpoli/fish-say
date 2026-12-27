@@ -693,7 +693,7 @@ class Listener:
                 self.jobs.hear(room_id, event)
             return
         if self.jobs and event.get("type") == "m.room.redaction":
-            self.jobs.removed(str(event.get("redacts") or content.get("redacts") or ""))
+            self.jobs.removed(room_id, str(event.get("redacts") or content.get("redacts") or ""))
         if self.votes and self.votes.hear(room_id, event, self._name) == "vote":
             ts = event.get("origin_server_ts")
             if (event.get("type") == "m.room.message" and "m.new_content" not in content and self.settings.receipts

@@ -116,7 +116,7 @@ The session has no shell and reads and writes only its own folder, which holds a
 |---|---|---|
 | `request`, `messages` | the member's words and files | that thread only |
 | `progress` | the step shown to the member | one sentence, checked |
-| `fetch` | downloads a page, PDF or picture | public addresses, size, no `closed_hosts` |
+| `fetch` | downloads a page, PDF or picture | addresses that the member or a fetched page named, and `open_hosts`; never `closed_hosts` or a private network |
 | `picture`, `sheet` | enlarges a place, puts signs beside their cuts | drawn without network or files of this computer |
 | `second_reading` | another model reads one picture | it sees that picture only |
 | `post`, `finish` | writes into the thread | six an hour, no names of accounts, paths, addresses or keys |

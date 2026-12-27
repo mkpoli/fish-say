@@ -1312,7 +1312,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         }
         if places:
             img_payload[PLACES_KEY] = places
-        if relates and not body and idx == 0:
+        if relates and idx == 0 and (not body or getattr(args, "reply_image", False)):
             img_payload["m.relates_to"] = relates
         payloads.append(img_payload)
 
@@ -1405,6 +1405,7 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
+    p_send.add_argument("--reply-image", action="store_true", help="Let the first picture answer the post too")
     p_send.add_argument("--topic", help="Also report messages in the room that contain this phrase, for three days")
     p_send.add_argument("--notify-tab", metavar="TAB", help="Report answers to another herdr tab (label, agent name, pane or session ID)")
     p_send.add_argument("--no-notify", action="store_true", help="Do not record this post or report answers to it")
@@ -1464,6 +1465,10 @@ def main(argv: list[str] | None = None) -> None:
     p_settle.add_argument("ask", type=int, metavar="QUESTION")
     p_settle.add_argument("answer", choices=("yes", "no"))
     p_settle.set_defaults(func=lambda args, cfg: fish_votes.cmd_settle(args, cfg, MatrixClient(cfg)))
+
+    p_post = sub.add_parser("job-post", help="Used by the listener: send one post that waited for the morning")
+    p_post.add_argument("number", type=int, metavar="POST")
+    p_post.set_defaults(func=fish_jobs.cmd_post)
 
     p_jobs = sub.add_parser("jobs", help="Work that chat members asked for: what runs and what waits")
     p_jobs.add_argument("number", nargs="?", type=int, metavar="WORK")

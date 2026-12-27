@@ -99,6 +99,9 @@ workspace = "w1"
 # posting = true
 # Hosts whose terms forbid programs, with everything below them.
 # closed_hosts = ["books.example.org"]
+# Well-known sites of which every page may be fetched. Elsewhere only addresses that the member or a fetched page named,
+# since a made-up address could carry words out to whoever runs the site.
+# open_hosts = ["wikipedia.org", "archive.org"]
 # Only projects whose files strangers may read.
 # [jobs.projects]
 # site = { path = "~/projects/site", about = "The website and its data", tab = "Site" }
