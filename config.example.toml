@@ -80,6 +80,18 @@ site_hosts = ["example.org"]
 [findings.owners]
 # my-bot = "My bot"
 
+# Posts the IDS bot will answer with a drawing, and posts about the drawing engine: held while a site draws with
+# an older engine, and until the sender has looked at the cards. Without this table nothing is checked.
+# [cards]
+# engine = "owner/engine"
+# bot = "~/projects/ids-bot/ids_bot.py"
+# about = 'my-engine'
+# The workflow that builds the engine's package on the branch `package`, whose package.json names its commit in gitHead.
+# workflow = "package.yml"
+# Each address answers {"han_compose": "<full commit>"}.
+# [cards.sites]
+# "ids.example.org" = "https://ids.example.org/api/version"
+
 [issues]
 # Repositories in which the listener opens issues the chat bot asks for. Without this table none are opened.
 repos = ["owner/site", "owner/other-site"]
