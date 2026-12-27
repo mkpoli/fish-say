@@ -181,9 +181,8 @@ class Issues:
             self._tell(row)
 
     def finish(self) -> None:
-        """For a single pass: wait for the issue under way and send its answer."""
-        if self.job:
-            concurrent.futures.wait([self.job[1]], timeout=90)
+        """For a single pass: wait for the issues under way and send their answers."""
+        while self.job and concurrent.futures.wait([self.job[1]], timeout=90).done:
             self.tick()
 
     def _begin(self, row: sqlite3.Row) -> None:
@@ -214,7 +213,7 @@ class Issues:
             self._set(row, state="refused", why=str(error), told=0, next=0)
         except Exception as error:  # Whatever happened there, the listener goes on and looks again later.
             self.say(f"issue for {row['repo']} not opened: {error if isinstance(error, GhError) else type(error).__name__}")
-            late = {"state": "late", "why": "GitHub cannot be asked now; it is tried again every hour", "told": int(row["tries"] > MAX_TRIES)}
+            late = {"state": "late", "why": "GitHub cannot be asked now; it is tried again every hour", "told": row["told"] if row["tries"] > MAX_TRIES else 0}
             self._set(row, next=fr.now_ms() + min(3_600_000, 10_000 * 3 ** min(row["tries"], 9)), **(late if row["tries"] >= MAX_TRIES else {}))
         else:
             if opened:

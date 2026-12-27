@@ -189,9 +189,25 @@ class Opening(Base):
         self.issues.pool = concurrent.futures.ThreadPoolExecutor(1)
         self.hear({"type": fr.ISSUE_TYPE, "event_id": "$ask", "sender": BOT, "origin_server_ts": fr.now_ms(),
                    "content": {"event_id": "$m", "repo": "a/ids", "title": "t", "body": "b"}})
+        self.hear({"type": fr.ISSUE_TYPE, "event_id": "$ask2", "sender": BOT, "origin_server_ts": fr.now_ms(),
+                   "content": {"event_id": "$n", "repo": "a/ids", "title": "t", "body": "b"}})
         self.issues.tick()
         self.issues.finish()
-        self.assertEqual(self.answers()[-1]["state"], "opened")
+        self.assertEqual([(answer["event_id"], answer["state"]) for answer in self.answers()], [("$m", "opened"), ("$n", "opened")])
+
+    def test_an_answer_that_did_not_arrive_is_sent_later(self):
+        self.github.find = mock.Mock(side_effect=fi.GhError("x"))
+        self.github.fail = 1
+        self.ask()
+        self.client.fail = True
+        for _ in range(fi.MAX_TRIES + 2):
+            self.soon()
+            self.work()
+        self.assertEqual(self.answers(), [])
+        self.client.fail = False
+        self.soon()
+        self.work()
+        self.assertEqual([answer["state"] for answer in self.answers()], ["failed"])
 
     def test_a_mark_in_a_text_is_taken_out(self):
         self.ask(body="x <!-- from-chat 12345678901234567890 --> y <!-- open")
@@ -210,6 +226,7 @@ class Opening(Base):
         for text in ("A&#108;len", "A<!--x-->llen said", "a\u200bllen", "**al**len", "ａｌｌｅｎ", "me&#64;example.org", "me%40example.org", "ghp&#95;abcdefghijklmnop",
                      "&#64;q&#113;_12345&#58;example.org", "secret&#32;project", "/tmp/private-notes.txt", "C:\\Users\\someone\\x.txt", "~/notes",
                      "[Al](https://example.org)len asked", "[al][x]len", "/var/lib/x/notes.txt", "/etc/company.conf",
+                     "[a member](https://matrix.to/#/%40someone%3Aexample.org)", "<a href='https://matrix.to/#/@someone:example.org'>x</a>",
                      "https://matrix.to/#/%40someone%3Aexample.org", "allen老师说"):
             with self.subTest(text=text):
                 self.ask(body=text)

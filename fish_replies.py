@@ -127,11 +127,13 @@ def readings(text: str) -> list[str]:
     shown = text
     for _ in range(3):
         shown = html.unescape(urllib.parse.unquote(shown))
+    # With its links and tags still there, since an address can stand in them.
+    whole = shown
     shown = re.sub(r"<!--.*?(?:-->|\Z)|</?[A-Za-z][^<>]*>", "", shown, flags=re.DOTALL)
     shown = re.sub(r"!?\[([^\[\]]*)\](?:\([^()\s]*(?:\s[^()]*)?\)|\[[^\[\]]*\])", r"\1", shown)
     shown = unicodedata.normalize("NFKC", "".join(char for char in shown if unicodedata.category(char) != "Cf"))
     bare = re.sub(r"\\(?=[!-/:-@\[-`{-~])", "", shown)
-    return list(dict.fromkeys([text, shown, bare, re.sub(r"[*`~]|(?<!\w)_|_(?!\w)", "", bare)]))
+    return list(dict.fromkeys([text, whole, shown, bare, re.sub(r"[*`~]|(?<!\w)_|_(?!\w)", "", bare)]))
 
 
 def private_text(text: str) -> str:
