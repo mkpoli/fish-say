@@ -39,9 +39,12 @@ RECEIPT_EMOJI = "📨"
 # An event of the bot account that names a member's message and the post it goes on with, for a message
 # that is no reply to the post. It holds the two IDs only; everything else is read from the server here.
 HANDOVER_TYPE = "io.github.mkpoli.fish_say.handover"
+# Sent by the chat bot: a member's message asks for work on this computer (fish_jobs).
+WORK_TYPE = "io.github.mkpoli.fish_say.work"
 
 SYNC_IDLE_MS = 30_000
 SYNC_QUEUED_MS = 10_000
+SYNC_WORK_MS = 3_000
 ALIVE_SECONDS = 180
 # The chat bot waits 15 seconds for a receipt, so one is only sent when it will land well inside that:
 # the age here plus two tries of the timeout.
@@ -531,8 +534,10 @@ class Settings:
 
 class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
-                 say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None) -> None:
+                 say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
+                 jobs: Any = None) -> None:
         self.client = client
+        self.jobs = jobs
         self.votes = votes
         self.findings = findings
         self.store = store
@@ -599,7 +604,8 @@ class Listener:
                        voting="1" if self.votes and self.votes.caught_up else "0", read_to=str(read_to))
 
     def _types(self) -> list[str]:
-        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *(["m.reaction"] if self.votes else [])]
+        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *([WORK_TYPE] if self.jobs else []),
+                *(["m.reaction"] if self.votes else [])]
 
     def _incomplete(self, room_id: str) -> None:
         if self.votes:
@@ -638,6 +644,12 @@ class Listener:
         if event.get("type") == HANDOVER_TYPE:
             self._handed_over(room_id, event)
             return
+        if event.get("type") == WORK_TYPE:
+            if self.jobs:
+                self.jobs.hear(room_id, event)
+            return
+        if self.jobs and event.get("type") == "m.room.redaction":
+            self.jobs.removed(str(event.get("redacts") or content.get("redacts") or ""))
         if self.votes and self.votes.hear(room_id, event, self._name) == "vote":
             ts = event.get("origin_server_ts")
             if (event.get("type") == "m.room.message" and "m.new_content" not in content and self.settings.receipts
@@ -849,7 +861,7 @@ class Listener:
 
     def deliver(self) -> None:
         """Tell each tab that is idle about its answers, in one notice."""
-        rows = self.store.waiting()
+        rows = self._to_sessions(self.store.waiting())
         if not rows:
             self._missing.clear()
             self._settled.clear()
@@ -888,6 +900,17 @@ class Listener:
             batches.setdefault(_session_of(agent), (agent, []))[1].append(row)
         for session, (agent, batch) in batches.items():
             self._notify(session, agent, batch)
+
+    def _to_sessions(self, rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+        """Tell the sessions that work for a member at once, also between two steps: nobody types in their tabs.
+        The rows of all other tabs are left."""
+        at_work = self.jobs.sessions() if self.jobs and rows else {}
+        for session, job in at_work.items():
+            mine = [row for row in rows if row["session"] == session and not row["coordinator"]]
+            if mine and (mine := self.store.claim(mine, session)):
+                result = self.herdr.prompt(job["pane"], WORK_NOTICE)
+                self.store.move([row["id"] for row in mine], "queued" if result == "refused" else "delivered", session)
+        return [row for row in rows if row["session"] not in at_work or row["coordinator"]]
 
     def _notify(self, session: str, agent: dict[str, Any], rows: list[sqlite3.Row]) -> None:
         # Seen idle twice with nothing in between: a tab between two steps is left alone.
@@ -932,7 +955,8 @@ class Listener:
         pruned = 0.0
         while True:
             try:
-                self.cycle(0 if once else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
+                self.cycle(0 if once else SYNC_WORK_MS if self.jobs and self.jobs.sessions()
+                           else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
                 if self.votes:
                     # Only after a sync that succeeded, so a late objection has been read.
@@ -951,6 +975,11 @@ class Listener:
                 self.say(f"deliver: {error}")
                 time.sleep(5)
                 self.store.recover()
+            if self.jobs:
+                try:
+                    self.jobs.tick()
+                except sqlite3.OperationalError as error:
+                    self.say(f"jobs: {error}")
             if once:
                 return
             if self.findings:
@@ -958,6 +987,10 @@ class Listener:
             if time.monotonic() - pruned > 86_400 or not pruned:
                 self.store.prune()
                 pruned = time.monotonic()
+
+
+WORK_NOTICE = ("[fish-say] Automatic notice, written by a program: there is a new message in the thread of this work. "
+               "Call the tool `messages` to read it.")
 
 
 def notice_text(rows: list[sqlite3.Row], session: str) -> str:
@@ -1063,6 +1096,23 @@ def _findings(store: Store, cfg: Any, rooms: Callable[[int], list[Any]] | None) 
     return fish_findings.Finder(store, cfg.findings, rooms, bot_id=cfg.bot_user_id, ignored=cfg.replies.ignored_senders)
 
 
+def _jobs(store: Store, cfg: Any, client: Any, votes: Any) -> Any:
+    """The work members ask for, or None when it is off."""
+    import fish_jobs
+    import fish_votes
+
+    if cfg.jobs is None:
+        return None
+
+    def member(account: str) -> bool:
+        try:
+            return votes is not None and votes.settled_member(account)
+        except fish_votes.NotYet as error:
+            raise fish_jobs.JobError(str(error)) from None
+    return fish_jobs.Jobs(store, cfg.jobs, client, Herdr(), member=member, bot_id=cfg.bot_user_id, tz=cfg.tz,
+                          coordinator=cfg.replies.coordinator, ignored=cfg.replies.ignored_senders)
+
+
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:
     if not cfg.bot_user_id:
         sys.exit("listen needs [matrix].bot_user_id")
@@ -1083,7 +1133,8 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
         except BlockingIOError:
             sys.exit("another fish-say listen is running")
         try:
-            Listener(client, store, cfg.replies, Herdr(), votes=_votes(store, cfg, client, directory),
+            votes = _votes(store, cfg, client, directory)
+            Listener(client, store, cfg.replies, Herdr(), votes=votes, jobs=_jobs(store, cfg, client, votes),
                      findings=_findings(store, cfg, rooms)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")

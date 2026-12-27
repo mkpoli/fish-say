@@ -44,6 +44,7 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 import fish_findings
+import fish_jobs
 import fish_replies
 import fish_votes
 
@@ -147,6 +148,7 @@ class Config:
     model_emojis: dict[str, str] = dataclasses.field(default_factory=lambda: dict(MODEL_EMOJIS))
     replies: fish_replies.Settings = dataclasses.field(default_factory=fish_replies.Settings)
     findings: fish_findings.Settings | None = None
+    jobs: fish_jobs.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -230,6 +232,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         model_emojis=merged_emojis,
         replies=fish_replies.Settings.load(raw["replies"] if isinstance(raw.get("replies"), dict) else {}),
         findings=fish_findings.Settings.load(raw["findings"], merged_emojis.values()) if isinstance(raw.get("findings"), dict) else None,
+        jobs=fish_jobs.Settings.load(raw.get("jobs")),
     )
 
 
@@ -1458,6 +1461,27 @@ def main(argv: list[str] | None = None) -> None:
     p_settle.add_argument("ask", type=int, metavar="QUESTION")
     p_settle.add_argument("answer", choices=("yes", "no"))
     p_settle.set_defaults(func=lambda args, cfg: fish_votes.cmd_settle(args, cfg, MatrixClient(cfg)))
+
+    p_jobs = sub.add_parser("jobs", help="Work that chat members asked for: what runs and what waits")
+    p_jobs.add_argument("number", nargs="?", type=int, metavar="WORK")
+    p_jobs.set_defaults(func=fish_jobs.cmd_jobs)
+
+    p_allow = sub.add_parser("job-allow", help="Coordinator tab: let waiting work start, or refuse it")
+    p_allow.add_argument("number", type=int, metavar="WORK")
+    p_allow.add_argument("answer", choices=("yes", "no"))
+    p_allow.set_defaults(func=fish_jobs.cmd_allow)
+
+    p_stop = sub.add_parser("job-stop", help="End a member's work and close its tab")
+    p_stop.add_argument("number", type=int, metavar="WORK")
+    p_stop.set_defaults(func=fish_jobs.cmd_stop)
+
+    p_start = sub.add_parser("job-start", help="Used by the listener: open the session of one work")
+    p_start.add_argument("number", type=int, metavar="WORK")
+    p_start.set_defaults(func=fish_jobs.cmd_start)
+
+    p_tools = sub.add_parser("job-tools", help="Used by a session: its tools, over standard input and output")
+    p_tools.add_argument("number", type=int, metavar="WORK")
+    p_tools.set_defaults(func=lambda args, cfg: fish_jobs.cmd_tools(args, cfg, MatrixClient(cfg)))
 
     p_votes = sub.add_parser("votes", help="Stop or restart voting, or show whether it is on")
     p_votes.add_argument("action", choices=("stop", "start", "status"))
