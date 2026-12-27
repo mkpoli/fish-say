@@ -1051,6 +1051,7 @@ class Course(Base):
         self.tick(25 * 60)
         self.tick()
         self.assertEqual(len(self.client.sent), 1)
+        self.assertIn(fr.SCHEDULED_KEY, str(self.client.sent[0]))
         self.assertEqual(self.tick(25 * 60), "coordinator")
         for _ in range(2):
             self.listener.deliver()

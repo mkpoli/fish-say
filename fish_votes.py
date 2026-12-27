@@ -951,13 +951,15 @@ class Votes:
             self._tell(ask, "was deleted in the room, so the vote is over and nothing may be merged on it.", coordinator=True)
         return ask is not None
 
-    def _send(self, room_id: str, body: str, reply_to: str, mention: str = "") -> str:
+    def _send(self, room_id: str, body: str, reply_to: str, mention: str = "", *, scheduled: bool = False) -> str:
         """Post in the question's thread; the marker keeps the chat bot from answering replies to it."""
         if self.dry_run:
             self.say(f"would post: {body}")
             return ""
         content = {"msgtype": "m.text", "body": body, "m.relates_to": {"m.in_reply_to": {"event_id": reply_to}},
                    "m.mentions": {"user_ids": [mention] if mention else []}, fr.RELAY_KEY: True}
+        if scheduled:
+            content[fr.SCHEDULED_KEY] = True
         path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/send/m.room.message/{uuid.uuid4().hex}"
         try:
             status, raw = self.client.request("PUT", path, data=json.dumps(content).encode(), content_type="application/json")
@@ -1153,7 +1155,7 @@ class Votes:
                 with self.db:
                     self.db.execute("UPDATE asks SET reminded=? WHERE id=?", (now, number))
                 if verdict == "open":
-                    posted = self._send(ask["room_id"], _REMIND[ask["lang"]], ask["event_id"])
+                    posted = self._send(ask["room_id"], _REMIND[ask["lang"]], ask["event_id"], scheduled=True)
                     if posted:
                         with self.db:
                             self.db.execute("INSERT OR IGNORE INTO ask_posts VALUES(?,?,'')", (posted, number))

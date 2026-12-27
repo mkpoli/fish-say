@@ -1401,6 +1401,10 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         for payload in payloads:
             payload[fish_replies.RELAY_KEY] = True
 
+    if getattr(args, "scheduled", False):
+        for payload in payloads:
+            payload[fish_replies.SCHEDULED_KEY] = True
+
     if args.dry_run:
         preview: dict = {"room_id": rid, "payloads": payloads}
         if origin is not None:
@@ -1467,6 +1471,7 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--checked", metavar="TEXT", help="What was tried before asking members or saying it cannot be done (not posted)")
     p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
     p_send.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
+    p_send.add_argument("--scheduled", action="store_true", help="The post comes by timer, such as a daily report; it gets no translation on QQ")
     p_send.add_argument("--bot-answer-seen", metavar="EVENT", help="You have read the chat bot's own answer to the message, and this post adds to it or corrects it")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
