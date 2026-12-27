@@ -604,6 +604,43 @@ class Hearing(Base):
         self.assertEqual(self.votes.votes(lost), [])
         self.assertEqual(self.votes.standing(fresh)[SECOND][0], "no")
 
+    def going_out(self, repo=REPO, diff="other"):
+        return self.votes.reserve(room_id=ROOM, room="中文", repo=repo, number=7, head=HEAD, base="main", diff=diff, text="x",
+                                  lang="zh-Hant", session=SESSION, tab="", pane="w1:p1", asked=self.now)
+
+    def test_an_objection_holds_both_when_one_question_may_never_be_posted(self):
+        self.make(repos=frozenset({REPO, "mkpoli/tool"}))
+        for reply in ({}, {"to": "$q"}):
+            with self.subTest(reply=reply):
+                other = self.going_out("mkpoli/tool")
+                self.hear(message(f"$a{len(reply)}", "#7不要", sender=(MEMBER, SECOND)[len(reply)], **reply))
+                self.assertEqual(self.votes.standing(other)[(MEMBER, SECOND)[len(reply)]][0], "no")
+                self.votes.cancel(other)
+                self.assertEqual(self.votes.standing(self.q)[(MEMBER, SECOND)[len(reply)]][0], "no")
+
+    def test_a_yes_does_not_reach_a_version_on_its_way_out(self):
+        fresh = self.going_out()
+        self.hear(message("$a", "#7可以"))
+        self.assertEqual(self.votes.standing(self.q)[MEMBER][0], "yes")
+        self.votes.posted(fresh, "$again")
+        self.assertEqual(self.votes.votes(fresh), [])
+        self.hear(message("$b", "#7可以"))
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "yes")
+
+    def test_a_yes_for_a_number_that_also_goes_out_elsewhere_counts_for_neither(self):
+        self.make(repos=frozenset({REPO, "mkpoli/tool"}))
+        other = self.going_out("mkpoli/tool")
+        self.hear(message("$a", "#7可以"))
+        self.assertEqual(self.votes.votes(self.q) + self.votes.votes(other), [])
+
+    def test_the_end_of_an_address_is_no_answer(self):
+        base = f"https://github.com/{REPO}/pull/7"
+        for text, value in ((base + "/files/可以", "talk"), (base + "/可以", "talk"), (base + "?x=可以", "talk"), (base + "/files/不要", "no"),
+                            (base + "可以", "yes"), (base + " 可以", "yes"), (base + "/files 可以", "yes"), (base + "/files，可以", "yes"),
+                            (base + "/files\n可以", "yes"), (base + "/files。可以", "yes")):
+            with self.subTest(text=text):
+                self.assertEqual(fv.read_named(text, frozenset({REPO})), ({(REPO, 7)}, value))
+
     def test_an_old_edit_that_cannot_be_checked_is_waited_for(self):
         self.now += MINUTE
         self.client.earlier = [message("$a", "#7可以"), edit("$a", "#7可以，但是字太小")]
