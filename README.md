@@ -42,6 +42,9 @@ fish-say send general --reply-to '$EVENT_ID' \
   --image shot1.png --image shot2.png \
   "Deployed!"
 
+# The chat bot answered this message too: the send is refused until its answer has been read
+fish-say send general --reply-to '$EVENT_ID' --bot-answer-seen '$ANSWER_ID' "What the answer leaves out"
+
 # Send a document as a file (.xlsx, .csv, .pdf or .txt, at most 10 MB), with a line of text before it
 fish-say send general --reply-to '$EVENT_ID' --file list.xlsx "The list as a spreadsheet"
 
