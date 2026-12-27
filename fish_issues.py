@@ -1,7 +1,8 @@
 """Issues the chat bot promises to members, opened in the repository they belong to.
 
 The bot can write to one repository only. For any other it sends a room event with the repository, title and
-text. The listener opens the issue here with `gh` and answers with its number. A text is checked first, and
+text. The listener opens the issue here with `gh` and answers with its number. For `owner/name#number` it writes
+a comment on that issue and answers with its link. A text is checked first, and
 nothing is ever opened in another repository in place of the right one.
 """
 
@@ -31,6 +32,8 @@ MAX_TRIES = 5
 FULL = "many issues were opened just now; this one is opened by itself as soon as there is room"
 
 _REPO_RE = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
+# A repository for a new issue, or an issue for a comment.
+_PLACE_RE = re.compile(rf"{_REPO_RE.pattern}(?:#[1-9][0-9]{{0,6}})?")
 _CODE_RE = re.compile(r"((?:^|(?<=\n))```[^`\n]*\n.*?(?:\n```|\Z)|(?<![\\`])`[^`\n]+`(?!`))", re.DOTALL)
 _COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _AT_RE = re.compile(r"&(?:#0*64|#[xX]0*40|commat);?")
@@ -79,12 +82,36 @@ class GitHub:
         return done.stdout
 
     def find(self, repo: str, mark: str, since: int) -> int:
-        """The issue holding this mark, or 0. Read from the list, since the search lags behind."""
+        """The issue or comment holding this mark, or 0. Read from the list, since the search lags behind."""
         day = datetime.datetime.fromtimestamp(since / 1000 - 3600, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        repo, _, on = repo.partition("#")
+        path, key = (f"issues/{on}/comments?", "id") if on else ("issues?state=all&", "number")
         try:
-            pages = json.loads(self._call("api", "--paginate", "--slurp", f"repos/{repo}/issues?state=all&since={day}&per_page=100"))
-            return next((int(item["number"]) for page in pages for item in page if mark in (item.get("body") or "")), 0)
+            pages = json.loads(self._call("api", "--paginate", "--slurp", f"repos/{repo}/{path}since={day}&per_page=100"))
+            return next((int(item[key]) for page in pages for item in page if mark in (item.get("body") or "")), 0)
         except (ValueError, TypeError, KeyError, AttributeError):
+            raise GhError("unreadable answer") from None
+
+    def comment(self, place: str, body: str) -> int:
+        """Write a comment on an issue and give its ID."""
+        repo, _, on = place.partition("#")
+        try:
+            issue = json.loads(self._call("api", f"repos/{repo}/issues/{on}"))
+        except GhError as error:
+            if "HTTP 404" in str(error) or "HTTP 410" in str(error):
+                raise Refused(f"there is no issue {place}") from None
+            raise
+        except ValueError:
+            raise GhError("unreadable answer") from None
+        if not isinstance(issue, dict) or "pull_request" in issue or issue.get("locked") or issue.get("state") == "closed":
+            raise Refused(f"{place} is closed, locked or a pull request")
+        # GitHub answers for an issue that was moved with the one in its new repository, which may not be on the list.
+        if str(issue.get("html_url")).casefold() != f"https://github.com/{repo}/issues/{on}".casefold():
+            raise Refused(f"{place} was moved to another repository")
+        try:
+            return int(json.loads(self._call("api", "--method", "POST", f"repos/{repo}/issues/{on}/comments", "--input", "-",
+                                             text=json.dumps({"body": body})))["id"])
+        except (ValueError, TypeError, KeyError):
             raise GhError("unreadable answer") from None
 
     def open(self, repo: str, title: str, body: str) -> int:
@@ -149,7 +176,7 @@ class Issues:
             return
         event_id, repo, title, body = (content.get(key) for key in ("event_id", "repo", "title", "body"))
         if (not all(isinstance(value, str) for value in (event_id, repo, title, body)) or not fr.EVENT_ID_RE.fullmatch(event_id)
-                or not _REPO_RE.fullmatch(repo) or fr.now_ms() - sent > MAX_AGE):
+                or not _PLACE_RE.fullmatch(repo) or fr.now_ms() - sent > MAX_AGE):
             return
         title = fr.clean_line(title, MAX_TITLE + 1)
         body = "\n".join(fr.clean_text(line, MAX_BODY) if line.strip() else "" for line in _COMMENT_RE.sub("", body[:MAX_BODY + 1]).splitlines())
@@ -211,7 +238,8 @@ class Issues:
         named = self.name(row["room_id"], row["event_id"])
         if names(named, f"{row['title']}\n{row['body']}"):
             raise Refused("the text names the member; write 'a member'")
-        return self.github.open(row["repo"], plain_mentions(row["title"]), f"{plain_mentions(row['body'])}\n\n{mark}\n")
+        body = f"{plain_mentions(row['body'])}\n\n{mark}\n"
+        return self.github.comment(row["repo"], body) if "#" in row["repo"] else self.github.open(row["repo"], plain_mentions(row["title"]), body)
 
     def _finish(self, number: int, done: concurrent.futures.Future[int]) -> None:
         row = self.db.execute("SELECT * FROM issues WHERE id=?", (number,)).fetchone()
@@ -226,13 +254,13 @@ class Issues:
         else:
             if opened:
                 self._set(row, state="opened", number=opened, opened=fr.now_ms(), why="", told=0, next=0)
-                self.say(f"opened {row['repo']}#{opened}")
+                self.say(f"commented on {row['repo']}" if "#" in row["repo"] else f"opened {row['repo']}#{opened}")
             else:
                 self._set(row, state="failed", why="GitHub did not take it", told=0, next=0)
 
     def _refusal(self, row: sqlite3.Row) -> str:
         text = f"{row['title']}\n{row['body']}"
-        if row["repo"] not in self.settings.repos:
+        if row["repo"].partition("#")[0] not in self.settings.repos:
             return "this repository is not on the list"
         if not row["title"].strip() or not row["body"].strip():
             return "a title and a text are needed"
@@ -290,7 +318,9 @@ class Issues:
     def _tell(self, row: sqlite3.Row) -> None:
         content = {"event_id": row["event_id"], "repo": row["repo"], "state": "failed" if row["state"] == "late" else row["state"], "at": fr.now_ms()}
         if row["number"]:
-            content |= {"number": row["number"], "url": f"https://github.com/{row['repo']}/issues/{row['number']}"}
+            repo, _, on = row["repo"].partition("#")
+            content |= {"number": int(on), "url": f"https://github.com/{repo}/issues/{on}#issuecomment-{row['number']}"} if on else {
+                "number": row["number"], "url": f"https://github.com/{repo}/issues/{row['number']}"}
         if row["why"]:
             content["why"] = row["why"]
         path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(row['room_id'], safe='')}/send/{fr.ISSUE_STATE_TYPE}/{uuid.uuid4().hex}"
