@@ -1037,7 +1037,7 @@ def notice_text(rows: list[sqlite3.Row], session: str) -> str:
 _WHO = {
     "agent": "you. The chat bot leaves this one to you, and the sender was told it reached you.",
     "handed": "you. The chat bot judged that this goes on with your post and leaves it to you. If you post nothing in "
-              "reply within ten minutes, it answers by itself; a short line that you are on it is enough. Read the thread first: this "
+              "reply within ten minutes, it answers by itself; a short line that you are on it is enough. For a change of a live table it waits an hour. Read the thread first: this "
               "notice can come late, when the bot has answered.",
     "bot": "the chat bot, by itself. Write only to correct or add something, after reading the thread.",
     "unsure": "unclear: the listener stopped while taking it. Read the thread first.",
