@@ -79,3 +79,7 @@ site_hosts = ["example.org"]
 # Without one the coordinator is told.
 [findings.owners]
 # my-bot = "My bot"
+
+[issues]
+# Repositories in which the listener opens issues the chat bot asks for. Without this table none are opened.
+repos = ["owner/site", "owner/other-site"]

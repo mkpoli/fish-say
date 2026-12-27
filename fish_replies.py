@@ -39,6 +39,9 @@ RECEIPT_EMOJI = "📨"
 # An event of the bot account that names a member's message and the post it goes on with, for a message
 # that is no reply to the post. It holds the two IDs only; everything else is read from the server here.
 HANDOVER_TYPE = "io.github.mkpoli.fish_say.handover"
+# Sent by the chat bot: an issue for a repository it cannot write to (fish_issues), and the answer.
+ISSUE_TYPE = "io.github.mkpoli.fish_say.issue"
+ISSUE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_state"
 
 SYNC_IDLE_MS = 30_000
 SYNC_QUEUED_MS = 10_000
@@ -64,6 +67,9 @@ _PLATFORMS = {"qq": "QQ", "discord": "Discord", "telegram": "Telegram", "irc": "
 _BRIDGED = "|".join(_PLATFORMS)
 _BRIDGED_ID_RE = re.compile(
     rf"(?:@|%40|(?<![A-Za-z0-9]))(?:{_BRIDGED})_[A-Za-z0-9_=.\-/]+(?:(?::|%3A)[A-Za-z0-9.\-]+(?::\d+)?)?", re.IGNORECASE)
+_MAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_ACCOUNT_RE = re.compile(r"@[a-z0-9._=/+-]+:[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.IGNORECASE)
+_KEY_RE = re.compile(r"\b(?:sk|ghp|gho|ghs|github_pat|syt|xox[abp])[-_][A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY")
 _BOT_NAME_RE = re.compile(r"[(\[]bot[)\]]\s*$", re.IGNORECASE)
 _SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
@@ -111,6 +117,20 @@ def clean_text(text: str, limit: int = MAX_TEXT) -> str:
 
 def clean_line(text: str, limit: int = 60) -> str:
     return " ".join(clean_text(text, limit).split())
+
+
+def private_text(text: str) -> str:
+    """What in a text must not leave this computer, in words, or nothing."""
+    home = Path.home()
+    if str(home) in text or re.search(rf"(?:/home/|/Users/){re.escape(home.name)}\b", text):
+        return "a path on this computer"
+    if _BRIDGED_ID_RE.search(text) or _ACCOUNT_RE.search(text):
+        return "an account ID"
+    if _MAIL_RE.search(text):
+        return "a mail address"
+    if _KEY_RE.search(text):
+        return "something that looks like a key"
+    return ""
 
 
 def split_quote(body: str) -> tuple[str, str]:
@@ -531,8 +551,10 @@ class Settings:
 
 class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
-                 say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None) -> None:
+                 say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
+                 issues: Any = None) -> None:
         self.client = client
+        self.issues = issues
         self.votes = votes
         self.findings = findings
         self.store = store
@@ -599,7 +621,8 @@ class Listener:
                        voting="1" if self.votes and self.votes.caught_up else "0", read_to=str(read_to))
 
     def _types(self) -> list[str]:
-        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *(["m.reaction"] if self.votes else [])]
+        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *([ISSUE_TYPE] if self.issues else []),
+                *(["m.reaction"] if self.votes else [])]
 
     def _incomplete(self, room_id: str) -> None:
         if self.votes:
@@ -637,6 +660,10 @@ class Listener:
         content = event["content"]
         if event.get("type") == HANDOVER_TYPE:
             self._handed_over(room_id, event)
+            return
+        if event.get("type") == ISSUE_TYPE:
+            if self.issues:
+                self.issues.hear(room_id, event)
             return
         if self.votes and self.votes.hear(room_id, event, self._name) == "vote":
             ts = event.get("origin_server_ts")
@@ -951,6 +978,11 @@ class Listener:
                 self.say(f"deliver: {error}")
                 time.sleep(5)
                 self.store.recover()
+            if self.issues:
+                try:
+                    self.issues.tick()
+                except sqlite3.OperationalError as error:
+                    self.say(f"issues: {error}")
             if once:
                 return
             if self.findings:
@@ -1063,6 +1095,15 @@ def _findings(store: Store, cfg: Any, rooms: Callable[[int], list[Any]] | None) 
     return fish_findings.Finder(store, cfg.findings, rooms, bot_id=cfg.bot_user_id, ignored=cfg.replies.ignored_senders)
 
 
+def _issues(store: Store, cfg: Any, client: Any) -> Any:
+    """The opener of issues for the chat bot, or None when it is off."""
+    import fish_issues
+
+    if cfg.issues is None:
+        return None
+    return fish_issues.Issues(store, cfg.issues, client, bot_id=cfg.bot_user_id, excluded=cfg.exclude_text_pattern)
+
+
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:
     if not cfg.bot_user_id:
         sys.exit("listen needs [matrix].bot_user_id")
@@ -1084,6 +1125,6 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
             sys.exit("another fish-say listen is running")
         try:
             Listener(client, store, cfg.replies, Herdr(), votes=_votes(store, cfg, client, directory),
-                     findings=_findings(store, cfg, rooms)).run(once=args.once)
+                     issues=_issues(store, cfg, client), findings=_findings(store, cfg, rooms)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")
