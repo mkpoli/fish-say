@@ -705,8 +705,34 @@ class Hearing(Base):
         self.hear(self.quoting("$a", "同意"))
         self.assertEqual([vote["value"] for vote in self.votes.votes(fresh)], ["unclear"])
         self.assertEqual(self.votes.tally(self.votes.ask(fresh))[0], "open")
+        self.hear(edit("$a", "同意！"))
+        self.assertEqual([vote["value"] for vote in self.votes.votes(fresh)], ["unclear"])
+        self.hear(edit("$a", "#7可以"))
+        self.assertEqual([vote["value"] for vote in self.votes.votes(fresh)], ["yes"])
         self.hear(self.quoting("$b", "不要", sender=SECOND))
         self.assertEqual(self.votes.standing(fresh)[SECOND][0], "no")
+
+    def test_a_long_quote_of_something_else_is_no_answer(self):
+        start = "同樣的開頭" * 50
+        self.worded("$q", start + "這是問題的結尾")
+        self.hear(self.quoting("$a", "同意", text=start + "這是另一件事的結尾"))
+        self.assertEqual(self.votes.votes(self.q), [])
+
+    def test_a_refusal_quoting_a_question_not_recorded_yet_holds_it(self):
+        words = "樂譜頁的工乂譜加一組泉州南音的三十九個譜字，這樣可以嗎"
+        fresh = self.going_out("mkpoli/tool")
+        with self.store.db:
+            self.store.db.execute("UPDATE asks SET text=? WHERE id=?", (words, fresh))
+        self.hear(self.quoting("$a", "同意", text="【要不要上線？】" + words, sender=SECOND), self.quoting("$b", "不要", text="【要不要上線？】" + words))
+        self.assertEqual([(vote["event_id"], vote["value"]) for vote in self.votes.votes(fresh)], [("$b", "no")])
+
+    def test_a_vote_by_quote_on_a_withdrawn_question_gets_one_line(self):
+        self.worded("$q")
+        self.votes.withdraw(self.q)
+        before = len(self.client.sent)
+        self.hear(self.quoting("$a", "同意"), self.quoting("$b", "同意"))
+        lines = [content["body"] for _, content in self.client.sent[before:] if "body" in content]
+        self.assertEqual((self.votes.votes(self.q), lines), ([], [fv._WITHDRAWN["zh-Hant"]]))
 
     def test_a_refusal_by_quote_holds_the_version_going_out(self):
         self.worded("$q")

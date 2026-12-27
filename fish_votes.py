@@ -677,7 +677,7 @@ class Votes:
         quoted, words = fr.split_quote(body)
         named, said = read_named(words, self.settings.repos, self.names)
         if not named and quoted:
-            return self._quoted(quoted, value or read_answer(words, self.names))
+            return self._quoted(quoted, value or read_answer(words, self.names), states)
         value = value or said
         asks: dict[int, sqlite3.Row] = {}
         waiting = self.asks(*states) if named else []
@@ -689,11 +689,11 @@ class Votes:
                 asks.update((ask["id"], ask) for ask in fits if value == "no" or ask["state"] != "asking")
         return [asks[number] for number in sorted(asks)], value
 
-    def _quoted(self, quoted: str, value: str) -> tuple[list[sqlite3.Row], str]:
+    def _quoted(self, quoted: str, value: str, states: tuple[str, ...]) -> tuple[list[sqlite3.Row], str]:
         """The question whose text a message quotes, and the answer. A bridge writes a reply this way when it cannot name
         the event. When the text fits several questions, or an earlier one too, a refusal holds each that is open, and a
         yes is unclear: it may be for the version before."""
-        wanted = fr._plain(quoted).rstrip("….")[:200]
+        wanted = fr._plain(quoted).rstrip("….")
         if len(wanted) < fr.QUOTE_MATCH:
             return [], value
         fits = {row["ask"] for row in self.db.execute(
@@ -701,8 +701,9 @@ class Votes:
         if value == "no":
             # Also the version going out or asked since.
             pulls = {(ask["repo"], ask["number"]) for ask in map(self.ask, fits)}
-            return [ask for ask in self.asks("asking", "open", "approved", "coordinator") if (ask["repo"], ask["number"]) in pulls], value
-        asks = [ask for ask in self.asks("open", "approved", "coordinator") if ask["id"] in fits]
+            return [ask for ask in self.asks(*states) if (ask["repo"], ask["number"]) in pulls
+                    or (ask["state"] == "asking" and fr._plain(ask["text"])[:fr.QUOTE_MATCH] in wanted)], value
+        asks = [ask for ask in self.asks(*states) if ask["id"] in fits and ask["state"] != "asking"]
         return asks, "unclear" if value == "yes" and len(fits) > 1 else value
 
     def _hear_named(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str],
@@ -744,7 +745,9 @@ class Votes:
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
         if not self._human(sender, name):
             return ""
-        self._record(asks, event_id, sender, name, value, text, True)
+        # A yes to a quote that fits two versions stays unclear when only its wording is edited.
+        sure = value != "unclear" or read_answer(fr.split_quote(content["body"])[1], self.names) != "yes"
+        self._record(asks, event_id, sender, name, value, text, sure)
         if value != "unclear":
             return "vote"
         self._clarify([ask for ask in asks if ask["state"] == "open"], room_id, event_id, sender)
@@ -892,7 +895,8 @@ class Votes:
                 asks, said = self._named(body)
                 if said in ("yes", "no") and vote["ask"] in [ask["id"] for ask in asks]:
                     value = said
-            if value == "yes" and not (vote["may_agree"] and self._seen(self.ask(vote["ask"]), ts)):
+            named = [ask["id"] for ask in self._named(body)[0]] if read_named(fr.split_quote(body)[1], self.settings.repos, self.names)[0] else []
+            if value == "yes" and not ((vote["may_agree"] or vote["ask"] in named) and self._seen(self.ask(vote["ask"]), ts)):
                 value = "unclear"
             if value != vote["value"] or value != "yes":
                 with self.db:
