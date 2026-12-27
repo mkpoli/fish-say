@@ -172,7 +172,9 @@ class Issues:
             self._finish(*self.job)
             self.job = None
         if not self.job:
-            row = self.db.execute("SELECT * FROM issues WHERE state IN ('new','opening','late') AND next<=? ORDER BY next, id LIMIT 1",
+            # Who waited for room goes first, in the order of asking.
+            row = self.db.execute("SELECT * FROM issues WHERE state IN ('new','opening','late') AND next<=? "
+                                  "ORDER BY NOT (state='late' AND tries=0), CASE tries WHEN 0 THEN 0 ELSE next END, id LIMIT 1",
                                   (fr.now_ms(),)).fetchone()
             if row:
                 self._begin(row)

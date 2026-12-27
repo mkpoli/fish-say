@@ -288,6 +288,20 @@ class Opening(Base):
         # Told once that it waits, and once that it is open.
         self.assertEqual([answer["state"] for answer in self.answers()[said:]], ["opened"])
 
+    def test_newer_wishes_do_not_pass_those_that_wait(self):
+        opened = lambda: [row[0] for row in self.store.db.execute("SELECT event_id FROM issues WHERE state='opened' ORDER BY opened, id")]
+        start = fr.now_ms()
+        with mock.patch.object(fi, "PER_HOUR", 1):
+            for hour in range(4):
+                with mock.patch.object(fr, "now_ms", lambda: start + hour * 3_660_000):
+                    # Both are there before the listener looks for work.
+                    for n in range(2):
+                        self.issues.hear("!r:example.org", {"sender": BOT, "origin_server_ts": fr.now_ms(), "content": {
+                            "event_id": f"$h{hour}n{n}", "repo": "a/ids", "title": "t", "body": "b"}})
+                    for _ in range(12):
+                        self.issues.tick()
+        self.assertEqual(opened(), ["$h0n0", "$h0n1", "$h1n0", "$h1n1"])
+
     def test_the_row_of_the_waiting_has_an_end(self):
         with mock.patch.object(fi, "PER_HOUR", 1), mock.patch.object(fi, "PER_DAY", 2):
             for n in range(4):
