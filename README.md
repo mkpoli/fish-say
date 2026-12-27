@@ -42,6 +42,12 @@ fish-say send general --reply-to '$EVENT_ID' \
   --image shot1.png --image shot2.png \
   "Deployed!"
 
+# The chat bot answered this message too: the send is refused until its answer has been read
+fish-say send general --reply-to '$EVENT_ID' --bot-answer-seen '$ANSWER_ID' "What the answer leaves out"
+
+# Send a document as a file (.xlsx, .csv, .pdf or .txt, at most 10 MB), with a line of text before it
+fish-say send general --reply-to '$EVENT_ID' --file list.xlsx "The list as a spreadsheet"
+
 # Keep the source of every item on a review sheet with the picture, from the list the sheet was drawn from:
 # [{"n": "88", "places": [{"page": "book:222", "line": 15, "nth": 2, "id": "crop id", "reading": "…", "gloss": "…"}]}]
 fish-say send general --image sheet-1.png --places items.json "Which of these is right?"
@@ -50,6 +56,8 @@ fish-say send general --image sheet-1.png --places items.json "Which of these is
 fish-say send general --model claude "Hello"
 fish-say send general --no-model-emoji "Hello"
 ```
+
+**Documents:** `--file` looks at the content and refuses a file that is not what its name says, a workbook with macros, embedded files or links to other workbooks, a table with formulas that call something outside, a PDF with scripts, attachments or a password, and any file in which it finds a path of somebody's computer, a key, or a member's account ID. The words on a PDF page are often stored as glyph numbers, which it cannot read. `--force` does not lift this. A bridge may set a lower limit than 10 MB.
 
 **Posts with a description or about the drawing engine:** with a `[cards]` table, `send` and `ask-merge` first ask each site which engine commit it draws with and hold a post about the engine while a site is behind its newest package, or while that package is being built. A post that only names a character is warned and goes out after the look. For each description the IDS bot will answer, the card is fetched and saved, and the post goes out only with `--cards-seen MARK`, printed next to the pictures. The cards come in the styles that the post names, by the bot's own rule. A post on the Python version, or on a style the bot does not know, may carry no description, unless it holds its own `https://ids.mkpo.li/` link. `--force` does not lift this.
 

@@ -4,7 +4,7 @@
 Subcommands:
   fish-say rooms
   fish-say find [room] [--all] [--sender TEXT] [--match TEXT] [--limit N] [--since SPEC] [-v] [--json]
-  fish-say send <room> [--reply-to EVENT_ID] [--mention USER] [--image PATH] [--model NAME] [--dry-run] [--force]
+  fish-say send <room> [--reply-to EVENT_ID] [--mention USER] [--image PATH] [--file PATH] [--model NAME] [--dry-run] [--force]
                 [--topic TEXT] [--notify-tab TAB] [--no-notify] [MESSAGE...]
   fish-say inbox [ITEM...] [--unread] [--all] [--peek] [--json]
   fish-say listen [--once] [--dry-run]
@@ -44,6 +44,7 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 import fish_cards
+import fish_files
 import fish_findings
 import fish_issues
 import fish_jobs
@@ -53,6 +54,9 @@ import fish_votes
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "fish-say" / "config.toml"
 DEFAULT_USER_AGENT = "fish-say/0.1"
 DEFAULT_MAX_LENGTH = 1800
+ANSWER_PAGES = 5
+# Set by the chat bot on a line that only holds the place of somebody else's answer.
+PLACEHOLDER_KEY = "io.github.mkpoli.fish_bot.placeholder"
 
 _URL_RE = re.compile(r"https?://\S+")
 _QUOTED_CHAR_RE = re.compile(r"[「『\"'`].?[」』\"'`]")
@@ -800,19 +804,22 @@ class MatrixClient:
             sys.exit(f"missing image: {path}")
         raw = path.read_bytes()
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        q = urllib.parse.urlencode({"filename": path.name})
+        return self.upload(path.name, mime, raw), mime, len(raw), _image_size(raw)
+
+    def upload(self, name: str, mime: str, raw: bytes) -> str:
+        """Upload bytes under a name and return their mxc address."""
+        q = urllib.parse.urlencode({"filename": name})
         status, resp_raw = self.request(
             "POST",
             f"/_matrix/media/v3/upload?{q}",
             data=raw,
             content_type=mime,
-            timeout=30.0,
+            timeout=30.0 + len(raw) / 200_000,
         )
         if status >= 400:
             detail = resp_raw.decode("utf-8", errors="replace")
             sys.exit(f"HTTP {status} POST media upload: {detail}")
-        uri = json.loads(resp_raw.decode("utf-8"))["content_uri"]
-        return uri, mime, len(raw), _image_size(raw)
+        return json.loads(resp_raw.decode("utf-8"))["content_uri"]
 
 
 def linked_mentions(body: str, user_ids: list[str], members: Mapping[str, str]) -> str | None:
@@ -928,6 +935,33 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
             seg_len = struct.unpack(">H", data[i + 2 : i + 4])[0]
             i += 2 + seg_len
     return None
+
+
+def bot_answer(client: MatrixClient, rid: str, event_id: str, own: str) -> tuple[str, str] | None:
+    """The newest reply of the chat bot itself to a message, as its event ID and text. Posts of the tabs carry a mark and
+    do not count, nor does a line that only says a tab will answer. The post goes out when the room cannot be read."""
+    newest = None
+    if not own:
+        return newest
+    rq, eq = urllib.parse.quote(rid, safe=""), urllib.parse.quote(event_id, safe="")
+    only = urllib.parse.quote(json.dumps({"types": ["m.room.message"], "senders": [own]}, separators=(",", ":")), safe="")
+    with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+        seen = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/context/{eq}?limit=0", allow_error=True) or {}
+        token = seen.get("end")
+        for _ in range(ANSWER_PAGES):
+            if not token:
+                break
+            page = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?dir=f&limit=100&filter={only}&from={urllib.parse.quote(token, safe='')}",
+                              allow_error=True) or {}
+            for event in page.get("chunk") or []:
+                content = event.get("content") or {}
+                relates = content.get("m.relates_to")
+                above = relates.get("m.in_reply_to") if isinstance(relates, dict) else None
+                if (event.get("type") == "m.room.message" and event.get("sender") == own and not any(content.get(mark) is True for mark in (fish_replies.RELAY_KEY, PLACEHOLDER_KEY))
+                        and isinstance(above, dict) and above.get("event_id") == event_id and "m.new_content" not in content):
+                    newest = (str(event.get("event_id") or ""), str(content.get("body") or "")[:300])
+            token = page.get("end")
+    return newest
 
 
 def _fetch_room_messages(
@@ -1163,7 +1197,11 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
     else:
         body = " ".join(args.message).strip()
     image_paths = [Path(p).expanduser() for p in (args.image or [])]
-    if not body and not image_paths:
+    try:
+        documents = [fish_files.read_document(Path(p).expanduser()) for p in (getattr(args, "file", None) or [])]
+    except fish_files.FileError as error:
+        sys.exit(f"not sent: {error}")
+    if not body and not image_paths and not documents:
         sys.exit("empty message")
     places: list[dict] = []
     if getattr(args, "places", None):
@@ -1195,7 +1233,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
     if body and model_emoji:
         body = apply_model_emoji(body, model_emoji, known_emojis=cfg.model_emojis.values())
 
-    excluded = find_excluded_project(body, cfg)
+    excluded = find_excluded_project("\n".join([body, *(document.name for document in documents)]), cfg)
     if excluded and not args.force:
         sys.exit(f"refusing to post via fish-say: {excluded} — {cfg.exclude_reason}")
     if cfg.max_length > 0 and len(body) > cfg.max_length and not args.force:
@@ -1265,6 +1303,11 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         target_ev = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/event/{eq}", allow_error=True)
         if target_ev is None and not args.force:
             sys.exit(f"reply target {args.reply_to} not found in {rid} (pass --force to send anyway)")
+        # Not lifted by --force: the member would get two answers. A post by another command has no such option.
+        if hasattr(args, "bot_answer_seen") and (answered := bot_answer(client, rid, args.reply_to, cfg.bot_user_id)) and answered[0] != args.bot_answer_seen:
+            sys.exit(f"not sent: the chat bot has answered this message by itself. It said: {answered[1]!r}. "
+                     "Send only what adds to that or corrects it; a line that you are on it would be a second answer. "
+                     f"Then pass --bot-answer-seen '{answered[0]}'")
         relates = {"m.in_reply_to": {"event_id": args.reply_to}}
         if isinstance(target_ev, dict):
             reply_sender = str(target_ev.get("sender") or "")
@@ -1325,6 +1368,17 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         if relates and idx == 0 and (not body or getattr(args, "reply_image", False)):
             img_payload["m.relates_to"] = relates
         payloads.append(img_payload)
+    for document in documents:
+        file_payload: dict = {
+            "msgtype": "m.file",
+            "body": document.name,
+            "filename": document.name,
+            "url": f"mxc://dry-run/{document.name}" if args.dry_run else client.upload(document.name, document.mime, document.data),
+            "info": {"mimetype": document.mime, "size": document.size},
+        }
+        if relates and not payloads:
+            file_payload["m.relates_to"] = relates
+        payloads.append(file_payload)
 
     origin: fish_replies.Origin | None = None
     store: fish_replies.Store | None = None
@@ -1398,11 +1452,13 @@ def main(argv: list[str] | None = None) -> None:
     p_find.add_argument("--json", action="store_true", help="Output JSON")
     p_find.set_defaults(func=cmd_find)
 
-    p_send = sub.add_parser("send", help="Send a text and/or image message to a Matrix room")
+    p_send = sub.add_parser("send", help="Send a text, pictures and/or documents to a Matrix room")
     p_send.add_argument("room", help="Room ID, #alias/alias, or name substring")
     p_send.add_argument("--reply-to", help="Matrix event ID ($...) to reply to (auto-populates m.mentions)")
     p_send.add_argument("--mention", action="append", help="User display name or Matrix ID to include in m.mentions (repeatable)")
     p_send.add_argument("--image", action="append", help="Path to an image file to upload and send as m.image (repeatable)")
+    p_send.add_argument("--file", action="append", metavar="PATH", help=f"A plain document ({', '.join(sorted(fish_files.KINDS))}; "
+                        f"at most {fish_files.MAX_BYTES // 1_000_000} MB) to send as m.file (repeatable)")
     p_send.add_argument("--places", metavar="ITEMS_JSON", help="The items of the picture with their page, line, crop id, 反切 and 釋文, "
                         "kept in the post so that the bot can say where an item comes from")
     p_send.add_argument("--model", help="Override detected caller model for emoji tag (e.g. deepseek, gemini, gpt, claude, or 'none')")
@@ -1414,6 +1470,7 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--checked", metavar="TEXT", help="What was tried before asking members or saying it cannot be done (not posted)")
     p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
     p_send.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
+    p_send.add_argument("--bot-answer-seen", metavar="EVENT", help="You have read the chat bot's own answer to the message, and this post adds to it or corrects it")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
     p_send.add_argument("--reply-image", action="store_true", help="Let the first picture answer the post too")

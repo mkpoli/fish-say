@@ -256,6 +256,8 @@ _AGENT_GAVE_UP_RE = re.compile(
     r"|(?:我們|我们|我這邊|我这边|程式|程序)[^。！？\n]{0,10}(?:[改讀读打寫写]不(?:了|到|開|开)|無法|无法|沒辦法|没办法)"
     r"|\b(?:we|I|the publisher) (?:can(?:'|’)?t|cannot|(?:am|are|is) unable)\b"
     r"|\b(?:please|could (?:a|any|some)\w*)\b[^.!?\n]{0,80}\b(?:log in|sign in|by hand|clear the flag)\b", re.IGNORECASE)
+# What did not work back then is told in an apology, by an agent that has the work now.
+_BACK_THEN_RE = re.compile(r"(?:[當当]時|[當当]时|那[時时])[^，。！？\n]*")
 
 
 # What asks for something, in the words members use. It finds about half; the rest needs a reader.
@@ -267,6 +269,8 @@ _REQUEST_RE = re.compile(
 # Words of a request in talk that asks for nothing: opinions, forecasts, jokes, the writer's own typing.
 _TALK_RE = re.compile(
     r"建[議议]不要看|[應应][該该](?:過不了|过不了|[還还]?要[過过]?[幾几]年)|(?:再也?不|不再)需要|(?:[別别]|其他|其[餘余])的?[應应][該该][從从]"
+    r"|(?![^。！\n]{0,40}[嗎吗？?])(?:[應应][該该]就是|[應应][該该]是(?=[^，。！？?\n]{0,12}(?:引自|出自|[來来]自|抄自))"
+    r"|[應应][該该]就?(?:可以|能)(?![加上收改用看搜查]|[刪删]|[點点]|[顯显]示|[讓让]))"
     r"|[請请]我|[挺很太好真]麻[煩烦]|不方便[打輸输]|^我[說说]怎[麼么]|[甚什][麼么]都收")
 # What asks plainly, in brackets or to another member too.
 _PLAIN_REQUEST_RE = re.compile(
@@ -381,7 +385,7 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
             if _QUESTION_RE.search(re.sub(r"https?://\S+", " ", body)):
                 # Whether our own data or a second model had the answer takes reading, so these are one entry.
                 hits.append(Hit("agent-question", "Agents ask members questions; check that they tried to answer them first", repo, **place))
-            if _AGENT_GAVE_UP_RE.search(body):
+            if _AGENT_GAVE_UP_RE.search(_BACK_THEN_RE.sub("", body)):
                 key = hashlib.sha256(str(row["event_id"]).encode()).hexdigest()[:8]
                 hits.append(Hit(f"agent-gave-up:{key}", "An agent hands work to members or says it cannot do it", repo, **place))
             continue
