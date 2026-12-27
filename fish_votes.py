@@ -708,9 +708,15 @@ class Votes:
         return set() if len(wanted) < fr.QUOTE_MATCH else {row["ask"] for row in self.db.execute(
             "SELECT ask, body FROM ask_posts JOIN posts USING(event_id) WHERE only_for=''") if fr._plain(row["body"]).startswith(wanted)}
 
+    def _sure(self, body: str) -> bool:
+        """Whether an answer may be, or become by an edit, a yes: its quote fits one version alone, or it names the number."""
+        quoted, words = fr.split_quote(body)
+        return len(self._fits(quoted)) < 2 or bool(read_named(words, self.settings.repos, self.names)[0])
+
     @staticmethod
     def _same(quoted: str, text: str) -> bool:
-        """Whether a quote is of a post with this text, which stands between a heading and a link there."""
+        """Whether a quote is of a post with this text, which stands there before a link and under a heading, in each language."""
+        quoted, text = (re.sub(r"【[^】]*】|\[[^\]]*\?\]", "", part) for part in (quoted, text))
         at = quoted.find(text[:fr.QUOTE_MATCH]) if text else -1
         return at >= 0 and (quoted[at:].startswith(text) or text.startswith(quoted[at:]))
 
@@ -753,10 +759,7 @@ class Votes:
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
         if not self._human(sender, name):
             return ""
-        # No edit makes a yes of an answer whose quote fits two versions, unless it names the number.
-        quoted, words = fr.split_quote(content["body"])
-        sure = len(self._fits(quoted)) < 2 or bool(read_named(words, self.settings.repos, self.names)[0])
-        self._record(asks, event_id, sender, name, value, text, sure)
+        self._record(asks, event_id, sender, name, value, text, self._sure(content["body"]))
         if value != "unclear":
             return "vote"
         self._clarify([ask for ask in asks if ask["state"] == "open"], room_id, event_id, sender)
@@ -920,7 +923,7 @@ class Votes:
             asks, said = self._named(body, whole)
             more = [ask for ask in asks if ts >= ask["asked"] and (said != "yes" or self._seen(ask, ts)) and ask["id"] not in [vote["ask"] for vote in votes]]
             if more and said in ("yes", "no"):
-                self._record(more, target, sender, votes[0]["name"], said, text, True)
+                self._record(more, target, sender, votes[0]["name"], said, text, self._sure(body))
         return "vote"
 
     def _removed(self, sender: str, target: str) -> bool:

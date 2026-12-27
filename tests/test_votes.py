@@ -714,6 +714,30 @@ class Hearing(Base):
         self.hear(edit("$b", "可以", sender=SECOND))
         self.assertNotEqual(self.votes.standing(fresh)[SECOND][0], "yes")
 
+    def test_an_edit_carries_a_quoted_refusal_to_a_new_version_but_no_yes(self):
+        asks = [self.q]
+        self.worded("$q")
+        for name in ("$q2", "$q3"):
+            with self.store.db:
+                self.store.db.execute("UPDATE asks SET state='replaced' WHERE id=?", (asks[-1],))
+            asks.append(self.question(name))
+            self.worded(name)
+            if name == "$q2":
+                self.hear(self.quoting("$a", "不要"))
+        body = self.quoting("$a", "{}")["content"]["body"]
+        self.hear(edit("$a", body.replace("{}", "不要，有錯字")))
+        self.assertEqual(self.votes.standing(asks[-1])[MEMBER][0], "no")
+        self.hear(edit("$a", body.replace("{}", "可以")))
+        self.assertNotEqual(self.votes.standing(asks[-1]).get(MEMBER, ("",))[0], "yes")
+
+    def test_a_quote_in_four_languages_fits_the_question_going_out(self):
+        texts = ["收錄計畫的《說文通詁》補上作者杜肇綸、年代，並連到全本。", "收錄計畫의 《說文通詁》에 著者를 補充합니다.", "収録計画に著者を加えます。", "The entry gains its author."]
+        body = fr._plain("".join(head + text for head, text in zip(("【要不要上線？】", "【公開해도 될까요?】", "【公開していいですか？】", "[Should this go live?]"), texts)))
+        text = fr._plain(" ".join(texts))
+        self.assertTrue(self.votes._same(body[:60], text))
+        self.assertTrue(self.votes._same(body + "🔗https://gi", text))
+        self.assertFalse(self.votes._same(body[:40] + "別的事情", text))
+
     def test_a_question_withdrawn_after_an_earlier_version_still_gets_its_line(self):
         self.worded("$q")
         with self.store.db:
