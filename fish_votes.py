@@ -189,7 +189,7 @@ def read_named(text: str, repos: frozenset[str], names: tuple[str, ...] = ()) ->
         named.add((repo, int(found[2] or found[5])))
         # `…/pull/7/files/可以` is one address to its end, whatever its last part says.
         after = text[found.end():found.end() + 1]
-        glued.append(bool(found[3]) and found[3][-1] not in ",;:.!?)" and after.isalnum())
+        glued.append(bool(found[3]) and found[3][-1] not in ",;:.!)" and after.isalnum())
         return "\0"
     glued: list[bool] = []
     text = _NAMED.sub(take, text)
@@ -615,6 +615,13 @@ class Votes:
         """The rooms questions are asked in. An answer by number may come in any of them."""
         return {row[0] for row in self.db.execute("SELECT DISTINCT room_id FROM asks")}
 
+    def _seen(self, ask: sqlite3.Row, ts: Any) -> bool:
+        """Whether the room could see the question at that time. It is reserved a moment before it is posted."""
+        if ask["state"] == "asking" or not isinstance(ts, int):
+            return False
+        post = self.db.execute("SELECT ts FROM posts WHERE event_id=?", (ask["event_id"],)).fetchone()
+        return ts >= (post["ts"] if post else ask["asked"])
+
     def _named(self, body: str, value: str = "") -> tuple[list[sqlite3.Row], str]:
         """The questions whose pull requests a message names, and its answer to them. A number that fits two
         questions names neither.
@@ -645,7 +652,7 @@ class Votes:
                 or not isinstance(content.get("body"), str) or room_id not in self._rooms()):
             return ""
         asks, value = self._named(content["body"])
-        asks = [ask for ask in asks if ts >= ask["asked"] and not (skip and skip(ask, value))]
+        asks = [ask for ask in asks if ts >= ask["asked"] and (value != "yes" or self._seen(ask, ts)) and not (skip and skip(ask, value))]
         if not asks or value == "talk" or (skip and value == "unclear"):
             return ""
         known = {row[0] for row in self.db.execute("SELECT ask FROM votes WHERE event_id=?", (event_id,))}
@@ -809,7 +816,7 @@ class Votes:
                 asks, said = self._named(body)
                 if said in ("yes", "no") and vote["ask"] in [ask["id"] for ask in asks]:
                     value = said
-            if value == "yes" and not vote["may_agree"]:
+            if value == "yes" and not (vote["may_agree"] and self._seen(self.ask(vote["ask"]), ts)):
                 value = "unclear"
             if value != vote["value"] or value != "yes":
                 with self.db:
@@ -819,8 +826,10 @@ class Votes:
                                     (value, text, self._moment(), target, vote["ask"]))
                 self.log("edited", vote["ask"], account=sender, value=value, message=target)
         if plain and isinstance(ts, int) and all(vote["removed"] != 1 for vote in votes):
-            asks, said = self._named(body)
-            more = [ask for ask in asks if ts >= ask["asked"] and ask["id"] not in [vote["ask"] for vote in votes]]
+            # A refusal holds every question it names, as it does in a new message.
+            whole = "no" if read_answer(fr.split_quote(body)[1], self.names) == "no" else ""
+            asks, said = self._named(body, whole)
+            more = [ask for ask in asks if ts >= ask["asked"] and (said != "yes" or self._seen(ask, ts)) and ask["id"] not in [vote["ask"] for vote in votes]]
             if more and said in ("yes", "no"):
                 self._record(more, target, sender, votes[0]["name"], said, text, True)
         return "vote"

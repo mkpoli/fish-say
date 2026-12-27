@@ -627,6 +627,34 @@ class Hearing(Base):
         self.hear(message("$b", "#7可以"))
         self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "yes")
 
+    def test_a_yes_from_before_the_post_is_not_found_later(self):
+        fresh = self.going_out()
+        early = message("$a", "#7可以")
+        self.hear(early)
+        self.now += 1000
+        self.votes.posted(fresh, "$again")
+        self.client.earlier = [early]
+        self.now += MINUTE
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.votes.votes(fresh), [])
+
+    def test_a_refusal_turned_into_a_yes_does_not_agree_to_an_unseen_version(self):
+        fresh = self.going_out()
+        self.hear(message("$a", "#7不要"), edit("$a", "#7可以"))
+        self.now += 1000
+        self.votes.posted(fresh, "$again")
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "")
+        self.assertEqual(self.votes.tally(self.votes.ask(fresh))[0], "open")
+        self.hear(edit("$a", "可以，#7可以"))
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "yes")
+
+    def test_an_answer_edited_into_a_refusal_holds_the_version_going_out(self):
+        self.hear(message("$a", "可以", to="$q"))
+        fresh = self.going_out()
+        self.hear(edit("$a", "不要，#7可以明天再合"))
+        self.votes.posted(fresh, "$again")
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "no")
+
     def test_a_yes_for_a_number_that_also_goes_out_elsewhere_counts_for_neither(self):
         self.make(repos=frozenset({REPO, "mkpoli/tool"}))
         other = self.going_out("mkpoli/tool")
@@ -635,7 +663,7 @@ class Hearing(Base):
 
     def test_the_end_of_an_address_is_no_answer(self):
         base = f"https://github.com/{REPO}/pull/7"
-        for text, value in ((base + "/files/可以", "talk"), (base + "/可以", "talk"), (base + "?x=可以", "talk"), (base + "/files/不要", "no"),
+        for text, value in ((base + "/files/可以", "talk"), (base + "/可以", "talk"), (base + "?x=可以", "talk"), (base + "?可以", "talk"), (base + "/files/不要", "no"),
                             (base + "可以", "yes"), (base + " 可以", "yes"), (base + "/files 可以", "yes"), (base + "/files，可以", "yes"),
                             (base + "/files\n可以", "yes"), (base + "/files。可以", "yes")):
             with self.subTest(text=text):
