@@ -28,6 +28,7 @@ MAX_AGE = 7 * DAY
 MAX_TITLE, MAX_BODY = 200, 12_000
 PER_HOUR, PER_DAY = 10, 40
 MAX_TRIES = 5
+FULL = "many issues were opened just now; this one is opened by itself as soon as there is room"
 
 _REPO_RE = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
 _CODE_RE = re.compile(r"((?:^|(?<=\n))```[^`\n]*\n.*?(?:\n```|\Z)|(?<![\\`])`[^`\n]+`(?!`))", re.DOTALL)
@@ -190,6 +191,11 @@ class Issues:
         if why:
             self._set(row, state="refused", why=why, told=0, next=0)
             return
+        room = self._room_at(row)
+        if room:
+            # Said once; it is opened by itself when there is room.
+            self._set(row, state="late", why=FULL, next=room, told=row["told"] if row["state"] == "late" else 0)
+            return
         # Written down before anything is sent: after a stop in the middle, the mark shows whether the issue exists.
         self._set(row, state="opening", tries=row["tries"] + 1)
         self.job = row["id"], self.pool.submit(self._work, dict(row), f"<!-- from-chat {row['mark']} -->")
@@ -235,11 +241,19 @@ class Issues:
             return f"the text holds {found}"
         if self.excluded and any(self.excluded.search(read) for read in fr.readings(text)):
             return "the text names a project that is kept apart"
-        now = fr.now_ms()
-        for span, limit in ((3_600_000, PER_HOUR), (DAY, PER_DAY)):
-            if not row["tries"] and self.db.execute("SELECT count(*) FROM issues WHERE opened>?", (now - span,)).fetchone()[0] >= limit:
-                return "too many issues were opened just now; send it again later"
+        if not row["tries"] and row["state"] == "new" and self.db.execute(
+                "SELECT count(*) FROM issues WHERE state='late' AND tries=0").fetchone()[0] >= PER_DAY:
+            return "too many issues are waiting; send it again tomorrow"
         return ""
+
+    def _room_at(self, row: sqlite3.Row) -> int:
+        """When the next issue may be opened, or 0 for now."""
+        now, at = fr.now_ms(), 0
+        for span, limit in ((3_600_000, PER_HOUR), (DAY, PER_DAY)):
+            last = self.db.execute("SELECT opened FROM issues WHERE opened>? ORDER BY opened DESC LIMIT 1 OFFSET ?", (now - span, limit - 1)).fetchone()
+            if last and not row["tries"]:
+                at = max(at, last[0] + span)
+        return at
 
     def _set(self, row: sqlite3.Row, **values: Any) -> None:
         with self.db:

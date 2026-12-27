@@ -278,8 +278,21 @@ class Opening(Base):
         with mock.patch.object(fi, "PER_HOUR", 2):
             for n in range(3):
                 self.ask(f"$m{n}")
-        self.assertEqual(len(self.github.made), 2)
-        self.assertIn("later", self.answers()[-1]["why"])
+            self.assertEqual(len(self.github.made), 2)
+            self.assertEqual((self.answers()[-1]["state"], self.answers()[-1]["why"]), ("failed", fi.FULL))
+            said, start = len(self.answers()), fr.now_ms()
+            for minutes, made in ((30, 2), (61, 3)):
+                with mock.patch.object(fr, "now_ms", lambda: start + minutes * 60_000):
+                    self.work()
+                self.assertEqual(len(self.github.made), made)
+        # Told once that it waits, and once that it is open.
+        self.assertEqual([answer["state"] for answer in self.answers()[said:]], ["opened"])
+
+    def test_the_row_of_the_waiting_has_an_end(self):
+        with mock.patch.object(fi, "PER_HOUR", 1), mock.patch.object(fi, "PER_DAY", 2):
+            for n in range(4):
+                self.ask(f"$m{n}")
+        self.assertEqual([answer["state"] for answer in self.answers()], ["opened", "failed", "failed", "refused"])
 
     def test_an_answer_that_was_not_sent_is_sent_later(self):
         self.client.fail = True
