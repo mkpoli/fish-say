@@ -438,6 +438,40 @@ class Hearing(Base):
         self.votes.catch_up(lambda *_: "x")
         self.assertEqual(self.verdict(), "no")
 
+    def test_unclear_words_do_not_outdate_an_earlier_objection(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7不要"), message("$b", "#7可以", sender=SECOND)]
+        self.hear(message("$c", "這是什麼", to="$q"), message("$d", "這是什麼", to="$q", sender=SECOND))
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual([self.votes.standing(self.q)[who][0] for who in (MEMBER, SECOND)], ["no", ""])
+
+    def test_an_edit_from_before_a_question_is_no_answer_to_it(self):
+        self.hear(message("$a", "#7可以"))
+        late = edit("$a", "#7可以！")
+        self.now += MINUTE
+        fresh = self.question("$again", diff="other")
+        self.listener.handle(ROOM, late)
+        self.assertEqual(self.votes.votes(fresh), [])
+
+    def test_a_reply_to_a_closed_question_may_name_an_open_one(self):
+        other = self.question("$q8", number=8)
+        self.votes.move(self.q, "merged")
+        self.hear(message("$a", "#8不要", to="$q"))
+        self.assertEqual(self.votes.standing(other)[MEMBER][0], "no")
+
+    def test_merge_check_waits_for_earlier_messages(self):
+        self.store.set(voting="1")
+        self.client.down = True
+        self.assertFalse(self.votes.catch_up(lambda *_: "x"))
+        with mock.patch.object(self.listener, "_get", return_value={"next_batch": "t"}):
+            self.listener.cycle(0)
+            self.assertEqual(self.store.setting("voting"), "0")
+            self.client.down = False
+            self.assertTrue(self.votes.catch_up(lambda *_: "x"))
+            self.assertEqual(self.store.setting("voting"), "1")
+            self.listener.cycle(0)
+        self.assertEqual(self.store.setting("voting"), "1")
+
     def test_answers_heard_in_one_moment_keep_their_order(self):
         self.now += MINUTE
         self.client.earlier = [message("$a", "#7不要"), message("$b", "#7可以"), edit("$a", "#7不要，有錯字")]

@@ -394,6 +394,7 @@ class Votes:
         self._early: list[tuple[int, set[str], str, dict[str, Any], Callable[..., str]]] = []
         self._polled: dict[int, float] = {}
         self._last = 0
+        self.caught_up = False
         self._newcomers: dict[str, float] = {}
         fr.make_tables(self.db, """
             CREATE TABLE IF NOT EXISTS asks(
@@ -539,7 +540,7 @@ class Votes:
         if not fr.EVENT_ID_RE.fullmatch(event_id):
             return ""
         if relates.get("rel_type") == "m.replace":
-            heard = self._edited(sender, str(relates.get("event_id") or ""), content)
+            heard = self._edited(sender, str(relates.get("event_id") or ""), content, event.get("origin_server_ts"))
             if not heard:
                 self._hold(room_id, event, name_of, relates.get("event_id"))
             return heard
@@ -560,8 +561,8 @@ class Votes:
         if room_id not in self._rooms():
             return ""
         if ask["state"] not in ("open", "approved", "coordinator"):
-            # The vote is over; what is said now is an ordinary answer for the tab.
-            return ""
+            # The vote is over; what is said now is an ordinary answer for the tab, unless it names another question.
+            return self._hear_named(room_id, event, name_of)
         if self.db.execute("SELECT 1 FROM votes WHERE event_id=?", (event_id,)).fetchone():
             return "vote"
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
@@ -619,7 +620,7 @@ class Votes:
         return [asks[number] for number in sorted(asks)], value
 
     def _hear_named(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str],
-                    skip: Callable[[sqlite3.Row], bool] | None = None) -> str:
+                    skip: Callable[[sqlite3.Row, str], bool] | None = None) -> str:
         """Record a message that names pull requests asked about and says yes or no to them. One that mixes the
         two, sets a condition or asks is `unclear` and is asked about once; other words about them are talk.
         With `skip`, the message is an old one, and only a plain answer is taken from it."""
@@ -628,7 +629,7 @@ class Votes:
                 or not isinstance(content.get("body"), str) or room_id not in self._rooms()):
             return ""
         asks, value = self._named(content["body"])
-        asks = [ask for ask in asks if ts >= ask["asked"] and not (skip and skip(ask))]
+        asks = [ask for ask in asks if ts >= ask["asked"] and not (skip and skip(ask, value))]
         if not asks or value == "talk" or (skip and value == "unclear"):
             return ""
         if self.db.execute("SELECT 1 FROM votes WHERE event_id=?", (event_id,)).fetchone():
@@ -651,16 +652,20 @@ class Votes:
         except NotYet as error:
             self.say(f"earlier answers wait: {error}")
             return False
+        self.caught_up = True
+        self.store.set(voting="1")
         return True
 
     def _catch_up(self, name_of: Callable[[str, str, Any], str]) -> None:
         waiting = self.asks("open", "approved", "coordinator")
         if not waiting:
             return
-        answered: dict[tuple[int, str], int] = {}
+        # When each person last answered: any answer outdates an earlier yes, but unclear words leave an earlier no.
+        answered: dict[tuple[int, str, str], int] = {}
         for ask in waiting:
             for vote in self.votes(ask["id"]):
-                answered[ask["id"], self.settings.person(vote["account"])] = vote["ts"]
+                for value in ("yes",) if vote["value"] == "unclear" else ("yes", "no"):
+                    answered[ask["id"], self.settings.person(vote["account"]), value] = vote["ts"]
         since = min(ask["asked"] for ask in waiting)
         wanted = urllib.parse.quote(json.dumps({"types": ["m.room.message"]}), safe="")
         events: list[tuple[int, str, dict[str, Any]]] = []
@@ -686,11 +691,11 @@ class Votes:
                 relates = relates if isinstance(relates, dict) else {}
                 if relates.get("rel_type") == "m.replace":
                     if relates.get("event_id") in heard:
-                        self._edited(event["sender"], relates["event_id"], event["content"])
+                        self._edited(event["sender"], relates["event_id"], event["content"], event["origin_server_ts"])
                 elif fr.EVENT_ID_RE.fullmatch(event["event_id"]) and self._hear_named(
                         room_id, event, name_of,
-                        lambda ask, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
-                        ts <= answered.get((ask["id"], who), 0)):
+                        lambda ask, value, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
+                        ts <= answered.get((ask["id"], who, value), 0)):
                     heard.add(event["event_id"])
 
     def _hold(self, room_id: str, event: dict[str, Any], name_of: Callable[..., str], *about: Any) -> None:
@@ -728,7 +733,7 @@ class Votes:
                 self._early = pending
                 raise
 
-    def _edited(self, sender: str, target: str, content: Mapping[str, Any]) -> str:
+    def _edited(self, sender: str, target: str, content: Mapping[str, Any], ts: Any) -> str:
         votes = self.db.execute("SELECT * FROM votes WHERE event_id=? AND account=?", (target, sender)).fetchall()
         if not votes:
             return ""
@@ -751,9 +756,9 @@ class Votes:
                                     "WHERE event_id=? AND ask=?",
                                     (value, text, self._moment(), target, vote["ask"]))
                 self.log("edited", vote["ask"], account=sender, value=value, message=target)
-        if plain:
+        if plain and isinstance(ts, int):
             asks, said = self._named(body)
-            more = [ask for ask in asks if ask["id"] not in [vote["ask"] for vote in votes]]
+            more = [ask for ask in asks if ts >= ask["asked"] and ask["id"] not in [vote["ask"] for vote in votes]]
             if more and said in ("yes", "no"):
                 self._record(more, target, sender, votes[0]["name"], said, text, True)
         return "vote"

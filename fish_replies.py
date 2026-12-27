@@ -596,7 +596,7 @@ class Listener:
         if self.votes:
             self.votes.replay()
         self.store.set(since=token, alive=str(now_ms()), receipts="1" if self.settings.receipts else "0",
-                       voting="1" if self.votes else "0", read_to=str(read_to))
+                       voting="1" if self.votes and self.votes.caught_up else "0", read_to=str(read_to))
 
     def _types(self) -> list[str]:
         return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *(["m.reaction"] if self.votes else [])]
@@ -930,16 +930,13 @@ class Listener:
         self.store.recover()
         failures = 0
         pruned = 0.0
-        caught_up = False
         while True:
             try:
                 self.cycle(0 if once else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
                 if self.votes:
-                    if not caught_up:
-                        caught_up = self.votes.catch_up(self._name)
                     # Only after a sync that succeeded, so a late objection has been read.
-                    if caught_up:
+                    if self.votes.caught_up or self.votes.catch_up(self._name):
                         self.votes.tick()
             except (ListenError, sqlite3.OperationalError) as error:
                 if once or getattr(error, "status", 0) in (401, 403):
