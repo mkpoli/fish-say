@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fish_files
 import fish_say
 
-PDF = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n"
+PDF = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\nstartxref\n9\n%%EOF\n"
 HOME = "/ho" + "me/somebody/list"
 
 
@@ -28,6 +29,12 @@ def workbook(**more: str) -> bytes:
         for name, text in parts.items():
             book.writestr(name, text)
     return out.getvalue()
+
+
+def packed(head: bytes, content: bytes) -> bytes:
+    """A PDF with one compressed stream."""
+    data = zlib.compress(content)
+    return PDF.replace(b"trailer", b"2 0 obj << %s /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream endobj\ntrailer" % (head, len(data), data))
 
 
 class Folder(unittest.TestCase):
@@ -82,7 +89,30 @@ class DocumentTests(Folder):
         with mock.patch.object(fish_files, "MAX_UNPACKED", 20):
             self.assertIn("too much", self.refused("a.xlsx", workbook()))
 
+    def test_what_a_file_hides_is_found(self) -> None:
+        self.assertIn("/JavaScript", self.refused("a.pdf", packed(b"/Type /ObjStm", b"3 0 << /S /JavaScript >>")))
+        self.assertIn("computer", self.refused("a.pdf", packed(b"", HOME.encode() + b"/x")))
+        fish_files.read_document(self.put("b.pdf", packed(b"", b"(The /JavaScript entry is described here.) Tj")))
+        rels = '<R><Relationship Type="http://example.org/relationships/externalLink" Target="links/book1.xml"/></R>'
+        self.assertIn("externalLink", self.refused("a.xlsx", workbook(**{"xl/_rels/workbook.xml.rels": rels})))
+        self.assertIn("calls something", self.refused("a.xlsx", workbook(**{"xl/worksheets/sheet2.xml": '<f>WEBSERVICE("https://example.org")</f>'})))
+        self.assertIn("entities", self.refused("a.xlsx", workbook(**{"xl/styles.xml": "<!DOCTYPE a>"})))
+        spelled = "".join(f"&#{ord(char)};" for char in HOME)
+        self.assertIn("computer", self.refused("a.xlsx", workbook(**{"xl/sharedStrings.xml": f"<t>{spelled}</t>"})))
+        self.assertIn("computer", self.refused("a.xlsx", workbook(**{"xl/sharedStrings.xml": f"<t>{HOME[:4]}</t><t>{HOME[4:]}</t>"})))
+        for cell in ('"=WEBSERVICE(""https://example.org"")"', "=cmd|' /C calc'!A0", "字;+SUM(1)"):
+            self.assertIn("formula", self.refused("a.csv", cell.encode()))
+        fish_files.read_document(self.put("c.csv", "-5,+3,=,＝,⿰木目 (上),- 見(下)\n".encode()))
+
+    def test_a_shell_of_a_document_is_refused(self) -> None:
+        self.assertIn("no complete PDF", self.refused("a.pdf", b"%PDF-1.7\nthis is not a PDF\n%%EOF\n"))
+        self.assertIn("damaged", self.refused("a.xlsx", workbook(**{"xl/workbook.xml": "not XML"})))
+
     def test_private_details_are_refused(self) -> None:
+        for text in ("/mnt/c/Users/x", "/root/.ssh/id", "見~/.config/x", "~/list.csv"):
+            self.assertIn("computer", self.refused("a.txt", text.encode()))
+        for text in ("@alice:matrix.example.org", "@telegram_alice_smith:example.org"):
+            self.assertIn("chat member", self.refused("a.txt", text.encode()))
         self.assertIn("computer (in docProps/app.xml)", self.refused("a.xlsx", workbook(**{"docProps/app.xml": HOME})))
         self.assertIn("computer", self.refused("a.csv", rb"C:\Users\somebody\x"))
         self.assertIn("computer", self.refused("a.pdf", PDF.replace(b"/Type", b"/Title (" + HOME.encode() + b") /Type")))
