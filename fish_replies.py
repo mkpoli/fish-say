@@ -161,6 +161,20 @@ def split_quote(body: str) -> tuple[str, str]:
     return ("\n".join(quoted), rest) if quoted and rest else ("", body.strip())
 
 
+# 「（鱼不用看这条）」: the writer wants the line left alone. Only as a note in brackets or as the whole line, since 「我说了鱼不用看这条，
+# 但鱼还是在传递」 is meant for her. The note speaks of the line itself: 「鱼不用管这个了」 and 「鱼不用看这本书」 tell a tab what to do.
+_LEAVE = (r"(?:大?[肥笨傻]?[鱼魚鯨鲸]|大肥)(?:姐姐|妹妹|们|們)?[，, ]?(?:你|您)?(?:就|都)?(?:不用|不必|不需要|[无無]需|不要|[别別]|勿)(?:再)?"
+          r"(?:(?:看|[读讀])(?:我)?(?:[这這此上下][一两兩几幾]?(?:[条條则則句段]|消息|[讯訊]息|信息|[话話]))?|(?:理|管|回[复復覆]?)(?:我)?[这這此上下][一两兩几幾]?(?:[条條则則句段]|消息|[讯訊]息|信息|[话話]))"
+          r"(?:了|啦|哦|喔|哈|的|就好|就行)?")
+_LEFT_OUT_RE = re.compile(rf"[（(【\[]\s*{_LEAVE}[。！!～~]*\s*[）)】\]]|\A\s*{_LEAVE}[。！!～~]*\s*\Z", re.IGNORECASE)
+
+
+def left_out(text: str) -> str | None:
+    """What a line says besides the note that the fish need not read it, or None without such a note."""
+    rest, notes = _LEFT_OUT_RE.subn(" ", text)
+    return rest.strip() if notes else None
+
+
 def _plain(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
@@ -683,7 +697,9 @@ class Listener:
             if self.issues:
                 self.issues.hear(room_id, event)
             return
-        if self.votes and self.votes.hear(room_id, event, self._name) == "vote":
+        rest = left_out(split_quote(str(content.get("body") or ""))[1]) if event.get("type") == "m.room.message" and "m.new_content" not in content else None
+        # Of a line that is to be left alone only a refusal is still taken, since a merge must not pass over it.
+        if self.votes and (rest is None or self.votes.refuses(rest)) and self.votes.hear(room_id, event, self._name) == "vote":
             ts = event.get("origin_server_ts")
             if (event.get("type") == "m.room.message" and "m.new_content" not in content and self.settings.receipts
                     and isinstance(ts, int) and self._age(event, ts) <= RECEIPT_MAX_AGE_MS):
@@ -716,6 +732,11 @@ class Listener:
                                 relay=sender == self.user_id and content.get(RELAY_KEY) is True)
             return
         quoted, text = split_quote(body)
+        if rest is not None:
+            if thread:
+                # What others answer to it still belongs to the post.
+                self.store.link(event_id, thread[0]["event_id"], bot=False, relay=False)
+            return
         direct = to_relay = False
         if thread:
             post, direct, to_relay = thread
@@ -769,7 +790,8 @@ class Listener:
         above = relates.get("m.in_reply_to")
         named = [value for value in (relates.get("event_id"), above.get("event_id") if isinstance(above, dict) else None)
                  if isinstance(value, str)]
-        if "m.new_content" in words or relates.get("rel_type") == "m.replace" or self.store.in_a_vote(*named):
+        if ("m.new_content" in words or relates.get("rel_type") == "m.replace" or self.store.in_a_vote(*named)
+                or left_out(split_quote(words["body"])[1]) is not None):
             return
         if kept is None and not self.store.seen(event_id):
             self._keep(room_id, said, post, "handed", split_quote(words["body"])[1], direct=True, to_relay=True, handover=event)

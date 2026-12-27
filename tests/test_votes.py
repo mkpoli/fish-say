@@ -782,6 +782,15 @@ class Hearing(Base):
         self.hear(self.quoting("$b", "不要"))
         self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "no")
 
+    def test_a_line_not_for_the_fish_is_no_answer_unless_it_refuses(self):
+        before = len(self.client.sent)
+        self.hear(message("$a", "还行（鱼不用看这条）", to="$q"), message("$b", "可以（鱼不用看这条）", to="$q"),
+                  message("$c", "（鱼不用看这条）#7可以"))
+        self.assertEqual((self.votes.votes(self.q), len(self.client.sent)), ([], before))
+        self.assertEqual(fv.read_answer("可以（鱼不用看这条）"), "unclear")
+        self.hear(message("$d", "不要上線（鱼不用看这条）", to="$q", sender=SECOND))
+        self.assertEqual(self.votes.standing(self.q)[SECOND][0], "no")
+
     def rows(self):
         return [tuple(row) for row in self.store.db.execute("SELECT * FROM votes ORDER BY ask, event_id")]
 
