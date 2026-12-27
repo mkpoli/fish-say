@@ -146,6 +146,10 @@ _PARTICLES = re.compile(r"(?<=.)[啦吧呀啊的哦喔噢呢了哈嗯]+$")
 def read_answer(text: str, names: tuple[str, ...] = ()) -> str:
     """`yes`, `no`, `change` (a yes with a condition) or `unclear`. A yes needs every part of the message
     to be a known yes or thanks; anything that sounds like a refusal is a no."""
+    rest = fr.left_out(text)
+    if rest is not None:
+        # A line the fish need not read agrees to nothing, and its note is no refusal.
+        return "no" if read_answer(rest, names) == "no" else "unclear"
     text = unicodedata.normalize("NFKC", fr.clean_text(text)).casefold()
     text = re.sub(r"[\ufe00-\ufe0f\U0001f3fb-\U0001f3ff\U000e0100-\U000e01ef]", "", text)
     text = re.sub(r"https?://\S+", " link ", text)
@@ -641,6 +645,9 @@ class Votes:
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO clarified VALUES(?,?)", once)
         return "vote"
+
+    def refuses(self, text: str) -> bool:
+        return read_answer(text, self.names) == "no"
 
     def _moment(self) -> int:
         """Now, and later than every moment given before, so that answers keep the order they were heard in."""

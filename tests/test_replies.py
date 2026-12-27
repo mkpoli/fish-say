@@ -170,6 +170,12 @@ class Matching(Base):
                   message("$b", "我说了鱼不用看这条，但鱼还是在传递", to="$post"))
         self.assertEqual([r["event_id"] for r in self.rows()], ["$b"])
 
+    def test_the_note_speaks_of_the_line_itself(self):
+        for text in ("还行（鱼不用看这条）", "鱼不用看这条", "（大肥魚不用看這則）哈哈", "(鱼别看)", "（鱼不用回复这条）嗯"):
+            self.assertIsNotNone(fr.left_out(text), text)
+        for text in ("鱼不用管这个了", "大肥鱼，不用看这本书了", "鱼不要回复了", "这个字不对（鱼不用管部件）", "我说了鱼不用看这条，但鱼还是在传递"):
+            self.assertIsNone(fr.left_out(text), text)
+
     def test_edits_repeats_and_bridge_copies_count_once(self):
         first = message("$a", "wrong stroke", to="$post")
         edit = message("$e", "* wrong stroke!", to="$post", **{"m.new_content": {"body": "wrong stroke!"}})
