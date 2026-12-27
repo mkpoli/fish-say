@@ -1,0 +1,163 @@
+"""Before a post that makes the IDS bot draw, or that is about the drawing engine: do the sites draw with the
+newest engine, and has the sender seen the cards the members will get?"""
+
+from __future__ import annotations
+
+import base64
+import dataclasses
+import hashlib
+import importlib.util
+import json
+import re
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+MAX_CARD = 10 * 1024 * 1024
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+_PYTHON_RE = re.compile(r"(?<![a-z])python(?![a-z])", re.IGNORECASE)
+_STYLE_RE = re.compile(r"木[版板][體体]?|[宋明楷][體体]|仿宋|手[寫写書书][體体]|筆寫|明朝|教科書体|목판|명조|해서|(?<![a-z])(?:woodblock|serif|fangsong|regular script|pen[- ]writing)(?![a-z])",
+                       re.IGNORECASE)
+
+
+class CardError(Exception):
+    """Why a post is held, in words for its sender."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Settings:
+    engine: str
+    sites: tuple[tuple[str, str], ...]
+    bot: Path
+    folder: Path
+    about: re.Pattern[str]
+    workflow: str
+
+    @classmethod
+    def load(cls, raw: Mapping[str, Any] | None) -> Settings | None:
+        if raw is None:
+            return None
+        known = {"engine", "sites", "bot", "folder", "about", "workflow"}
+        if set(raw) - known:
+            raise ValueError(f"[cards] unknown setting {', '.join(sorted(set(raw) - known))}")
+        sites = raw.get("sites")
+        if (not re.fullmatch(r"[\w.-]+/[\w.-]+", str(raw.get("engine") or "")) or not isinstance(sites, dict) or not sites or not raw.get("bot")
+                or any(not str(address).startswith("https://") for address in sites.values())):
+            raise ValueError("[cards] engine, sites and bot are required")
+        return cls(str(raw["engine"]), tuple((str(name), str(address)) for name, address in sites.items()), Path(str(raw["bot"])).expanduser(),
+                   Path(str(raw.get("folder") or "~/.local/share/fish-say/cards")).expanduser(),
+                   re.compile(str(raw.get("about") or r"$^"), re.IGNORECASE),
+                   str(raw.get("workflow") or "package.yml"))
+
+
+def get(address: str) -> tuple[bytes, Mapping[str, str]]:
+    asked = urllib.request.Request(address, headers={"User-Agent": "fish-say", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(asked, timeout=30) as answer:
+        data = answer.read(MAX_CARD + 1)
+        if len(data) > MAX_CARD:
+            raise ValueError("too large")
+        return data, answer.headers
+
+
+def ask_github(path: str, run: Callable[..., Any] = subprocess.run) -> Any:
+    done = run(["gh", "api", path], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, cwd=Path(__file__).resolve().parent)
+    if done.returncode:
+        raise ValueError("GitHub did not answer")
+    return json.loads(done.stdout)
+
+
+def read_bot(path: Path) -> Any:
+    """The IDS bot's own code, so that the descriptions found here are the ones it answers."""
+    spec = importlib.util.spec_from_file_location("ids_bot_rules", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("no such module")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Gate:
+    def __init__(self, settings: Settings, *, get: Callable[[str], tuple[bytes, Mapping[str, str]]] = get,
+                 github: Callable[[str], Any] = ask_github, bot: Any = None) -> None:
+        self.settings, self.get, self.github, self._bot = settings, get, github, bot
+
+    def check(self, body: str, seen: str = "") -> None:
+        """Return when the post may go out; CardError says what to do first."""
+        try:
+            bot = self._bot or read_bot(self.settings.bot)
+            wanted = bot.wanted({"type": "m.room.message", "sender": "", "content": {"msgtype": "m.text", "body": body}}, "-")
+        except Exception as error:  # Another project's code: whatever it raises, the post is held.
+            raise CardError(f"the IDS bot's rules could not be read ({type(error).__name__}); see [cards] bot in the config") from None
+        about = bool(self.settings.about.search(body))
+        if not wanted and not about:
+            return
+        if wanted and about:
+            other = _PYTHON_RE.search(body) or _STYLE_RE.search(body)
+            if other:
+                raise CardError(f"the IDS bot will draw {' '.join(wanted)}, always in Sans and with the website's engine, so its card cannot show "
+                                f"what this post says about {other[0]!r}. Leave the description out, or add your own picture and the "
+                                "https://ids.mkpo.li/ link of the description: then the bot stays silent")
+        commits = self._versions()
+        if wanted:
+            self._cards(bot, wanted, commits, seen)
+
+    def _newest(self) -> str:
+        """The commit of the newest engine package. It moves only when a file of the package changes."""
+        engine = f"repos/{self.settings.engine}"
+        try:
+            runs = self.github(f"{engine}/actions/workflows/{self.settings.workflow}/runs?branch=main&per_page=1")["workflow_runs"]
+            state, end = (runs[0]["status"], runs[0]["conclusion"]) if runs else ("", "")
+            package = json.loads(base64.b64decode(self.github(f"{engine}/contents/package.json?ref=package")["content"]))
+            commit = str(package["gitHead"])
+            if not _COMMIT_RE.fullmatch(commit):
+                raise ValueError
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+            raise CardError(f"the newest {self.settings.engine} could not be read ({type(error).__name__}); try again") from None
+        if state != "completed":
+            raise CardError(f"a new package of {self.settings.engine} is being built; try again when it is done")
+        if end != "success":
+            raise CardError(f"the last package build of {self.settings.engine} did not succeed ({end}); repair it first, then post")
+        return commit
+
+    def _versions(self) -> set[str]:
+        """The engine commit the sites draw with, when all of them have the newest."""
+        newest, behind = self._newest(), []
+        for name, address in self.settings.sites:
+            try:
+                commit = str(json.loads(self.get(address)[0])["han_compose"])
+                if not _COMMIT_RE.fullmatch(commit):
+                    raise ValueError
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                raise CardError(f"{name} does not say which engine it draws with ({type(error).__name__}); try again when it does") from None
+            if commit != newest:
+                behind.append(f"{name} draws with {commit[:8]}, the newest is {newest[:8]}")
+        if behind:
+            raise CardError("an engine is out of date: " + "; ".join(behind) + ". Update and deploy it first, then post")
+        return {newest}
+
+    def _cards(self, bot: Any, wanted: list[str], commits: set[str], seen: str) -> None:
+        self.settings.folder.mkdir(parents=True, exist_ok=True)
+        lines, whole = [], hashlib.sha256()
+        for description in wanted:
+            try:
+                data, headers = self.get(bot.card_url(description))
+            except (OSError, ValueError) as error:
+                raise CardError(f"the card of {description} could not be fetched ({type(error).__name__}); the bot would post none or an old one") from None
+            if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise CardError(f"the card of {description} is no picture")
+            drawn = str(headers.get("x-han-compose") or "")
+            if drawn not in commits:
+                raise CardError(f"the card of {description} was drawn with {drawn[:8] or 'an unknown engine'}, older than the site; try again later")
+            place = self.settings.folder / bot.card_filename(description)
+            place.write_bytes(data)
+            whole.update(description.encode() + b"\0" + data)
+            lines.append(f"  {description}  {place}")
+        mark = whole.hexdigest()[:10]
+        if seen != mark:
+            raise CardError("the IDS bot will answer this post with these cards. Look at each picture:\n" + "\n".join(lines)
+                            + f"\nIf they show what the post says, send it again with --cards-seen {mark}"
+                            + (" (the cards have changed since you looked)" if seen else ""))

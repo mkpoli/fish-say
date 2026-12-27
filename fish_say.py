@@ -43,6 +43,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
+import fish_cards
 import fish_findings
 import fish_replies
 import fish_votes
@@ -147,6 +148,7 @@ class Config:
     model_emojis: dict[str, str] = dataclasses.field(default_factory=lambda: dict(MODEL_EMOJIS))
     replies: fish_replies.Settings = dataclasses.field(default_factory=fish_replies.Settings)
     findings: fish_findings.Settings | None = None
+    cards: fish_cards.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -230,6 +232,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         model_emojis=merged_emojis,
         replies=fish_replies.Settings.load(raw["replies"] if isinstance(raw.get("replies"), dict) else {}),
         findings=fish_findings.Settings.load(raw["findings"], merged_emojis.values()) if isinstance(raw.get("findings"), dict) else None,
+        cards=fish_cards.Settings.load(raw.get("cards")),
     )
 
 
@@ -1109,7 +1112,7 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Config) -> None:
         cmd_send(argparse.Namespace(
             room=room_id, message=[body], image=images, notify_tab=notify_tab, reply_to=args.reply_to, mention=[person] if person else None, model=None,
             no_model_emoji=False, dry_run=False, allow_cantonese=False, allow_yuxi=False, allow_terms=False,
-            single_lang=person is not None, force=False, topic=None, no_notify=False), cfg, client, sent)
+            single_lang=person is not None, force=False, topic=None, no_notify=False, cards_seen=getattr(args, "cards_seen", None)), cfg, client, sent)
 
     fish_votes.cmd_ask_merge(args, cfg, client, post)
 
@@ -1236,6 +1239,13 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
                 "pass --no-location only for a picture that comes from no book"
                 + (f". {cfg.crop_place_hint}" if cfg.crop_place_hint else "")
             )
+
+    # Not lifted by --force: members would be shown the wrong drawing.
+    if cfg.cards is not None and body:
+        try:
+            fish_cards.Gate(cfg.cards).check(body, getattr(args, "cards_seen", None) or "")
+        except fish_cards.CardError as error:
+            sys.exit(f"not sent: {error}")
 
     relates = None
     mention_user_ids: list[str] = []
@@ -1397,6 +1407,7 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--allow-terms", action="store_true", help="Allow terms matching [guardrails.forbidden_terms]")
     p_send.add_argument("--checked", metavar="TEXT", help="What was tried before asking members or saying it cannot be done (not posted)")
     p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
+    p_send.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
     p_send.add_argument("--topic", help="Also report messages in the room that contain this phrase, for three days")
@@ -1440,6 +1451,7 @@ def main(argv: list[str] | None = None) -> None:
     p_ask.add_argument("--to", metavar="NAME", help="Address one member, in their language only (others may still answer)")
     p_ask.add_argument("--reply-to", metavar="EVENT", help="Post the question as a reply to this message ($...)")
     p_ask.add_argument("--notify-tab", metavar="TAB", help="Tell another herdr tab the result")
+    p_ask.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
     p_ask.add_argument("--dry-run", action="store_true", help="Check everything and print the question without posting")
     p_ask.add_argument("text", nargs="+", help="What changes for a reader, in one or two plain sentences; in a room without one language, "
                        "four quoted sentences: Chinese, Korean, Japanese, English")
