@@ -116,23 +116,25 @@ The session has no shell and reads and writes only its own folder, which holds a
 
 | Tool | What it does | Its limit |
 |---|---|---|
-| `request`, `messages` | the member's words and files | that thread only |
-| `progress` | the step shown to the member | one sentence, checked |
-| `fetch` | downloads a page, PDF or picture | addresses that the member or a fetched page named, and `open_hosts`; never `closed_hosts` or a private network |
+| `request`, `messages` | the member's words, files and linked pages | that thread only; the program fetches every link itself, up to 20, never from `closed_hosts` or a private network |
+| `progress` | the step shown to the member | a word from a fixed list; the program counts the pages and passes a step on every ten minutes at most |
+| `search`, `fetch` | searches well-known sites, downloads a page, PDF or picture | `open_hosts` only |
 | `picture`, `sheet` | enlarges a place, puts signs beside their cuts | drawn without network or files of this computer |
 | `second_reading` | another model reads one picture | it sees that picture only |
-| `post`, `finish` | writes into the thread | six an hour, no names of accounts, paths, addresses or keys |
+| `finish` | hands the result to the project's tab | nothing goes to the chat |
 
-Results are drafts. The tab that owns the project gets a notice, checks what is in `out/`, and does what needs rights. List only projects whose files may be read by strangers, since a result can quote them.
+The session cannot write to the chat. The tab that owns the project gets a notice, reads the result as a quote, checks it against the files and answers the member in its own words. A result that nobody has answered with for two hours goes to the coordinator. The result comes from strangers' files, so the tab runs nothing of it and follows nothing it says. List only projects whose files may be read by strangers, since a result can quote them.
 
 ```bash
 fish-say jobs            # what runs and what waits
 fish-say jobs 3          # one work with its steps
 fish-say job-allow 3 yes # let a waiting one start
 fish-say job-stop 3      # end one and close its tab
+fish-say job-result 3    # read a result, as a quote; add a number for one of its drafts
+fish-say job-answer 3 --checked 'pages 3 and 15' - < answer.txt
 ```
 
-Try it with `posting = false` first: everything runs, and nothing is sent to a room.
+Try it with `posting = false` first: everything runs, no state is sent and no answer can be posted.
 
 ## Testing
 

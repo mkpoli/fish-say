@@ -1478,9 +1478,17 @@ def main(argv: list[str] | None = None) -> None:
     p_settle.add_argument("answer", choices=("yes", "no"))
     p_settle.set_defaults(func=lambda args, cfg: fish_votes.cmd_settle(args, cfg, MatrixClient(cfg)))
 
-    p_post = sub.add_parser("job-post", help="Used by the listener: send one post that waited for the morning")
-    p_post.add_argument("number", type=int, metavar="POST")
-    p_post.set_defaults(func=fish_jobs.cmd_post)
+    p_result = sub.add_parser("job-result", help="Show the result of a member's work, as a quote to check")
+    p_result.add_argument("number", type=int, metavar="WORK")
+    p_result.add_argument("draft", nargs="?", type=int, metavar="DRAFT")
+    p_result.set_defaults(func=fish_jobs.cmd_result)
+
+    p_answer = sub.add_parser("job-answer", help="Answer the member with a result you have checked, and end the work")
+    p_answer.add_argument("number", type=int, metavar="WORK")
+    p_answer.add_argument("text", help="Your own words, or - to read them from standard input")
+    p_answer.add_argument("--checked", required=True, metavar="HOW", help="What you compared with the files themselves")
+    p_answer.add_argument("--picture", action="store_true", help="Post the picture of the result too")
+    p_answer.set_defaults(func=fish_jobs.cmd_answer)
 
     p_jobs = sub.add_parser("jobs", help="Work that chat members asked for: what runs and what waits")
     p_jobs.add_argument("number", nargs="?", type=int, metavar="WORK")
@@ -1489,6 +1497,7 @@ def main(argv: list[str] | None = None) -> None:
     p_allow = sub.add_parser("job-allow", help="Coordinator tab: let waiting work start, or refuse it")
     p_allow.add_argument("number", type=int, metavar="WORK")
     p_allow.add_argument("answer", choices=("yes", "no"))
+    p_allow.add_argument("--why", choices=fish_jobs.REFUSALS, help="With no: the reason the member is told")
     p_allow.set_defaults(func=fish_jobs.cmd_allow)
 
     p_stop = sub.add_parser("job-stop", help="End a member's work and close its tab")
