@@ -648,7 +648,7 @@ class Votes:
 
     def _as_edited(self, room_id: str, event: dict[str, Any]) -> dict[str, Any]:
         """An edit as the message it leaves in the room, for one that counted for nothing before. Empty when the
-        message is somebody else's: such an edit is no edit, and would stand in the way of the writer's own. While
+        message is deleted or somebody else's: such an edit is no edit, and would stand in the way of the writer's own. While
         that cannot be looked up, only a refusal is taken, under the edit's own number."""
         content, target = event["content"], str(event["content"]["m.relates_to"].get("event_id") or "")
         fresh = content.get("m.new_content")
@@ -660,7 +660,9 @@ class Votes:
                                       + urllib.parse.quote(target, safe=""))
             except NotYet:
                 return {**event, "content": fresh if said == "no" else {}}
-            fresh = fresh if original.get("sender") == event["sender"] else {}
+            words = original.get("content")
+            if original.get("sender") != event["sender"] or not isinstance(words, dict) or "body" not in words:
+                fresh = {}
         return {**event, "event_id": target, "content": fresh}
 
     def catch_up(self, name_of: Callable[[str, str, Any], str]) -> bool:
@@ -709,12 +711,12 @@ class Votes:
                 target = relates["event_id"] if relates.get("rel_type") == "m.replace" else event["event_id"]
                 key = (target, event["sender"])
                 written[key] = max(ts, written.get(key, 0))
-        # When each person last answered: any answer outdates an earlier yes, but unclear words leave an earlier no.
+        # When each person last answered: any answer outdates an earlier yes, but unclear and deleted words leave an earlier no.
         answered: dict[tuple[int, str, str], int] = {}
         for ask in waiting:
             for vote in self.votes(ask["id"]):
                 said = written.get((vote["event_id"], vote["account"]), vote["ts"])
-                for value in ("yes",) if vote["value"] == "unclear" else ("yes", "no"):
+                for value in ("yes",) if vote["value"] == "unclear" or vote["removed"] == 1 else ("yes", "no"):
                     whose = (ask["id"], self.settings.person(vote["account"]), value)
                     answered[whose] = max(said, answered.get(whose, 0))
         heard: set[str] = set()
@@ -791,7 +793,7 @@ class Votes:
                                     "WHERE event_id=? AND ask=?",
                                     (value, text, self._moment(), target, vote["ask"]))
                 self.log("edited", vote["ask"], account=sender, value=value, message=target)
-        if plain and isinstance(ts, int):
+        if plain and isinstance(ts, int) and all(vote["removed"] != 1 for vote in votes):
             asks, said = self._named(body)
             more = [ask for ask in asks if ts >= ask["asked"] and ask["id"] not in [vote["ask"] for vote in votes]]
             if more and said in ("yes", "no"):

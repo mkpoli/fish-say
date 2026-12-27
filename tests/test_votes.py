@@ -35,6 +35,7 @@ class VoteClient(FakeClient):
         self.endless = False
         self.wrote = {}
         self.closed = False
+        self.deleted = set()
         self.down = False
 
     def request(self, method, path, *, data=None, content_type=None, timeout=20.0):
@@ -51,7 +52,9 @@ class VoteClient(FakeClient):
             raise TimeoutError
         if method == "GET" and "/event/" in plain:
             wrote = {**self.wrote, **{event["event_id"]: event["sender"] for event in self.earlier}}
-            return 200, json.dumps({"sender": wrote.get(plain.rsplit("/", 1)[1])}).encode()
+            return 200, json.dumps({
+                "sender": wrote.get(plain.rsplit("/", 1)[1]),
+                "content": {} if plain.rsplit("/", 1)[1] in self.deleted else {"body": "x"}}).encode()
         if method == "GET" and "/messages?dir=b" in plain and self.down:
             raise TimeoutError
         if method == "GET" and "/messages?dir=b" in plain and self.closed:
@@ -534,6 +537,23 @@ class Hearing(Base):
             kept = self.votes.votes(self.q)[-1]["ts"]
         self.assertEqual(self.verdict(), "no")
         self.assertLess(kept, self.now)
+
+    def test_a_deleted_yes_does_not_outdate_an_earlier_objection(self):
+        self.now += MINUTE
+        self.client.earlier = [message("$a", "#7不要")]
+        self.hear(message("$b", "可以", to="$q"), removal("$b"))
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.verdict(), "no")
+
+    def test_an_edit_of_a_deleted_message_is_nothing(self):
+        other = self.question("$q8", number=8)
+        self.hear(message("$a", "#7可以"), removal("$a"), edit("$a", "#8可以"))
+        self.assertEqual(self.votes.votes(other), [])
+        self.client.deleted = {"$b"}
+        self.client.earlier = [edit("$b", "#8可以")]
+        self.client.wrote["$b"] = MEMBER
+        self.votes.catch_up(lambda *_: "x")
+        self.assertEqual(self.votes.votes(other), [])
 
     def test_an_earlier_yes_edited_to_a_no_counts_after_unclear_words(self):
         self.now += MINUTE
