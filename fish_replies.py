@@ -161,6 +161,12 @@ def split_quote(body: str) -> tuple[str, str]:
     return ("\n".join(quoted), rest) if quoted and rest else ("", body.strip())
 
 
+# 「（鱼不用看这条）」: the writer wants the line left alone. Only as a note in brackets or as the whole line, since 「我说了鱼不用看这条，
+# 但鱼还是在传递」 is meant for her.
+_LEAVE = r"(?:大?[肥笨傻]?[鱼魚鯨鲸]|大肥)(?:姐姐|妹妹|们|們)?[，, ]?(?:你|您)?(?:就|都)?(?:不用|不必|不需要|[无無]需|不要|[别別]|勿)(?:再)?(?:看|[读讀]|理|管|回)[^（）()【】\[\]，。！？\n]{0,8}"
+_LEFT_OUT_RE = re.compile(rf"[（(【\[]\s*{_LEAVE}[。！!～~]*\s*[）)】\]]|\A\s*{_LEAVE}[。！!～~]*\s*\Z", re.IGNORECASE)
+
+
 def _plain(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
@@ -716,6 +722,8 @@ class Listener:
                                 relay=sender == self.user_id and content.get(RELAY_KEY) is True)
             return
         quoted, text = split_quote(body)
+        if _LEFT_OUT_RE.search(text):
+            return
         direct = to_relay = False
         if thread:
             post, direct, to_relay = thread

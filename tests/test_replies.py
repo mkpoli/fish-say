@@ -165,6 +165,11 @@ class Matching(Base):
                   message("$c", "unrelated"), message("$d", "elsewhere", to="$unknown"))
         self.assertEqual([(r["event_id"], r["how"]) for r in self.rows()], [("$a", "reply"), ("$b", "thread")])
 
+    def test_a_line_marked_as_not_for_the_fish_is_left_alone(self):
+        self.hear(message("$a", "（鱼不用看这条）就因为这个我以前还被批评了一餐", to="$post"),
+                  message("$b", "我说了鱼不用看这条，但鱼还是在传递", to="$post"))
+        self.assertEqual([r["event_id"] for r in self.rows()], ["$b"])
+
     def test_edits_repeats_and_bridge_copies_count_once(self):
         first = message("$a", "wrong stroke", to="$post")
         edit = message("$e", "* wrong stroke!", to="$post", **{"m.new_content": {"body": "wrong stroke!"}})
