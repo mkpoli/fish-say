@@ -51,6 +51,8 @@ fish-say send general --model claude "Hello"
 fish-say send general --no-model-emoji "Hello"
 ```
 
+**Posts with a description or about the drawing engine:** with a `[cards]` table, `send` and `ask-merge` first ask each site which engine commit it draws with and hold a post about the engine while a site is behind its newest package, or while that package is being built. A post that only names a character is warned and goes out after the look. For each description the IDS bot will answer, the card is fetched and saved, and the post goes out only with `--cards-seen MARK`, printed next to the pictures. The cards come in the styles that the post names, by the bot's own rule. A post on the Python version, or on a style the bot does not know, may carry no description, unless it holds its own `https://ids.mkpo.li/` link. `--force` does not lift this.
+
 ## Answers in the chat
 
 A post sent from a [herdr](https://herdr.dev) tab is recorded in `~/.local/state/fish-say/replies.db`. While `fish-say listen` runs, that tab gets a short notice when somebody answers, and `fish-say inbox` prints the answers.
