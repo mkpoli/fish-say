@@ -102,6 +102,7 @@ fish-say ask-merge zh owner/site#12 --image before-after.png "What changes for a
 fish-say asks                # open questions; `asks 3` shows one with its answers
 fish-say merge-check 3       # right before the merge: repeats every condition and names the commit
 fish-say settle 3 yes        # coordinator tab only: what the vote could not settle
+fish-say settle 3 withdraw   # coordinator tab only: close a question nobody answered; it may be asked again
 fish-say votes stop          # stops the whole thing; `votes start` resumes
 ```
 

@@ -1107,6 +1107,62 @@ class Commands(Base):
         self.hear(reaction("$m", "👎", sender=SECOND))
         self.assertEqual(self.tick(), "open")
 
+    def withdraw(self, who=COORD):
+        self.store.set(read_to=str(self.now + 10**9))
+        self.run_as(who, fv.cmd_settle, argparse.Namespace(ask=self.q, answer="withdraw"), self.cfg, self.client)
+
+    def again(self):
+        row = self.votes.ask(self.q)
+        return self.votes.reserve(**{key: row[key] for key in ("room_id", "room", "repo", "number", "head", "base", "diff", "text", "lang", "session", "tab", "pane")}, asked=self.now)
+
+    def test_a_question_nobody_answered_is_withdrawn_and_may_be_asked_again(self):
+        with self.assertRaisesRegex(SystemExit, "only the coordinator"):
+            self.withdraw(SESSION)
+        with self.assertRaisesRegex(fv.VoteError, "already asks"):
+            self.again()
+        self.withdraw()
+        self.assertEqual((self.votes.ask(self.q)["state"], self.votes.asks("open")), ("withdrawn", []))
+        with self.assertRaisesRegex(SystemExit, "not approved"):
+            self.check()
+        self.votes.posted(self.again(), "$q2")
+        self.assertEqual(self.votes.ask(self.q)["state"], "withdrawn")
+        self.hear(reaction("$a", "👍", to="$q2"))
+        self.assertEqual(len(self.votes.votes(self.q + 1)), 1)
+
+    def test_a_question_with_an_answer_is_not_withdrawn(self):
+        self.hear(message("$u", "字好小喔", to="$q"))
+        with self.assertRaisesRegex(SystemExit, "has an answer"):
+            self.withdraw()
+        self.assertEqual(self.votes.ask(self.q)["state"], "open")
+
+    def test_an_answer_heard_only_now_stops_the_withdrawal(self):
+        with mock.patch.object(fv.Votes, "read_up_to_now", lambda _: self.hear(reaction("$l", "👍"))), self.assertRaisesRegex(SystemExit, "has an answer"):
+            self.withdraw()
+
+    def test_an_answer_taken_back_does_not_hold_the_question(self):
+        self.hear(reaction("$n", "👍"), removal("$n"))
+        self.withdraw()
+        self.assertEqual(self.votes.ask(self.q)["state"], "withdrawn")
+
+    def test_a_late_vote_gets_one_line_and_changes_nothing(self):
+        self.withdraw()
+        def lines():
+            return [content["body"] for _, content in self.client.sent if "body" in content]
+        before = len(lines())
+        number = self.votes.ask(self.q)["number"]
+        self.hear(reaction("$a", "👍"), message("$b", "可以", to="$q"), message("$c", f"#{number} 不要"), message("$d", "這個字在哪裡？", to="$q"))
+        self.assertEqual(lines()[before:], [fv._WITHDRAWN[self.votes.ask(self.q)["lang"]]])
+        self.assertEqual([content["m.relates_to"]["m.in_reply_to"]["event_id"] for _, content in self.client.sent if "body" in content][before:], ["$q"])
+        self.hear(message("$e", f"#{number} 不要", sender=SECOND))
+        self.assertEqual(len(lines()) - before, 2)
+        self.assertEqual((self.votes.votes(self.q), self.votes.ask(self.q)["state"]), ([], "withdrawn"))
+
+    def test_a_vote_that_crosses_the_withdrawal_is_not_recorded(self):
+        ask = self.votes.ask(self.q)
+        self.withdraw()
+        self.votes._record([ask], "$x", MEMBER, "a", "yes", "", True)
+        self.assertEqual(self.votes.votes(self.q), [])
+
     def test_a_rewritten_objection_stands_again_after_settling(self):
         self.hear(message("$n", "不要，字小", to="$q"))
         self.store.set(read_to=str(self.now + 10**9))
