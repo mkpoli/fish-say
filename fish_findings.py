@@ -281,6 +281,10 @@ _OWN_THINGS_RE = re.compile(r"^@\S+\s[\s\S]*我自己")
 # A message to the bot, and a short one that sends it to the message above.
 _TO_BOT_RE = re.compile(r"^@?[大肥笨]{0,2}[魚鱼](?!部)")
 _CALL_RE = re.compile(_TO_BOT_RE.pattern + r"(?=[^\n]*[查看答回幫帮])[^\n]{1,20}$")
+# The bot or the owner by name, wherever it stands in the line.
+_NAMES_US_RE = re.compile(r"[肥笨傻][魚鱼鯨鲸]|@[肥笨]?[魚鱼]|殿下|まくぽり|胡妹|\bmkpoli\b|\bbig ?fat ?fish\b", re.IGNORECASE)
+# 「魚韻怎麼分」 speaks of the character or its rhyme.
+_FISH_WORD_RE = re.compile(r"^[魚鱼](?:[部韻韵模虞語语類类旁鱗鳞]|字(?!幫|帮))")
 # A question back, which answers nothing.
 _ASKS_BACK_RE = re.compile(r"[?？]|^(?:哪|[誰谁]|[甚什][麼么])")
 # The bot's first line while it works, which answers nothing.
@@ -299,6 +303,10 @@ def _asks(body: str) -> bool:
     if not _PLAIN_REQUEST_RE.search(left) and (_ASIDE_RE.search(body) or _OWN_THINGS_RE.search(body)):
         return False
     return bool(_REQUEST_RE.search(left))
+
+
+def _to_us(body: str) -> bool:
+    return bool(_TO_BOT_RE.search(body) and not _FISH_WORD_RE.search(body) or _NAMES_US_RE.search(body))
 
 
 def _taken_up(row: Mapping[str, Any], body: str, later: Iterable[Mapping[str, Any]], direct: Mapping[str, int], answered_by: Iterable[str]) -> bool:
@@ -324,7 +332,9 @@ def unanswered(rows: Iterable[Mapping[str, Any]], since: int, until: int, bot_id
                answered_by: Iterable[str] = ()) -> list[Hit]:
     """Requests sent from `since` up to `until` that the bot's account left without an answer for a day. `rows` must
     reach a day past `until`, and back before `since`: an answer may be to the message before the request. Another member's reply does not count: it may be a joke, and the reader sees the thread.
-    A reply from `answered_by` counts, and so does the bot's answer to a member who called it to the request."""
+    A reply from `answered_by` counts, and so does the bot's answer to a member who called it to the request.
+    Only what is addressed to the bot or the owner, by name or in a line of the same member just before, or what answers a
+    post of theirs is a request; the rest is talk between members."""
     skip = {*ignored, bot_id}
     # Older evidence is not kept, so an entry made from it would be empty.
     since = max(since, fr.now_ms() - fr.KEEP_DAYS * 24 * HOUR)
@@ -335,11 +345,35 @@ def unanswered(rows: Iterable[Mapping[str, Any]], since: int, until: int, bot_id
     direct: dict[str, int] = {}
     for reply in replies:
         direct.setdefault(str(reply["reply_to"]), reply["ts_ms"])
+    by_id = {row["event_id"]: row for row in ordered}
+    us = {bot_id, *answered_by}
+    our_words = [(row["room_id"], row["ts_ms"], re.sub(r"\s+", "", fr.split_quote(str(row["body"]))[1])) for row in ordered if row["sender"] in us]
+    calls: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for row in ordered:
+        if _to_us(fr.split_quote(str(row["body"]))[1]):
+            calls.setdefault((row["room_id"], row["sender"]), []).append(row)
+
+    def addressed(row: Mapping[str, Any]) -> bool:
+        quote, said = fr.split_quote(str(row["body"]))
+        if _to_us(said):
+            return True
+        if row.get("reply_to"):
+            # A post from before the rows may be ours, and a request too many costs less than one too few.
+            target = by_id.get(row["reply_to"])
+            return target is None or target["sender"] in us or target in calls.get((row["room_id"], row["sender"]), [])
+        quote = re.sub(r"\s+", "", quote)
+        if len(quote) >= 6:
+            return any(room == row["room_id"] and ts < row["ts_ms"] and quote in words for room, ts, words in our_words)
+        # 「鱼」 is answered with a greeting before the request comes; a whole question that was answered is over.
+        return any(0 < row["ts_ms"] - call["ts_ms"] < NEAR_MS
+                   and (len(fr.split_quote(str(call["body"]))[1]) <= 6 or direct.get(call["event_id"], row["ts_ms"]) >= row["ts_ms"])
+                   for call in calls.get((row["room_id"], row["sender"]), []))
+
     hits = []
     end = datetime.datetime.fromtimestamp(until / 1000).strftime("%Y-%m-%d %H:%M")
     for row in ordered:
         ts, body = row["ts_ms"], fr.split_quote(str(row["body"]))[1]
-        if not since <= ts < until or row["sender"] in skip or _bridge_echo(body) or len(body) < 6 or not _asks(body):
+        if not since <= ts < until or row["sender"] in skip or _bridge_echo(body) or len(body) < 6 or not _asks(body) or not addressed(row):
             continue
         if direct.get(row["event_id"], until + ANSWER_HOURS * HOUR) - ts < ANSWER_HOURS * HOUR:
             continue

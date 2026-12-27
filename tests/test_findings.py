@@ -145,7 +145,7 @@ class UnansweredTests(unittest.TestCase):
     T = NOW - 40 * ff.HOUR
 
     def left(self, *rows, ask="鱼，這個能不能加上高麗藏的避諱"):
-        rows = [row(ask, "@a:example.org", "$ask", self.T, ""), *rows]
+        rows = [row("已經上線了", BOT, "$ours", self.T - 5 * ff.HOUR, ""), row(ask, "@a:example.org", "$ask", self.T, "$ours"), *rows]
         return [hit.event for hit in ff.unanswered(rows, self.T - ff.HOUR, self.T + ff.HOUR, BOT, ["@other:example.org"])]
 
     def after(self, minutes, body="好的", sender=BOT, to="$ask", event="$r"):
@@ -167,11 +167,11 @@ class UnansweredTests(unittest.TestCase):
 
     def test_an_answer_to_the_message_before_the_window_counts(self):
         before = row("鱼", "@a:example.org", "$before", self.T - 60_000, "")
-        rows = [before, row("能不能加上這本書", "@a:example.org", "$ask", self.T, ""), self.after(3, to="$before")]
+        rows = [before, row("鱼，能不能加上這本書", "@a:example.org", "$ask", self.T, ""), self.after(3, to="$before")]
         self.assertEqual(ff.unanswered(rows, self.T, self.T + ff.HOUR, BOT), [])
 
     def test_a_request_is_listed_once_whatever_the_window(self):
-        rows = [row("能不能加上這本書", "@a:example.org", "$ask", self.T, "")]
+        rows = [row("鱼，能不能加上這本書", "@a:example.org", "$ask", self.T, "")]
         finder = ff.Finder(fr.Store(":memory:"), SETTINGS, lambda since: rows, bot_id=BOT, herdr=FakeHerdr([]))
         for hours in (1, 5):
             finder.keep(ff.unanswered(rows, self.T, self.T + hours * ff.HOUR, BOT))
@@ -179,7 +179,7 @@ class UnansweredTests(unittest.TestCase):
 
     def test_a_request_older_than_the_evidence_kept_is_left_out(self):
         old = NOW - (fr.KEEP_DAYS + 5) * 24 * ff.HOUR
-        self.assertEqual(ff.unanswered([row("能不能加上這本書", "@a:example.org", "$ask", old, "")], old - 1, NOW, BOT), [])
+        self.assertEqual(ff.unanswered([row("鱼，能不能加上這本書", "@a:example.org", "$ask", old, "")], old - 1, NOW, BOT), [])
 
     def test_talk_and_ignored_senders_are_left_out(self):
         self.assertEqual(self.left(ask="太恐怖了哈哈哈"), [])
@@ -191,6 +191,34 @@ class UnansweredTests(unittest.TestCase):
                      "這裏什麼都收的（？）", "前兩卷可用，別的應該從另一本", "@某人 我會在我自己的網站上輸，也挺麻煩",
                      "這一段應該是引自那本韻書了", "应该就是抄的时候漏了一笔", "這個週末我試試，應該可以做到", "应该能赶上"):
             self.assertEqual(self.left(ask=talk), [], talk)
+
+    def test_only_what_is_said_to_the_bot_or_the_owner_is_a_request(self):
+        def asked(body, reply_to="", *before):
+            rows = [row("字表上線了，請看這裡", BOT, "$ours", self.T - 9 * ff.HOUR, ""), row("臨高語怎麼分", "@b:example.org", "$theirs", self.T - ff.HOUR, ""),
+                    *before, row(body, "@a:example.org", "$ask", self.T, reply_to)]
+            return [hit.event for hit in ff.unanswered(rows, self.T, self.T + ff.HOUR, BOT, (), ["@owner:example.org"])] == ["$ask"]
+
+        for talk in ("@某人 請 飛機過來", "我去 怎麼開幕就是一堆爬蟲 一小時好幾萬的", "有人說臨高 吉兆 應該劃成 壯語支東部方言區",
+                     "突然冒出一个想法，临高语大部分基础底层词某种程度上是不是也可以用字生来表记"):
+            self.assertFalse(asked(talk), talk)
+            self.assertFalse(asked(talk, "$theirs"), talk)
+        for ask in ("鱼，能不能加上這本書", "能不能加上這本書，大肥魚", "殿下能不能加上這本書", "能不能請 mkpoli 加上這本書", "> 字表上線了，請看這裡\n\n能不能加上這本書"):
+            self.assertTrue(asked(ask), ask)
+        self.assertTrue(asked("能不能加上這本書", "$ours"))
+        called = row("大肥鱼", "@a:example.org", "$call", self.T - 60_000, "")
+        self.assertTrue(asked("能不能加上這本書", "", called))
+        self.assertFalse(asked("能不能加上這本書", "$theirs", called))
+        self.assertTrue(asked("能不能加上這本書", "$call", called))
+        self.assertTrue(asked("能不能加上這本書", "$older-than-the-rows"))
+        self.assertTrue(asked("能不能加上這本書，肥魚"))
+        for talk in ("魚韻怎麼分", "魚模韻應該怎麼構擬", "魚字旁能不能加上這個字"):
+            self.assertFalse(asked(talk), talk)
+        greeted = row("在呢", BOT, "$here", self.T - 50_000, "$call")
+        self.assertTrue(asked("能不能加上這本書", "", called, greeted))
+        question = row("大肥魚，這個字怎麼讀？", "@a:example.org", "$call", self.T - 60_000, "")
+        self.assertFalse(asked("突然想到，這個詞是不是應該劃到另一類？", "", question, greeted))
+        quoting = row("> 臨高語怎麼分\n\n我查了一下", BOT, "$said", self.T - 60_000, "$theirs")
+        self.assertFalse(asked("> 臨高語怎麼分\n\n能不能按聲調分", "", quoting))
 
     def test_requests_near_such_talk_stay(self):
         for ask in ("貴站考慮別的本子嗎？", "這上面的字怎麼回事", "我可以幫忙試試", "應該讓魚記住這個", "重校本應該是同一個字，不過本身已收了",
@@ -233,7 +261,7 @@ class UnansweredTests(unittest.TestCase):
             self.assertEqual(left(self.after(1, said, "@owner:example.org")), ["$ask"], said)
         self.assertEqual(left(self.after(1, "> 能不能加上高麗藏\n\n已加", "@owner:example.org", "")), ["$ask"])
         self.assertEqual(left(self.after(1, quote, "@owner:example.org", "$other")), ["$ask"])
-        own = [row("能不能加上這本書", "@owner:example.org", "$ask", self.T, ""), self.after(1, "第二卷也要", "@owner:example.org")]
+        own = [row("鱼，能不能加上這本書", "@owner:example.org", "$ask", self.T, ""), self.after(1, "第二卷也要", "@owner:example.org")]
         self.assertEqual([h.event for h in ff.unanswered(own, self.T, self.T + 1, BOT, (), ["@owner:example.org"])], ["$ask"])
 
     def test_the_owners_accounts_come_from_the_settings(self):
@@ -243,7 +271,7 @@ class UnansweredTests(unittest.TestCase):
             ff.Settings.load({"enabled": True, "answered_by": "@owner:example.org"})
 
     def test_requests_of_one_look_are_one_finding_and_shown_whole(self):
-        rows = [row(f"希望加上第{n}本書", "@a:example.org", f"$q{n}", self.T + n, "") for n in range(9)]
+        rows = [row(f"魚，希望加上第{n}本書", "@a:example.org", f"$q{n}", self.T + n, "") for n in range(9)]
         found = ff.Findings(fr.Store(":memory:"))
         found.add(ff.unanswered(rows, self.T, self.T + ff.HOUR, BOT))
         (entry,) = found.rows()
@@ -260,7 +288,7 @@ class UnansweredTests(unittest.TestCase):
 
         def rooms(since):
             asked.append(since)
-            return [row("希望加上這本書", "@a:example.org", "$ask", now - 30 * ff.HOUR, "")]
+            return [row("魚，希望加上這本書", "@a:example.org", "$ask", now - 30 * ff.HOUR, "")]
 
         settings = ff.Settings.load({"enabled": True, "bot_repo": "my-bot"})
         finder = ff.Finder(store, settings, rooms, bot_id=BOT, herdr=FakeHerdr([]), say=lambda text: None)
