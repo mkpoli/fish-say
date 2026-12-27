@@ -189,7 +189,8 @@ def read_named(text: str, repos: frozenset[str], names: tuple[str, ...] = ()) ->
         named.add((repo, int(found[2] or found[5])))
         # `…/pull/7/files/可以` is one address to its end, whatever its last part says.
         after = text[found.end():found.end() + 1]
-        glued.append(bool(found[3]) and found[3][-1] not in ",;:.!)" and after.isalnum())
+        glued.append(bool(found[3]) and found[3][-1] not in ",;:.!)" and after != ""
+                    and not after.isspace() and unicodedata.category(after)[0] != "P")
         return "\0"
     glued: list[bool] = []
     text = _NAMED.sub(take, text)
@@ -652,15 +653,19 @@ class Votes:
                 or not isinstance(content.get("body"), str) or room_id not in self._rooms()):
             return ""
         asks, value = self._named(content["body"])
+        if (skip and value == "unclear" and read_answer(fr.split_quote(content["body"])[1], self.names) == "no"
+                and self.db.execute("SELECT 1 FROM votes WHERE event_id=? AND account=?", (event_id, sender)).fetchone()):
+            # An answer that was edited into a refusal unheard holds every question it names, as in `_edited`.
+            asks, value = self._named(content["body"], "no")
         asks = [ask for ask in asks if ts >= ask["asked"] and (value != "yes" or self._seen(ask, ts)) and not (skip and skip(ask, value))]
         if not asks or value == "talk" or (skip and value == "unclear"):
             return ""
         known = {row[0] for row in self.db.execute("SELECT ask FROM votes WHERE event_id=?", (event_id,))}
         if skip and value == "no" and known:
-            # Kept as unclear by an older version that did not know the number.
+            # Kept as unclear by an older version that did not know the number, or edited while nobody listened.
             with self.db:
                 self.db.executemany("UPDATE votes SET value='no', ts=? WHERE event_id=? AND ask=? AND account=? "
-                                    "AND value='unclear' AND removed=0",
+                                    "AND value<>'no' AND removed=0",
                                     [(self._moment(), event_id, ask["id"], sender) for ask in asks])
         asks = [ask for ask in asks if ask["id"] not in known]
         if not asks:

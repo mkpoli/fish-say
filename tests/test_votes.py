@@ -648,6 +648,21 @@ class Hearing(Base):
         self.hear(edit("$a", "可以，#7可以"))
         self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "yes")
 
+    def test_a_refusal_edited_in_while_nobody_listened_is_found(self):
+        self.hear(message("$a", "可以", to="$q"))
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                ask = self.going_out() if replaced else self.q
+                self.now += 1000
+                late = edit("$a", "不要，#7可以明天再合")
+                late["origin_server_ts"] = self.now
+                self.client.earlier = [late]
+                self.now += 1000
+                if replaced:
+                    self.votes.posted(ask, "$again")
+                self.votes.catch_up(lambda *_: "x")
+                self.assertEqual(self.votes.standing(ask)[MEMBER][0], "no")
+
     def test_an_answer_edited_into_a_refusal_holds_the_version_going_out(self):
         self.hear(message("$a", "可以", to="$q"))
         fresh = self.going_out()
@@ -663,7 +678,7 @@ class Hearing(Base):
 
     def test_the_end_of_an_address_is_no_answer(self):
         base = f"https://github.com/{REPO}/pull/7"
-        for text, value in ((base + "/files/可以", "talk"), (base + "/可以", "talk"), (base + "?x=可以", "talk"), (base + "?可以", "talk"), (base + "/files/不要", "no"),
+        for text, value in ((base + "/files/可以", "talk"), (base + "/可以", "talk"), (base + "?x=可以", "talk"), (base + "?可以", "talk"), (base + "?👍", "talk"), (base + "/files/👍", "talk"), (base + "/files 👍", "yes"), (base + "/files/不要", "no"),
                             (base + "可以", "yes"), (base + " 可以", "yes"), (base + "/files 可以", "yes"), (base + "/files，可以", "yes"),
                             (base + "/files\n可以", "yes"), (base + "/files。可以", "yes")):
             with self.subTest(text=text):
