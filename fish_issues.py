@@ -10,7 +10,6 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import datetime
-import hashlib
 import json
 import re
 import sqlite3
@@ -31,11 +30,12 @@ PER_HOUR, PER_DAY = 10, 40
 MAX_TRIES = 5
 
 _REPO_RE = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
-_CODE_RE = re.compile(r"((?:^|(?<=\n))```.*?(?:\n```|\Z)|(?<![\\`])`[^`\n]+`(?!`))", re.DOTALL)
+_CODE_RE = re.compile(r"((?:^|(?<=\n))```[^`\n]*\n.*?(?:\n```|\Z)|(?<![\\`])`[^`\n]+`(?!`))", re.DOTALL)
 _COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _AT_RE = re.compile(r"&(?:#0*64|#[xX]0*40|commat);?")
 # A name of one character is also an everyday word, so it counts only where it stands for a person.
 _PERSON = r"\s?(?:老師|老师|先生|さん|氏|님|(?:asked|reported|said|wrote|wants|found|noticed)\b|說|说|提[出到議议]|報告|报告|反映)"
+_BY = r"(?:(?<![A-Za-z])(?:by|from|for|member|user|thanks to)\s|[由應应]\s?|[來来]自\s?|成員\s?|成员\s?|群友\s?)"
 _MENTION_RE = re.compile(r"(?<![\w./])@(?=[A-Za-z0-9])")
 
 
@@ -107,7 +107,7 @@ def names(name: str, text: str) -> bool:
             continue
         found = re.escape(wanted)
         if len(wanted) == 1:
-            found = rf"@{found}|{found}{_PERSON}"
+            found = rf"@{found}|{found}{_PERSON}|{_BY}[\"'「]?{found}(?!\w)"
         else:
             # Letters of the same script right before or after make it another word; Chinese has no such border.
             found = (r"(?<![A-Za-z0-9])" if wanted[0].isascii() else "") + found + (r"(?![A-Za-z0-9])" if wanted[-1].isascii() else "")
@@ -120,9 +120,10 @@ def make_tables(db: sqlite3.Connection) -> None:
     fr.make_tables(db, """
         CREATE TABLE IF NOT EXISTS issues(
             id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, repo TEXT NOT NULL, room_id TEXT NOT NULL,
-            title TEXT NOT NULL, body TEXT NOT NULL, asked INTEGER NOT NULL, state TEXT NOT NULL,
+            title TEXT NOT NULL, body TEXT NOT NULL, mark TEXT NOT NULL, asked INTEGER NOT NULL, state TEXT NOT NULL,
             number INTEGER NOT NULL DEFAULT 0, why TEXT NOT NULL DEFAULT '', tries INTEGER NOT NULL DEFAULT 0,
             opened INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 0,
+            tell INTEGER NOT NULL DEFAULT 0,
             UNIQUE(event_id, repo));
     """)
 
@@ -153,12 +154,13 @@ class Issues:
         body = "\n".join(fr.clean_text(line, MAX_BODY) if line.strip() else "" for line in _COMMENT_RE.sub("", body[:MAX_BODY + 1]).splitlines())
         with self.db:
             # A refused text may come again in better words. One that is taken only has its answer repeated.
-            self.db.execute("INSERT INTO issues(event_id,repo,room_id,title,body,asked,state) VALUES(?,?,?,?,?,?,'new') "
+            self.db.execute("INSERT INTO issues(event_id,repo,room_id,title,body,mark,asked,state) VALUES(?,?,?,?,?,?,?,'new') "
                             "ON CONFLICT(event_id,repo) DO UPDATE SET told=0, "
                             "title=CASE state WHEN 'refused' THEN excluded.title ELSE title END, "
                             "body=CASE state WHEN 'refused' THEN excluded.body ELSE body END, "
+                            "tries=CASE state WHEN 'refused' THEN min(tries,1) ELSE tries END, "
                             "state=CASE state WHEN 'refused' THEN 'new' ELSE state END",
-                            (event_id, repo, room_id, title, body, fr.now_ms()))
+                            (event_id, repo, room_id, title, body, uuid.uuid4().hex, fr.now_ms()))
 
     @property
     def busy(self) -> bool:
@@ -169,28 +171,33 @@ class Issues:
             self._finish(*self.job)
             self.job = None
         if not self.job:
-            row = self.db.execute("SELECT * FROM issues WHERE state IN ('new','opening') AND next<=? ORDER BY next, id LIMIT 1",
+            row = self.db.execute("SELECT * FROM issues WHERE state IN ('new','opening','late') AND next<=? ORDER BY next, id LIMIT 1",
                                   (fr.now_ms(),)).fetchone()
             if row:
                 self._begin(row)
-        row = self.db.execute("SELECT * FROM issues WHERE told=0 AND state IN ('opened','refused','failed') AND next<=? ORDER BY next, id LIMIT 1",
+        row = self.db.execute("SELECT * FROM issues WHERE told=0 AND state IN ('opened','refused','failed','late') AND tell<=? ORDER BY tell, id LIMIT 1",
                               (fr.now_ms(),)).fetchone()
         if row:
             self._tell(row)
+
+    def finish(self) -> None:
+        """For a single pass: wait for the issue under way and send its answer."""
+        if self.job:
+            concurrent.futures.wait([self.job[1]], timeout=90)
+            self.tick()
 
     def _begin(self, row: sqlite3.Row) -> None:
         why = self._refusal(row)
         if why:
             self._set(row, state="refused", why=why, told=0, next=0)
             return
-        mark = "<!-- from-chat " + hashlib.sha256(f"{row['event_id']}\0{row['repo']}".encode()).hexdigest()[:20] + " -->"
-        self.job = row["id"], self.pool.submit(self._work, dict(row), mark)
-        # Written down before an answer is known: after a stop in the middle, the mark shows whether the issue exists.
+        # Written down before anything is sent: after a stop in the middle, the mark shows whether the issue exists.
         self._set(row, state="opening", tries=row["tries"] + 1)
+        self.job = row["id"], self.pool.submit(self._work, dict(row), f"<!-- from-chat {row['mark']} -->")
 
     def _work(self, row: Mapping[str, Any], mark: str) -> int:
         """In the other thread: no access to the store. The number of the issue, or 0 when it is given up."""
-        if row["state"] == "opening":
+        if row["tries"]:
             number = self.github.find(row["repo"], mark, row["asked"])
             if number or row["tries"] >= MAX_TRIES:
                 return number
@@ -204,10 +211,11 @@ class Issues:
         try:
             opened = done.result()
         except Refused as error:
-            self._set(row, state="refused", why=str(error), told=0, next=0, tries=0)
+            self._set(row, state="refused", why=str(error), told=0, next=0)
         except Exception as error:  # Whatever happened there, the listener goes on and looks again later.
             self.say(f"issue for {row['repo']} not opened: {error if isinstance(error, GhError) else type(error).__name__}")
-            self._set(row, next=fr.now_ms() + min(3_600_000, 10_000 * 3 ** row["tries"]))
+            late = {"state": "late", "why": "GitHub cannot be asked now; it is tried again every hour", "told": int(row["tries"] > MAX_TRIES)}
+            self._set(row, next=fr.now_ms() + min(3_600_000, 10_000 * 3 ** min(row["tries"], 9)), **(late if row["tries"] >= MAX_TRIES else {}))
         else:
             if opened:
                 self._set(row, state="opened", number=opened, opened=fr.now_ms(), why="", told=0, next=0)
@@ -230,7 +238,7 @@ class Issues:
             return "the text names a project that is kept apart"
         now = fr.now_ms()
         for span, limit in ((3_600_000, PER_HOUR), (DAY, PER_DAY)):
-            if row["state"] == "new" and self.db.execute("SELECT count(*) FROM issues WHERE opened>?", (now - span,)).fetchone()[0] >= limit:
+            if not row["tries"] and self.db.execute("SELECT count(*) FROM issues WHERE opened>?", (now - span,)).fetchone()[0] >= limit:
                 return "too many issues were opened just now; send it again later"
         return ""
 
@@ -265,7 +273,7 @@ class Issues:
         return fr.clean_line(str(member.get("displayname") or said["sender"][1:].split(":")[0]))
 
     def _tell(self, row: sqlite3.Row) -> None:
-        content = {"event_id": row["event_id"], "repo": row["repo"], "state": row["state"], "at": fr.now_ms()}
+        content = {"event_id": row["event_id"], "repo": row["repo"], "state": "failed" if row["state"] == "late" else row["state"], "at": fr.now_ms()}
         if row["number"]:
             content |= {"number": row["number"], "url": f"https://github.com/{row['repo']}/issues/{row['number']}"}
         if row["why"]:
@@ -279,6 +287,6 @@ class Issues:
         if trouble:
             # Behind the others, so that one closed room does not keep their answers.
             self.say(f"issue state not sent: {trouble}")
-            self._set(row, next=fr.now_ms() + 60_000)
+            self._set(row, tell=fr.now_ms() + 60_000)
             return
         self._set(row, told=1)

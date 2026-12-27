@@ -69,9 +69,9 @@ _PLATFORMS = {"qq": "QQ", "discord": "Discord", "telegram": "Telegram", "irc": "
 _BRIDGED = "|".join(_PLATFORMS)
 _BRIDGED_ID_RE = re.compile(
     rf"(?:@|%40|(?<![A-Za-z0-9]))(?:{_BRIDGED})_[A-Za-z0-9_=.\-/]+(?:(?::|%3A)[A-Za-z0-9.\-]+(?::\d+)?)?", re.IGNORECASE)
-_MAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_MAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}\.\w")
 _ACCOUNT_RE = re.compile(r"@[a-z0-9._=/+-]+:[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.IGNORECASE)
-_PATH_RE = re.compile(r"(?<![\w./:-])(?:~|/(?:home|Users|tmp|mnt|root|media|run))/\w|(?<![A-Za-z])[A-Za-z]:\\{1,2}\w")
+_PATH_RE = re.compile(r"(?<![\w./:-])(?:~|/(?:home|Users|tmp|mnt|root|media|run|var|etc|opt|srv|usr|proc))/\w|(?<![A-Za-z])[A-Za-z]:\\{1,2}\w")
 _KEY_RE = re.compile(r"\b(?:sk|ghp|gho|ghs|github_pat|syt|xox[abp])[-_][A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY")
 _BOT_NAME_RE = re.compile(r"[(\[]bot[)\]]\s*$", re.IGNORECASE)
 _SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
@@ -128,6 +128,7 @@ def readings(text: str) -> list[str]:
     for _ in range(3):
         shown = html.unescape(urllib.parse.unquote(shown))
     shown = re.sub(r"<!--.*?(?:-->|\Z)|</?[A-Za-z][^<>]*>", "", shown, flags=re.DOTALL)
+    shown = re.sub(r"!?\[([^\[\]]*)\](?:\([^()\s]*(?:\s[^()]*)?\)|\[[^\[\]]*\])", r"\1", shown)
     shown = unicodedata.normalize("NFKC", "".join(char for char in shown if unicodedata.category(char) != "Cf"))
     bare = re.sub(r"\\(?=[!-/:-@\[-`{-~])", "", shown)
     return list(dict.fromkeys([text, shown, bare, re.sub(r"[*`~]|(?<!\w)_|_(?!\w)", "", bare)]))
@@ -999,6 +1000,8 @@ class Listener:
                     self.issues.tick()
                 except sqlite3.OperationalError as error:
                     self.say(f"issues: {error}")
+            if once and self.issues:
+                self.issues.finish()
             if once:
                 return
             if self.findings:

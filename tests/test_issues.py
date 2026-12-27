@@ -2,6 +2,7 @@ import concurrent.futures
 import json
 import re
 import subprocess
+import time
 import sys
 import unittest
 import urllib.parse
@@ -67,7 +68,7 @@ class Opening(Base):
 
     def soon(self):
         with self.store.db:
-            self.store.db.execute("UPDATE issues SET next=0")
+            self.store.db.execute("UPDATE issues SET next=0, tell=0")
 
     def test_it_is_opened_in_the_named_repository_and_answered(self):
         self.ask()
@@ -144,6 +145,54 @@ class Opening(Base):
             self.assertEqual(len(self.github.made), at + 1)
             self.assertEqual((self.answers()[-1]["state"], self.answers()[-1]["number"]), ("opened", at + 1))
 
+    def test_a_refusal_in_between_does_not_forget_an_issue(self):
+        self.github.lost = 1
+        self.ask()
+        every, self.issues.settings = self.issues.settings, fi.Settings(frozenset({"a/site"}))
+        self.soon()
+        self.work()
+        self.issues.settings = every
+        self.ask()
+        self.soon()
+        self.work()
+        self.assertEqual((len(self.github.made), self.answers()[-1]["number"]), (1, 1))
+
+    def test_a_stop_right_after_sending_does_not_open_twice(self):
+        self.issues._finish = mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.ask()
+        again = fi.Issues(self.store, self.issues.settings, self.client, bot_id=BOT, github=self.github, name=self.issues.name, pool=AtOnce())
+        for _ in range(3):
+            again.tick()
+        self.assertEqual((len(self.github.made), self.answers()[-1]["number"]), (1, 1))
+
+    def test_a_github_that_stays_away_is_told_once_and_asked_on(self):
+        self.github.find, kept = mock.Mock(side_effect=fi.GhError("FileNotFoundError")), self.github.find
+        self.github.fail = 1
+        self.ask()
+        for _ in range(fi.MAX_TRIES + 3):
+            self.soon()
+            self.work()
+        self.assertEqual([answer["state"] for answer in self.answers()], ["failed"])
+        self.assertIn("tried again", self.answers()[0]["why"])
+
+    def test_a_long_hostile_text_is_read_quickly(self):
+        self.listener.issues.excluded = None
+        for text in ("Ａ" + "a" * 5997 + "\\@" + "b" * 5999 + "*", "<a" * 6000, "[" * 12000, "[a](" * 3000, "@a=" * 4000, "&amp;" * 2400, "/home" * 2400, "a@a." * 3000,
+                     "!`" * 6000, "<!--" * 3000, "a_" * 6000, "@" * 12000):
+            start = time.monotonic()
+            fr.private_text(text), fi.names("allen", text), fi.names("王", text), fi.plain_mentions(text), fi._COMMENT_RE.sub("", text)
+            with self.subTest(text=text[:12]):
+                self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_a_single_pass_waits_for_its_answer(self):
+        self.issues.pool = concurrent.futures.ThreadPoolExecutor(1)
+        self.hear({"type": fr.ISSUE_TYPE, "event_id": "$ask", "sender": BOT, "origin_server_ts": fr.now_ms(),
+                   "content": {"event_id": "$m", "repo": "a/ids", "title": "t", "body": "b"}})
+        self.issues.tick()
+        self.issues.finish()
+        self.assertEqual(self.answers()[-1]["state"], "opened")
+
     def test_a_mark_in_a_text_is_taken_out(self):
         self.ask(body="x <!-- from-chat 12345678901234567890 --> y <!-- open")
         self.assertEqual(self.github.made[0][2].count("<!--"), 1)
@@ -160,6 +209,7 @@ class Opening(Base):
     def test_disguised_private_things_are_seen(self):
         for text in ("A&#108;len", "A<!--x-->llen said", "a\u200bllen", "**al**len", "ａｌｌｅｎ", "me&#64;example.org", "me%40example.org", "ghp&#95;abcdefghijklmnop",
                      "&#64;q&#113;_12345&#58;example.org", "secret&#32;project", "/tmp/private-notes.txt", "C:\\Users\\someone\\x.txt", "~/notes",
+                     "[Al](https://example.org)len asked", "[al][x]len", "/var/lib/x/notes.txt", "/etc/company.conf",
                      "https://matrix.to/#/%40someone%3Aexample.org", "allen老师说"):
             with self.subTest(text=text):
                 self.ask(body=text)
@@ -171,13 +221,14 @@ class Opening(Base):
         self.assertEqual(self.answers()[-1]["state"], "opened")
 
     def test_names_of_one_character_and_with_marks(self):
-        for name, text, held in (("王", "王老師想要這個", True), ("王", "「王」字的部件畫錯了", False), ("José", "Jose\u0301 asked", True),
+        for name, text, held in (("王", "王老師想要這個", True), ("王", "「王」字的部件畫錯了", False), ("王", "Reported by 王.", True), ("王", "由王字旁組成", False), ("José", "Jose\u0301 asked", True),
                                  ("allen (bot test)", "Allen wants it", True), ("ann", "The channel", False)):
             with self.subTest(name=name, text=text):
                 self.assertEqual(fi.names(name, text), held)
 
     def test_escaped_code_and_written_out_signs_call_nobody(self):
         self.assertEqual(fi.plain_mentions(r"\`@octocat\` &#64;octocat &commat;octocat"), r"\`octocat\` octocat octocat")
+        self.assertEqual(fi.plain_mentions("```code``` @octocat"), "```code``` octocat")
 
     def test_a_message_that_is_not_there_is_refused_and_a_silent_server_is_asked_again(self):
         self.issues.name = self.issues._name
@@ -193,7 +244,7 @@ class Opening(Base):
         plain = self.client.request
         self.client.request = lambda method, path, **more: (403, b"{}") if method == "PUT" and "closed" in path else plain(method, path, **more)
         with self.store.db:
-            self.store.db.execute("INSERT INTO issues(event_id,repo,room_id,title,body,asked,state,number) VALUES('$c','a/ids','!closed:x','','',0,'opened',9)")
+            self.store.db.execute("INSERT INTO issues(event_id,repo,room_id,title,body,mark,asked,state,number) VALUES('$c','a/ids','!closed:x','','','',0,'opened',9)")
         self.ask()
         self.assertEqual([answer["event_id"] for answer in self.answers()], ["$m"])
 
