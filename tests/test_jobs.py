@@ -403,8 +403,52 @@ class Running(Work):
             self.jobs.tick()
             return plain(command, **more)
         self.ran = withdrawn
-        self.assertIn("withdrew", self.answer())
+        self.assertIn("withdrawn", self.answer())
         self.assertEqual((self.row()["state"], self.row()["post_id"]), ("stopped", "$result"))
+
+    def test_a_withdrawal_not_yet_looked_up_is_not_lost(self):
+        for kept, state in ((True, "done"), (False, "stopped")):
+            with self.subTest(kept=kept):
+                with self.store.db:
+                    self.store.db.execute("UPDATE jobs SET state='review', gone=0, post_id='', ended=0")
+                plain = self.ran
+                self.ran = lambda command, **more: self.jobs.removed(ROOM, "$w") or plain(command, **more)
+                self.assertIn("seems to have withdrawn", self.answer())
+                self.ran = plain
+                self.assertEqual(self.row()["state"], "answering")
+                if not kept:
+                    self.said["$w"]["content"] = {}
+                start = fr.now_ms()
+                with mock.patch.object(fr, "now_ms", lambda: start + 11 * fj.MINUTE):
+                    self.jobs.tick()
+                self.assertEqual(self.row()["state"], state)
+
+    def test_an_answer_without_its_picture_is_not_sent_again(self):
+        self.finish()
+        self.ran = lambda command, **more: subprocess.CompletedProcess(command, 1, "https://matrix.to/#/!room:example.org/$result\n", "no picture")
+        self.assertIn("picture did not go out", self.answer())
+        self.assertEqual((self.row()["state"], self.row()["post_id"]), ("done", "$result"))
+
+    def test_only_the_projects_tab_and_the_coordinator_read_a_result(self):
+        self.finish()
+        cfg = mock.Mock()
+        cfg.replies.coordinator = "coord"
+        with mock.patch.object(fr, "Herdr", lambda: self.herdr):
+            for pane, allowed in (("w1:p1", True), ("w9:p9", True), ("w5:p5", False), ("", False)):
+                with self.subTest(pane=pane), mock.patch.dict("os.environ", {"HERDR_PANE_ID": pane}):
+                    if allowed:
+                        fj._by_the_owner(cfg, self.store, self.settings, 1)
+                    else:
+                        with self.assertRaises(SystemExit):
+                            fj._by_the_owner(cfg, self.store, self.settings, 1)
+
+    def test_waiting_and_running_have_an_end(self):
+        self.ask("$new", writer="@new:example.org")
+        self.jobs.tick()
+        start = fr.now_ms()
+        with mock.patch.object(fr, "now_ms", lambda: start + 8 * fj.DAY):
+            self.jobs.tick()
+        self.assertEqual((self.row()["state"], self.row(2)["state"]), ("stopped", "refused"))
 
     def test_an_answer_that_died_on_the_way_is_looked_at_by_a_person(self):
         self.finish()
@@ -674,6 +718,9 @@ class Opening(Work):
                     fj.start(self.store, self.settings, number, self.herdr, run)
                 self.assertIn(("tab", "close", "w1:t7"), self.closed)
                 self.assertEqual((self.herdr.typed, self.row(number)["state"]), ([], "stopped"))
+                with mock.patch.object(self.herdr, "_call", side_effect=fr.HerdrError("busy")), self.assertRaises(fj.JobError):
+                    fj._undo(self.store.db, self.settings, number, "w1:t7", "w1:p7", self.herdr)
+                self.assertEqual(self.row(number)["tab"], "w1:t7")
                 self.assertFalse((self.settings.folder / f"{number}.mcp.json").exists())
 
     def test_the_project_is_found_by_issue_then_by_words(self):
@@ -749,6 +796,8 @@ class Switch(unittest.TestCase):
         self.assertIsNone(fj.Settings.load({"workspace": "w1"}))
         with self.assertRaises(ValueError):
             fj.Settings.load({"enabled": True, "workspace": "w1", "projects": {"a": {"path": "/x"}}, "at_onec": 9})
+        with self.assertRaisesRegex(ValueError, "no pattern"):
+            fj.Settings.load({"enabled": True, "workspace": "w1", "projects": {"a": {"path": "/x", "about": "["}}})
 
     def test_the_night(self):
         settings = fj.Settings.load({"enabled": True, "workspace": "w1", "projects": {"a": {"path": "/x"}}})

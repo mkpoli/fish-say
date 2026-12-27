@@ -63,6 +63,8 @@ MAX_DRAFT = 60_000
 STEP_EVERY = 10 * MINUTE
 # A result nobody answers with is given up after this, and everything of a work is deleted this long after its end.
 REVIEW_DAYS, KEEP_DAYS = 7, 30
+# No session works longer than this.
+MAX_RUN = DAY
 MIN_FREE = 5_000_000_000
 AWAKE_MS = 20 * MINUTE
 KINDS = {b"%PDF-": ".pdf", b"\x89PNG\r\n\x1a\n": ".png", b"\xff\xd8\xff": ".jpg", b"GIF8": ".gif", b"RIFF": ".webp"}
@@ -132,6 +134,10 @@ class Settings:
         for name, value in projects.items():
             if not re.fullmatch(r"[a-z][a-z0-9-]{0,40}", name) or not isinstance(value, dict) or not value.get("path"):
                 raise ValueError(f"[jobs.projects] {name} needs a path")
+            try:
+                re.compile(str(value.get("about") or ""))
+            except re.error as error:
+                raise ValueError(f"[jobs.projects] {name}: about is no pattern: {error}") from None
             found.append(Project(name, Path(str(value["path"])).expanduser(), str(value.get("about") or ""),
                                  str(value.get("tab") or "")))
         plain = {key: raw[key] for key in ("at_once", "per_day", "max_age_days", "quiet_from", "quiet_until", "model",
@@ -371,6 +377,11 @@ class Jobs:
     def _look(self) -> None:
         """After ten minutes and then each hour: is the session there, and did anything move?"""
         now = fr.now_ms()
+        for row in self.db.execute("SELECT * FROM jobs WHERE state='asking' AND asked<?", (now - REVIEW_DAYS * DAY,)).fetchall():
+            self.end(row, "refused", "nobody decided")
+        for row in self.db.execute("SELECT * FROM jobs WHERE state='running' AND started<?", (now - MAX_RUN,)).fetchall():
+            self.end(row, "stopped", "it took more than a day")
+            self.report(row["id"], "was stopped: it took more than a day.")
         rows = self.db.execute("SELECT * FROM jobs WHERE state IN ('starting','running')").fetchall()
         live = {agent.get("pane_id"): agent for agent in self.herdr.agents()} if rows else {}
         for row in rows:
@@ -444,6 +455,8 @@ class Jobs:
             folder = self.settings.folder / str(row["id"])
             if folder.is_dir() and not folder.is_symlink():
                 shutil.rmtree(folder, ignore_errors=True)
+            for picture in (self.settings.folder / "results").glob(f"{row['id']}-*.png"):
+                picture.unlink(missing_ok=True)
             with self.db:
                 for table in ("job_files", "job_pages", "job_links"):
                     self.db.execute(f"DELETE FROM {table} WHERE job=?", (row["id"],))
@@ -451,6 +464,11 @@ class Jobs:
                 self.db.execute("DELETE FROM jobs WHERE id=?", (row["id"],))
         for row in self.db.execute("SELECT * FROM jobs WHERE state='answering' AND looked<?", (now - 10 * MINUTE,)).fetchall():
             # The command that sent it died on the way.
+            if row["post_id"]:
+                # It went out while a deletion was looked up, and the request is still there.
+                if not row["gone"]:
+                    self.end(row, "done", "")
+                continue
             with self.db:
                 self.db.execute("UPDATE jobs SET state='review' WHERE id=? AND state='answering'", (row["id"],))
             self.report(row["id"], "has an answer that may or may not have gone out. Look in the thread before you answer again.")
@@ -611,10 +629,14 @@ def session_settings(folder: Path) -> dict[str, Any]:
                                        if os.environ.get(key)}}}}}
 
 
-def _undo(settings: Settings, number: int, tab: str, herdr: fr.Herdr) -> None:
+def _undo(db: sqlite3.Connection, settings: Settings, number: int, tab: str, pane: str, herdr: fr.Herdr) -> None:
     """Take back what was made for a work that ended while it was opened."""
-    with contextlib.suppress(fr.HerdrError):
+    try:
         herdr._call("tab", "close", tab)
+    except fr.HerdrError:
+        # Noted, so that the listener closes it later.
+        with db:
+            db.execute("UPDATE jobs SET tab=?, pane=? WHERE id=?", (tab, pane, number))
     (settings.folder / f"{number}.mcp.json").unlink(missing_ok=True)
     for part in ("project", "files"):
         shutil.rmtree(settings.folder / str(number) / part, ignore_errors=True)
@@ -654,7 +676,7 @@ def start(store: fr.Store, settings: Settings, number: int, herdr: fr.Herdr, run
     with db:
         wanted = db.execute("UPDATE jobs SET tab=?, pane=? WHERE id=? AND state='starting'", (tab, pane, number)).rowcount
     if not wanted:
-        _undo(settings, number, tab, herdr)
+        _undo(db, settings, number, tab, pane, herdr)
     session = str(uuid.uuid4())
     # herdr waits up to 45 s for the session, longer than its other commands.
     done = run([herdr._bin, "agent", "start", f"job{number}", "--kind", "claude", "--pane", pane, "--timeout", "45000", "--",
@@ -668,7 +690,7 @@ def start(store: fr.Store, settings: Settings, number: int, herdr: fr.Herdr, run
     with db:
         wanted = db.execute("UPDATE jobs SET state='running', session=? WHERE id=? AND state='starting'", (session, number)).rowcount
     if not wanted:
-        _undo(settings, number, tab, herdr)
+        _undo(db, settings, number, tab, pane, herdr)
     # The member's message counts as a post of this session: answers in its thread reach it.
     store.add_post(row["event_id"], row["room_id"], row["room"], fr.Origin(pane, session, f"job {number}"), "", row["body"], True)
     if herdr.prompt(pane, START) != "sent":
@@ -796,15 +818,17 @@ def answer(db: sqlite3.Connection, number: int, text: str, checked: str, setting
     except (OSError, subprocess.SubprocessError) as error:
         # Left in `answering`: whether it went out is not known, and the listener says so.
         raise JobError(f"not known whether it was posted ({type(error).__name__}). Look in the thread") from None
-    if done.returncode:
+    posted = re.search(r"\$[A-Za-z0-9_\-+/=:.]+", done.stdout)
+    if done.returncode and not posted:
         with db:
             db.execute("UPDATE jobs SET state='review' WHERE id=? AND state='answering'", (number,))
         raise JobError("not posted: " + fr.clean_text((done.stderr or "").strip(), 600).replace(str(Path.home()), "~"))
-    posted = re.search(r"\$[A-Za-z0-9_\-+/=:.]+", done.stdout)
     with db:
         db.execute("UPDATE jobs SET post_id=? WHERE id=?", (posted[0] if posted else "", number))
-        ended = db.execute("UPDATE jobs SET state='done', ended=? WHERE id=? AND state='answering'", (fr.now_ms(), number)).rowcount
-    return done.stdout.strip() + ("" if ended else "\nThe member withdrew the request while this was sent. Delete the post if they want it gone.")
+        ended = db.execute("UPDATE jobs SET state='done', ended=? WHERE id=? AND state='answering' AND gone=0", (fr.now_ms(), number)).rowcount
+    # The words go out before the picture.
+    return (done.stdout.strip() + ("\nThe answer is in the thread, but its picture did not go out: post it by itself." if done.returncode else "")
+            + ("" if ended else "\nThe member seems to have withdrawn the request while this was sent. Look in the thread, and delete the post if they want it gone."))
 
 
 class Tools:
@@ -1302,13 +1326,30 @@ def cmd_start(args: argparse.Namespace, cfg: Any) -> None:
         sys.exit(f"work {args.number} did not start: {error if isinstance(error, JobError) else type(error).__name__}")
 
 
+def _by_the_owner(cfg: Any, store: fr.Store, settings: Settings, number: int) -> None:
+    """The result is for the tab that owns the project, or for the coordinator."""
+    row = store.db.execute("SELECT * FROM jobs WHERE id=?", (number,)).fetchone()
+    if row is None:
+        sys.exit(f"no work {number}")
+    herdr = fr.Herdr()
+    try:
+        agents = herdr.agents()
+        found = [fr.find_agent(tab, agents, herdr.tab_labels) for tab in (pick_project(settings, row).tab, cfg.replies.coordinator) if tab]
+    except fr.HerdrError as error:
+        sys.exit(f"herdr: {error}")
+    if os.environ.get("HERDR_PANE_ID", "-") not in [agent.get("pane_id") for agent in found if agent]:
+        sys.exit("only the tab of this project, or the coordinator's, reads and answers this")
+
+
 def cmd_result(args: argparse.Namespace, cfg: Any) -> None:
     store, settings = _open(cfg)
+    _by_the_owner(cfg, store, settings, args.number)
     print_result(store.db, settings, args.number, args.draft)
 
 
 def cmd_answer(args: argparse.Namespace, cfg: Any) -> None:
     store, settings = _open(cfg)
+    _by_the_owner(cfg, store, settings, args.number)
     try:
         print(answer(store.db, args.number, sys.stdin.read() if args.text == "-" else args.text, args.checked, settings, cfg.tz, picture=args.picture))
     except JobError as error:
