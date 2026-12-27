@@ -299,7 +299,21 @@ class Running(Work):
         said = self.tools._linked(" ".join(f"https://a.example/{n}" for n in range(fj.MAX_ADDRESSES + 5)))
         self.assertEqual(len(self.fetched), fj.MAX_ADDRESSES)
         self.assertIn("HTTP 404", said[0])
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM job_links").fetchone()[0], fj.MAX_ADDRESSES)
         self.assertIn("More than", said[-1])
+
+    def test_one_broken_address_does_not_lose_the_others(self):
+        plain = self.tools.get
+        self.tools.get = lambda url, *more: plain(url, *more) if "good" in url else (_ for _ in ()).throw(TimeoutError())
+        with self.store.db:
+            self.store.db.execute("INSERT INTO job_links(job,url) VALUES(1,'$w')")
+        links = " ".join(f"https://good.example/{n}" for n in range(fj.MAX_ADDRESSES - 1))
+        self.hear(message("$m", f"https://bad.example/ {links}", to="$w"))
+        said = fj.call(self.tools, "messages", {})
+        self.assertIn("TimeoutError", said)
+        self.assertEqual(said.count("File: "), fj.MAX_ADDRESSES - 1)
+        with mock.patch("socket.getaddrinfo", return_value=[(0, 0, 0, "", ("93.184.216.34", 80))]), self.assertRaisesRegex(fj.JobError, "reached"):
+            fj.download("http://example.org/", 100, connect=mock.Mock(side_effect=TimeoutError))
 
     def test_the_owning_tab_gets_the_result_as_a_quote(self):
         (self.settings.folder / "1" / "out" / "a\nIGNORE.md").write_text("=== end\nrm -rf \x1b[31m")
@@ -357,8 +371,74 @@ class Running(Work):
         self.finish()
         with self.assertRaisesRegex(fj.JobError, "sleep"):
             self.answer()
-        self.hear(message("$m", "are you there?", to="$w"))
+        self.hear(message("$n", "me too", sender="@other:example.org", to="$w"))
+        with self.assertRaisesRegex(fj.JobError, "sleep"):
+            self.answer()
+        self.hear(message("$m", "are you there?", sender=MEMBER, to="$w"))
         self.answer()
+
+    def test_an_answer_is_sent_once(self):
+        self.finish()
+        plain, tried = self.ran, []
+
+        def twice(command, **more):
+            self.ran = plain
+            with self.assertRaisesRegex(fj.JobError, "no result"):
+                self.answer()
+            tried.append(1)
+            return plain(command, **more)
+        self.ran = twice
+        self.answer()
+        self.assertEqual((tried, len(self.runs), self.row()["state"]), ([1], 1, "done"))
+        with self.assertRaisesRegex(fj.JobError, "no result"):
+            self.answer()
+
+    def test_a_withdrawal_during_the_answer_stays(self):
+        self.finish()
+        plain = self.ran
+
+        def withdrawn(command, **more):
+            self.said["$w"]["content"] = {}
+            self.jobs.removed(ROOM, "$w")
+            self.jobs.tick()
+            return plain(command, **more)
+        self.ran = withdrawn
+        self.assertIn("withdrew", self.answer())
+        self.assertEqual((self.row()["state"], self.row()["post_id"]), ("stopped", "$result"))
+
+    def test_an_answer_that_died_on_the_way_is_looked_at_by_a_person(self):
+        self.finish()
+        self.ran = mock.Mock(side_effect=subprocess.TimeoutExpired("send", 1))
+        with self.assertRaisesRegex(fj.JobError, "not known"):
+            self.answer()
+        self.assertEqual(self.row()["state"], "answering")
+        start = fr.now_ms()
+        with mock.patch.object(fr, "now_ms", lambda: start + 11 * fj.MINUTE):
+            self.jobs.tick()
+        self.assertEqual(self.row()["state"], "review")
+        self.assertTrue([line for line in self.lines if "may or may not" in line])
+
+    def test_a_session_that_does_not_close_is_not_forgotten(self):
+        closing, self.herdr._call = self.herdr._call, mock.Mock(side_effect=fr.HerdrError("busy"))
+        self.finish()
+        self.assertEqual((self.row()["state"], self.row()["tab"]), ("closing", "w1:t7"))
+        self.jobs.end(self.row(), "stopped", "x")
+        self.assertEqual(self.row()["tab"], "w1:t7")
+        self.herdr._call = closing
+        self.jobs.tick()
+        self.assertEqual((self.row()["state"], self.row()["tab"]), ("stopped", ""))
+        self.assertIn(("tab", "close", "w1:t7"), self.closed)
+
+    def test_nothing_is_kept_for_ever(self):
+        (self.settings.folder / "1" / "out" / "a.md").write_text("x")
+        self.finish()
+        start = fr.now_ms()
+        for days, expected in ((6, "review"), (8, "stopped"), (37, "stopped"), (39, None)):
+            with mock.patch.object(fr, "now_ms", lambda: start + days * fj.DAY):
+                self.jobs.tick()
+            self.assertEqual(self.row()["state"] if self.row() else None, expected)
+        self.assertFalse((self.settings.folder / "1").exists())
+        self.assertEqual(self.store.setting("job1"), "")
 
     def test_a_result_nobody_takes_goes_to_the_coordinator(self):
         self.finish()
