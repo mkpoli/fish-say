@@ -23,6 +23,9 @@ class FakeGitHub:
     def find(self, repo, mark, since):
         return next((n for n, (r, _, body) in enumerate(self.made, 1) if r == repo and mark in body), 0)
 
+    def comment(self, place, body):
+        return self.open(place, "", body)
+
     def open(self, repo, title, body):
         if self.fail:
             self.fail -= 1
@@ -32,6 +35,38 @@ class FakeGitHub:
             self.lost -= 1
             raise fi.GhError("TimeoutExpired")
         return len(self.made)
+
+
+class Commands(unittest.TestCase):
+    """What is asked of `gh` for a comment."""
+
+    def run_with(self, *answers):
+        self.calls, answers = [], list(answers)
+
+        def run(args, **more):
+            self.calls.append((args[1:], more["input"]))
+            code, out = answers.pop(0)
+            return subprocess.CompletedProcess(args, code, out if not code else "", out if code else "")
+        return fi.GitHub(run)
+
+    def test_the_issue_is_looked_at_before_the_comment(self):
+        github = self.run_with((0, '{"number": 12}'), (0, '{"id": 77}'))
+        self.assertEqual(github.comment("a/ids#12", "text"), 77)
+        self.assertEqual(self.calls[0][0], ["api", "repos/a/ids/issues/12"])
+        self.assertIn("repos/a/ids/issues/12/comments", self.calls[1][0])
+        self.assertEqual(json.loads(self.calls[1][1]), {"body": "text"})
+
+    def test_a_missing_or_locked_issue_and_a_pull_request_are_refused(self):
+        for answer in ((1, "gh: Not Found (HTTP 404)"), (0, '{"locked": true}'), (0, '{"pull_request": {}}')):
+            with self.subTest(answer=answer), self.assertRaises(fi.Refused):
+                self.run_with(answer).comment("a/ids#12", "text")
+        with self.assertRaises(fi.GhError):
+            self.run_with((1, "HTTP 502")).comment("a/ids#12", "text")
+
+    def test_a_comment_is_found_by_its_mark(self):
+        github = self.run_with((0, '[[{"id": 5, "body": "x"}, {"id": 6, "body": "x MARK"}]]'))
+        self.assertEqual(github.find("a/ids#12", "MARK", 1_798_000_000_000), 6)
+        self.assertIn("repos/a/ids/issues/12/comments?since=", self.calls[0][0][-1])
 
 
 class AtOnce:
@@ -84,6 +119,25 @@ class Opening(Base):
         self.ask(title="Other words")
         self.assertEqual(len(self.github.made), 1)
         self.assertEqual([answer["number"] for answer in self.answers()], [1, 1])
+
+    def test_a_comment_is_written_on_the_named_issue_once(self):
+        self.github.lost = 1
+        self.ask(repo="a/ids#12", title="Comment on #12", body="A member adds this.")
+        self.soon()
+        self.work()
+        ((place, _, body),) = self.github.made
+        self.assertEqual(place, "a/ids#12")
+        self.assertTrue(body.startswith("A member adds this.\n"))
+        answer = self.answers()[-1]
+        self.assertEqual((answer["repo"], answer["state"], answer["number"], answer["url"]),
+                         ("a/ids#12", "opened", 12, "https://github.com/a/ids/issues/12#issuecomment-1"))
+
+    def test_a_comment_elsewhere_or_with_a_name_is_refused(self):
+        self.ask(repo="stranger/repo#1")
+        self.ask(repo="a/ids#2", body="Allen asked for it")
+        self.ask(repo="a/ids#0")
+        self.assertEqual([answer["state"] for answer in self.answers()], ["refused", "refused"])
+        self.assertEqual(self.github.made, [])
 
     def test_one_message_may_need_two_repositories(self):
         self.ask()
