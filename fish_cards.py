@@ -93,25 +93,34 @@ class Gate:
         """Return when the post may go out; CardError says what to do first."""
         try:
             bot = self._bot or read_bot(self.settings.bot)
-            wanted = bot.wanted({"type": "m.room.message", "sender": "", "content": {"msgtype": "m.text", "body": body}}, "-")
+            # The bot's whole choice: each description in each style that the post names.
+            wanted = [(str(card.sequence), str(card.style), str(card.url)) for card in
+                      bot.cards({"type": "m.room.message", "sender": "", "content": {"msgtype": "m.text", "body": body}}, "-")]
         except Exception as error:  # Another project's code: whatever it raises, the post is held.
             raise CardError(f"the IDS bot's rules could not be read ({type(error).__name__}); see [cards] bot in the config") from None
         about = bool(self.settings.about.search(body))
         if not wanted and not about:
             return
         if wanted:
-            other = (_PYTHON_RE.search(body) if about else None) or (_STYLE_RE.search(body) if about or _DRAWN_RE.search(body) else None)
+            named = " ".join(dict.fromkeys(description for description, _, _ in wanted))
+            way = ("Leave the description out, or add your own picture and the https://ids.mkpo.li/ link of the description: "
+                   "then the bot stays silent")
+            other = _PYTHON_RE.search(body) if about else None
             if other:
-                raise CardError(f"the IDS bot will draw {' '.join(wanted)}, always in Sans and with the website's engine, so its card cannot show "
-                                f"what this post says about {other[0]!r}. Leave the description out, or add your own picture and the "
-                                "https://ids.mkpo.li/ link of the description: then the bot stays silent")
+                raise CardError(f"the IDS bot will draw {named} with the website's engine, so its card cannot show what this post says "
+                                f"about {other[0]!r}. {way}")
+            other = _STYLE_RE.search(body) if about or _DRAWN_RE.search(body) else None
+            if other and all(style == "sans" for _, style, _ in wanted):
+                raise CardError(f"the IDS bot does not take {other[0]!r} for a style and will draw {named} in Sans. Name the style as it does, "
+                                f"such as Woodblock or 木版. {way}")
         # A post on the engine is untrue while a site is behind. One that only names a character is not: its sender looks at the cards.
         try:
             commits, doubt = self._versions(), ""
         except CardError as error:
             if about:
                 raise
-            commits, doubt = set(), str(error)
+            # Its first sentence: what to do about the engine is no matter for this sender.
+            commits, doubt = set(), str(error).split(". ")[0]
         if wanted:
             self._cards(bot, wanted, commits, seen, doubt)
 
@@ -149,26 +158,29 @@ class Gate:
             raise CardError("an engine is out of date: " + "; ".join(behind) + ". Update and deploy it first, then post")
         return {newest}
 
-    def _cards(self, bot: Any, wanted: list[str], commits: set[str], seen: str, doubt: str) -> None:
+    def _cards(self, bot: Any, wanted: list[tuple[str, str, str]], commits: set[str], seen: str, doubt: str) -> None:
         self.settings.folder.mkdir(parents=True, exist_ok=True)
         lines, whole = [], hashlib.sha256()
-        for description in wanted:
+        for description, style, address in wanted:
             try:
-                data, headers = self.get(bot.card_url(description))
+                data, headers = self.get(address)
             except (OSError, http.client.HTTPException, ValueError) as error:
                 raise CardError(f"the card of {description} could not be fetched ({type(error).__name__}); the bot would post none or an old one") from None
             try:
                 bot.png_dimensions(data)
             except Exception:  # The bot's own error: it would post a link in place of the picture.
                 raise CardError(f"the card of {description} is no picture") from None
+            face = str(headers.get("x-og-face") or style)
+            if face != style:
+                raise CardError(f"the site draws {description} in {face} where {style} was asked for; try again later")
             drawn = str(headers.get("x-han-compose") or "")
             if drawn and commits and drawn not in commits:
                 raise CardError(f"the card of {description} was drawn with {drawn[:8]}, older than the site; try again later")
-            place = self.settings.folder / bot.card_filename(description)
+            place = self.settings.folder / f"{Path(bot.card_filename(description)).stem}-{re.sub(r'[^a-z-]', '', style)}.png"
             place.write_bytes(data)
-            whole.update(description.encode() + b"\0" + data)
+            whole.update(f"{description}\0{style}\0".encode() + data)
             # A card kept from before the site named its engine: only the look can tell.
-            lines.append(f"  {description}  {place}" + ("" if drawn else "  (kept by the site, perhaps drawn with an older engine: look twice)"))
+            lines.append(f"  {description}  {style}  {place}" + ("" if drawn else "  (kept by the site, perhaps drawn with an older engine: look twice)"))
         mark = whole.hexdigest()[:10]
         if seen != mark:
             warning = f"\nTake care, the drawing can change soon: {doubt}." if doubt else ""

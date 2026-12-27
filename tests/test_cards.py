@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,14 +20,14 @@ PNG = b"\x89PNG\r\n\x1a\n"
 
 
 class Bot:
-    """Answers each ⿰ with two parts, unless the site's link is there."""
+    """Answers each ⿰ with two parts in the styles it knows, unless the site's link is there."""
 
-    def wanted(self, event, user):
+    def cards(self, event, user):
         body = event["content"]["body"]
-        return [] if "ids.mkpo.li" in body else re.findall("⿰..", body)
-
-    def card_url(self, description):
-        return f"https://ids.example.org/og/{description}.png"
+        styles = [style for style, word in (("woodblock", "oodblock"), ("regular", "楷")) if word in body] or ["sans"]
+        return [] if "ids.mkpo.li" in body else [
+            types.SimpleNamespace(sequence=found, style=style, url=f"https://ids.example.org/og/{found}.png" + ("" if style == "sans" else f"?face={style}"))
+            for found in re.findall("⿰..", body) for style in styles]
 
     def png_dimensions(self, data):
         if not data.startswith(PNG) or len(data) < 9:
@@ -105,6 +106,7 @@ class Checked(unittest.TestCase):
                 body = "喃字⿰木木的讀音 그리고 出處"
                 said = self.held(body)
                 self.assertIn("can change soon", said)
+                self.assertNotIn("deploy", said)
                 self.gate.check(body, re.search(r"--cards-seen (\w+)", said)[1])
                 self.assertNotIn("--cards-seen", self.held("the engine draws ⿰木木"))
 
@@ -114,11 +116,24 @@ class Checked(unittest.TestCase):
         self.drawn, self.picture = NEW, b"<html>"
         self.assertIn("no picture", self.held("⿰木木"))
 
-    def test_a_card_cannot_show_another_style_or_the_python_version(self):
-        for body in ("Woodblock: ⿰木木 is fixed.", "engine: ⿰木木 in regular is fixed.", "engine：楷书「⿰木木」已修好。", "engine：楷書体の「⿰木木」を修正しました。",
-                     "engine: ⿰木木 파이썬版 수정.", "명조 ⿰木木 고쳤습니다", "engine的Python版修好⿰木木", "The engine: ⿰木木 in Woodblock is fixed", "組字：木版體的⿰木木"):
+    def test_a_report_is_compared_with_the_card_of_its_style(self):
+        said = self.held("The engine: ⿰木木 in Woodblock is fixed")
+        self.assertIn("⿰木木  woodblock  ", said)
+        self.assertEqual(self.asked[-1], "https://ids.example.org/og/⿰木木.png?face=woodblock")
+        self.gate.check("The engine: ⿰木木 in Woodblock is fixed", re.search(r"--cards-seen (\w+)", said)[1])
+        said = self.held("engine：楷書「⿰木木」和Woodblock「⿰木木」已修好。")
+        self.assertEqual(len(set(re.findall(r"/\S+\.png", said))), 2)
+        whole = self.gate.get
+        self.gate.get = lambda address: (whole(address)[0], {**whole(address)[1], "x-og-face": "sans"})
+        self.assertIn("in sans where woodblock", self.held("The engine: ⿰木木 in Woodblock is fixed"))
+
+    def test_a_silent_sans_and_the_python_version_hold_the_post(self):
+        for body in ("engine: ⿰木木 in serif is fixed.", "명조 ⿰木木 고쳤습니다", "組字：木版體的⿰木木"):
             with self.subTest(body=body):
-                self.assertIn("always in Sans", self.held(body))
+                self.assertIn("in Sans", self.held(body))
+        for body in ("engine: ⿰木木 파이썬版 수정.", "engine的Python版修好⿰木木", "engine: Python, Woodblock ⿰木木"):
+            with self.subTest(body=body):
+                self.assertIn("website's engine", self.held(body))
         self.gate.check("The engine: ⿰木木 in Woodblock https://ids.mkpo.li/x")
         for body in ("engine: ⿰木木 in sans-serif is fixed.", "engine: 수정해서 ⿰木木 표시가 좋아졌습니다.", "明朝的書裡寫作⿰木木", "這個字楷書寫作⿰木木",
                      "A Python script found ⿰木木"):
