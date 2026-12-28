@@ -1837,7 +1837,7 @@ class GitHubChecks(unittest.TestCase):
         written = []
         github = fish_issues.GitHub(lambda args, **more: (written.append(more["input"]), subprocess.CompletedProcess(args, 0, (
             'HTTP/2.0 201 Created\r\n\r\n{"id": 5}' if "POST" in args else
-            '{"html_url": "https://github.com/a/ids/pull/7", "pull_request": {}}'), ""))[1])
+            'HTTP/2.0 200 OK\r\n\r\n{"html_url": "https://github.com/a/ids/pull/7", "pull_request": {}}'), ""))[1])
         with tempfile.TemporaryDirectory() as folder:
             issues = fish_issues.Issues(fr.Store(Path(folder) / "s.db"), fish_issues.Settings(frozenset({"a/ids"})), None, bot_id="@b:x", github=github,
                                         name=lambda *_: "somebody", say=lambda _: None)
