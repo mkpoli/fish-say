@@ -45,6 +45,7 @@ from pathlib import Path
 
 import fish_cards
 import fish_files
+import fish_follows
 import fish_findings
 import fish_issues
 import fish_looks
@@ -952,12 +953,13 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
-def bot_answer(client: MatrixClient, rid: str, event_id: str, own: str) -> tuple[str, str] | None:
-    """The newest reply of the chat bot itself to a message, as its event ID and text. Posts of the tabs carry a mark and
-    do not count, nor does a line that only says a tab will answer. The post goes out when the room cannot be read."""
-    newest = None
+def bot_answers(client: MatrixClient, rid: str, event_id: str, own: str) -> list[tuple[str, str]]:
+    """The replies of the chat bot itself to a message and its marked second posts, oldest first, as event ID and text. Posts of
+    the tabs carry a mark and do not count, nor does a line that only says a tab will answer. The post goes out when the room
+    cannot be read."""
+    found: list[tuple[str, str]] = []
     if not own:
-        return newest
+        return found
     rq, eq = urllib.parse.quote(rid, safe=""), urllib.parse.quote(event_id, safe="")
     only = urllib.parse.quote(json.dumps({"types": ["m.room.message"], "senders": [own]}, separators=(",", ":")), safe="")
     with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
@@ -973,10 +975,23 @@ def bot_answer(client: MatrixClient, rid: str, event_id: str, own: str) -> tuple
                 relates = content.get("m.relates_to")
                 above = relates.get("m.in_reply_to") if isinstance(relates, dict) else None
                 if (event.get("type") == "m.room.message" and event.get("sender") == own and not any(content.get(mark) is True for mark in (fish_replies.RELAY_KEY, PLACEHOLDER_KEY))
-                        and isinstance(above, dict) and above.get("event_id") == event_id and "m.new_content" not in content):
-                    newest = (str(event.get("event_id") or ""), _said(content, own, own)[:300])
+                        and isinstance(above, dict) and "m.new_content" not in content
+                        and (above.get("event_id") == event_id or (fish_follows.KEY in content and above.get("event_id") in {answer for answer, _ in found}))):
+                    found.append((str(event.get("event_id") or ""), _said(content, own, own)))
             token = page.get("end")
-    return newest
+    return found
+
+
+def _answered_by_bot(event: object, own: str) -> str:
+    """The message an event answers, when the event is an answer of the chat bot itself."""
+    if not own or not isinstance(event, dict) or event.get("sender") != own:
+        return ""
+    content = event.get("content") or {}
+    relates = content.get("m.relates_to")
+    above = relates.get("m.in_reply_to") if isinstance(relates, dict) else None
+    if any(content.get(mark) is True for mark in (fish_replies.RELAY_KEY, PLACEHOLDER_KEY)) or fish_follows.KEY in content or not isinstance(above, dict):
+        return ""
+    return str(above.get("event_id") or "")
 
 
 def _said(content: dict, sender: str, bot_id: str) -> str:
@@ -1330,6 +1345,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
             sys.exit(f"not sent: {error}")
 
     relates = None
+    follows: dict[str, str] | None = None
     mention_user_ids: list[str] = []
     target_names: list[str] = []
     members: dict[str, str] | None = None
@@ -1341,12 +1357,28 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         target_ev = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/event/{eq}", allow_error=True)
         if target_ev is None and not args.force:
             sys.exit(f"reply target {args.reply_to} not found in {rid} (pass --force to send anyway)")
-        # Not lifted by --force: the member would get two answers. A post by another command has no such option.
-        if hasattr(args, "bot_answer_seen") and (answered := bot_answer(client, rid, args.reply_to, cfg.bot_user_id)) and answered[0] != args.bot_answer_seen:
-            sys.exit(f"not sent: the chat bot has answered this message by itself. It said: {answered[1]!r}. "
-                     "Send only what adds to that or corrects it; a line that you are on it would be a second answer. "
-                     f"Then pass --bot-answer-seen '{answered[0]}'")
-        relates = {"m.in_reply_to": {"event_id": args.reply_to}}
+        reply_to = args.reply_to
+        if hasattr(args, "news") and (asked := _answered_by_bot(target_ev, cfg.bot_user_id)):
+            # A reply to the bot's answer goes on from it as much as one to the message it answered.
+            above = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/event/{urllib.parse.quote(asked, safe='')}", allow_error=True)
+            if isinstance(above, dict):
+                reply_to, target_ev = asked, above
+        # Not lifted by --force: the member would get two answers. A post by another command has no such options.
+        if hasattr(args, "news") and (answers := bot_answers(client, rid, reply_to, cfg.bot_user_id)):
+            kind, read = next(((kind, value) for kind in ("adds", "corrects", "news") if (value := getattr(args, kind))), ("", ""))
+            newest, said = answers[-1]
+            if read != newest:
+                sys.exit(f"not sent: the chat bot has answered this message by itself. It said: {said[:300]!r}. "
+                         "Send only what is new; a line that you are on it would be a second answer. "
+                         f"Then pass one of --adds '{newest}' (it says more), --corrects '{newest}' (the answer was wrong), "
+                         f"--news '{newest}' (something that happened since, such as a page that went live)")
+            if kind != "news":
+                try:
+                    body = fish_follows.follow(body, kind, [text for _, text in answers], attached=bool(image_paths or documents))
+                except ValueError as error:
+                    sys.exit(f"not sent: {error}")
+                follows = {"event": answers[0][0], "kind": kind}
+        relates = {"m.in_reply_to": {"event_id": follows["event"] if follows else args.reply_to}}
         if isinstance(target_ev, dict):
             reply_sender = str(target_ev.get("sender") or "")
             if reply_sender and reply_sender != cfg.bot_user_id:
@@ -1376,6 +1408,8 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         text_payload: dict = {"msgtype": "m.text", "body": body}
         if relates:
             text_payload["m.relates_to"] = relates
+        if follows:
+            text_payload[fish_follows.KEY] = follows
         if mention_user_ids:
             text_payload["m.mentions"] = {"user_ids": mention_user_ids}
             formatted = linked_mentions(body, mention_user_ids, members or {})
@@ -1518,7 +1552,10 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
     p_send.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
     p_send.add_argument("--scheduled", action="store_true", help="The post comes by timer, such as a daily report; it gets no translation on QQ")
-    p_send.add_argument("--bot-answer-seen", metavar="EVENT", help="You have read the chat bot's own answer to the message, and this post adds to it or corrects it")
+    p_follow = p_send.add_mutually_exclusive_group()
+    p_follow.add_argument("--adds", metavar="EVENT", help="The chat bot answered this message, you have read that answer, and the post says more. It opens with a mark that says so")
+    p_follow.add_argument("--corrects", metavar="EVENT", help="The same, where the answer was wrong")
+    p_follow.add_argument("--news", metavar="EVENT", help="The same, where the post tells what happened since, such as a page that went live. It has no mark")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
     p_send.add_argument("--topic", help="Also report messages in the room that contain this phrase, for three days")

@@ -10,6 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import fish_follows
 import fish_replies
 import fish_say
 
@@ -35,7 +36,8 @@ class BotAnswerTests(unittest.TestCase):
                 return {"end": "a"}
             if "/messages?" in path:
                 return {"chunk": chunk, "end": "b"} if "from=a" in path else {"chunk": []}  # The last page has no end.
-            return {"sender": "@someone:example.org"}
+            event = path.rpartition("/event/")[2].replace("%24", "$")
+            return next((one for one in chunk if one["event_id"] == event), {"sender": "@someone:example.org"})
 
         with (tempfile.TemporaryDirectory() as folder, mock.patch.object(fish_say.MatrixClient, "resolve_room", return_value="!r:example.org"),
               mock.patch.object(fish_say.MatrixClient, "api", api), mock.patch.object(fish_say.MatrixClient, "room_members", return_value={}),
@@ -54,16 +56,53 @@ class BotAnswerTests(unittest.TestCase):
         told, sent = self.send([done], "--reply-to", "$ask", "收到，正在对U+2944E")
         self.assertEqual(sent, [])
         self.assertIn("改成了 U+2944E", told)
-        self.assertIn("--bot-answer-seen '$hers'", told)
+        for option in ("--adds", "--corrects", "--news"):
+            self.assertIn(f"{option} '$hers'", told)
         told, sent = self.send([done], "--reply-to", "$ask", "--force", "收到，正在对U+2944E")
         self.assertEqual(sent, [])
-        _, sent = self.send([done], "--reply-to", "$ask", "--bot-answer-seen", "$hers", "另一形也查到了")
-        self.assertEqual(len(sent), 1)
+
+    def test_the_post_that_goes_on_is_marked(self) -> None:
+        first = said("$hers", "对上了：避讳字形从「未编码」改成了 U+2944E")
+        for option, kind, opening in (("--adds", "adds", "↳ 补充："), ("--corrects", "corrects", "↳ 更正：")):
+            with self.subTest(option):
+                _, sent = self.send([first], "--reply-to", "$ask", option, "$hers", "另一形也查到了，说明在第36页")
+                self.assertEqual(sent[0]["body"], opening + "另一形也查到了，说明在第36页")
+                self.assertEqual(sent[0][fish_follows.KEY], {"event": "$hers", "kind": kind})
+                self.assertEqual(sent[0]["m.relates_to"], {"m.in_reply_to": {"event_id": "$hers"}})
+                self.assertEqual(sent[0]["m.mentions"], {"user_ids": ["@someone:example.org"]})
+
+    def test_news_has_no_mark(self) -> None:
+        _, sent = self.send([said("$hers", "記下了")], "--reply-to", "$ask", "--news", "$hers", "已經上線了")
+        self.assertEqual((sent[0]["body"], sent[0]["m.relates_to"]["m.in_reply_to"]["event_id"]), ("已經上線了", "$ask"))
+        self.assertNotIn(fish_follows.KEY, sent[0])
+
+    def test_a_repetition_is_refused(self) -> None:
+        """Two posts of 27 December, six seconds apart."""
+        first = said("$hers", "是我看漏了，526 早就开着，这两条都在里面，不用再开新的")
+        for more in ([], ["--force"]):
+            told, sent = self.send([first], "--reply-to", "$ask", "--adds", "$hers", *more, "是我看漏了，526 早就开着")
+            self.assertEqual(sent, [])
+            self.assertIn("only repeats", told)
+
+    def test_a_reply_to_the_bots_own_answer_goes_on_from_it(self) -> None:
+        first = said("$hers", "記在 #526 了")
+        told, sent = self.send([first], "--reply-to", "$hers", "編號其實是 #562")
+        self.assertEqual(sent, [])
+        _, sent = self.send([first], "--reply-to", "$hers", "--corrects", "$hers", "編號其實是 #562")
+        self.assertEqual((sent[0]["body"], sent[0]["m.mentions"]["user_ids"]), ("↳ 更正：編號其實是 #562", ["@someone:example.org"]))
 
     def test_a_newer_answer_has_to_be_read_too(self) -> None:
-        told, sent = self.send([said("$one", "a"), said("$two", "b")], "--reply-to", "$ask", "--bot-answer-seen", "$one", "x")
-        self.assertEqual(sent, [])
-        self.assertIn("$two", told)
+        for second in (said("$two", "bb cc"), said("$two", "bb cc", to="$one", **{fish_follows.KEY: {"event": "$one", "kind": "adds"}})):
+            chunk = [said("$one", "aa"), second]
+            told, sent = self.send(chunk, "--reply-to", "$ask", "--adds", "$one", "dd")
+            self.assertEqual(sent, [])
+            self.assertIn("$two", told)
+            _, sent = self.send(chunk, "--reply-to", "$ask", "--adds", "$two", "dd")
+            self.assertEqual(sent[0][fish_follows.KEY]["event"], "$one")
+
+    def test_only_one_of_the_three(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.send([], "--reply-to", "$ask", "--adds", "$a", "--news", "$a", "x"), ("2", []))
 
     def test_other_posts_do_not_hold_it(self) -> None:
         others = [said("$1", "a post of a tab", **{fish_replies.RELAY_KEY: True}), said("$6", "等負責的夥伴答覆您", **{fish_say.PLACEHOLDER_KEY: True}), said("$2", "somebody else", sender="@a:example.org"),
@@ -79,6 +118,46 @@ class BotAnswerTests(unittest.TestCase):
     def test_a_post_that_is_no_reply_is_not_held(self) -> None:
         _, sent = self.send([said("$hers", "a")], "x")
         self.assertEqual(len(sent), 1)
+
+
+class FollowTests(unittest.TestCase):
+    def test_the_language_decides_the_opening(self) -> None:
+        for body, adds, corrects in (("另一個字也查到了", "↳ 補充：", "↳ 更正："), ("另一个字也查到了", "↳ 补充：", "↳ 更正："), ("もう一字も見つかりました", "↳ 補足：", "↳ 訂正："),
+                                     ("다른 글자도 찾았습니다", "↳ 보충: ", "↳ 정정: "), ("Chữ kia cũng đã tìm thấy", "↳ Bổ sung: ", "↳ Đính chính: "),
+                                     ("The other one is found", "↳ Addition: ", "↳ Correction: ")):
+            with self.subTest(body):
+                self.assertEqual(fish_follows.follow(body, "adds", ["#1"]), adds + body)
+                self.assertEqual(fish_follows.follow(body, "corrects", ["#1"]), corrects + body)
+
+    def test_an_opening_written_by_hand_is_not_doubled(self) -> None:
+        for own in ("補充：", "↳ 補充：", "↳補充 ", "更正："):
+            self.assertEqual(fish_follows.follow(own + "另一個字也查到了", "adds", ["好"]), "↳ 補充：另一個字也查到了")
+        self.assertEqual(fish_follows.follow("補充資料在第三頁", "adds", ["好"]), "↳ 補充：補充資料在第三頁")
+
+    def test_a_small_correction_passes(self) -> None:
+        answer = "這個字的左旁是手，右旁是毛，出自廣韻卷三"
+        for body in ("這個字的左旁是手，右旁是毛，出自集韻卷三", "這個字的左旁是手，右旁是毛，出自廣韻卷三第5頁"):
+            fish_follows.follow(body, "corrects", [answer])
+        with self.assertRaisesRegex(ValueError, "only repeats"):
+            fish_follows.follow(answer, "corrects", [answer])
+
+    def test_a_new_number_link_or_attachment_is_new(self) -> None:
+        answer = "這個字已經收進珍字集覽了"
+        for body in (answer + "：R+0005", answer + " https://example.org/a"):
+            fish_follows.follow(body, "adds", [answer])
+        fish_follows.follow(answer, "adds", [answer], attached=True)
+        for body in (answer, "@渚老師，" + answer, answer + "喔"):
+            with self.subTest(body), self.assertRaises(ValueError):
+                fish_follows.follow(body, "adds", [answer])
+
+    def test_one_apology_is_enough(self) -> None:
+        with self.assertRaisesRegex(ValueError, "sorry already"):
+            fish_follows.follow("對不起，應該是第5頁", "corrects", ["抱歉，是第3頁"])
+        fish_follows.follow("對不起，應該是第5頁", "corrects", ["是第3頁"])
+
+    def test_no_words(self) -> None:
+        with self.assertRaisesRegex(ValueError, "needs words"):
+            fish_follows.follow("", "adds", ["a"], attached=True)
 
 
 if __name__ == "__main__":
