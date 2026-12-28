@@ -155,15 +155,25 @@ class FollowTests(unittest.TestCase):
 
     def test_names_and_quotations_do_not_decide_the_language(self) -> None:
         for body, opening in (("@민수 The archive is searchable.", "↳ Addition: "), ("這個字的日文訓讀是「やま」。", "↳ 補充："), ("這個字在日文裏的訓讀寫作やま。", "↳ 補充："),
-                              ("「山」です", "↳ 補足："), ("「やま」", "↳ 補足：")):
+                              ("「山」です", "↳ 補足："), ("漢字字体比較表を更新。", "↳ 補足："), ("「やま」", "↳ 補足：")):
             with self.subTest(body):
                 self.assertEqual(fish_follows.follow(body, "adds", ["#1"]), opening + body)
 
     def test_one_letter_sign_or_word_left_out_corrects(self) -> None:
         for body, answer in (("Use B.", "Use A."), ("The value is -5.", "The value is 5."), ("The value is \u22125.", "The value is 5."),
-                             ("It is in the list.", "It is not in the list."), ("是 3.5", "是 3.6")):
+                             ("It is in the list.", "It is not in the list."), ("是 3.5", "是 3.6"), ("數值是-5", "數值是5")):
             with self.subTest(body):
                 fish_follows.follow(body, "corrects", [answer])
+
+    def test_two_answers_put_together_are_nothing_new(self) -> None:
+        for kind in ("corrects", "news"):
+            with self.assertRaisesRegex(ValueError, "only repeats"):
+                fish_follows.follow("The patch is merged. The page is live.", kind, ["The page is live.", "The patch is merged."])
+            fish_follows.follow("The patch is merged. The table is live.", kind, ["The page is live.", "The patch is merged."])
+
+    def test_a_word_in_a_link_is_no_change(self) -> None:
+        self.assertFalse(fish_follows.is_news("One more source: https://example.org/live", 3_600_000))
+        self.assertTrue(fish_follows.is_news("It is live: https://example.org/a", 3_600_000))
 
     def test_a_mention_is_nothing_new(self) -> None:
         for kind in ("adds", "corrects", "news"):
