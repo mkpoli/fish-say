@@ -148,6 +148,39 @@ class RelayTests(unittest.TestCase):
         self.later(1)
         self.assertEqual(self.world.asked[0], self.world.asked[1])
 
+    def test_a_long_backlog(self):
+        self.begin(event(0))
+        self.world.events += [event(n) for n in range(1, 300)]
+        self.later(1)
+        self.assertEqual(len(self.world.messages), 299)
+
+    def test_a_pause_counts_from_the_failure(self):
+        self.begin()
+        self.world.events += [event(1), event(2)]
+        real = self.world.ask
+
+        def slow(url, token_file, payload=None):
+            if payload is None:
+                return real(url, token_file)
+            self.now += 2 * ir.MINUTE
+            raise ir.Trouble("TimeoutError")
+        self.relay.ask = slow
+        self.later(1)
+        self.assertGreater(self.store.item(2)["next"], self.now)
+
+    def test_a_new_text_is_not_held_back_by_the_old_ones_failure(self):
+        self.begin()
+        self.store.note("say:a", "t", "old")
+
+        def replaced(*_):
+            self.store.note("say:a", "t", "new")
+            raise ir.Trouble("HTTP 502")
+        self.relay.ask = replaced
+        self.later(1)
+        self.relay.ask = self.world.ask
+        self.later(0)
+        self.assertEqual(self.world.messages["say:a"]["body"], "new")
+
     def test_other_senders_and_items_taken_back(self):
         self.begin()
         self.world.events += [event(1, sender="@person:example.org"), event(2, "")]
@@ -258,8 +291,11 @@ class RelayTests(unittest.TestCase):
     def test_a_number_in_a_tab_is_not_yet_seen(self):
         self.begin()
         self.world.events.append(event(1))
-        for _ in range(4):
-            self.later(31)
+        self.later(1)
+        self.later(9)
+        self.assertEqual(len(self.world.typed), 1)
+        for minutes in (1, 30, 30):
+            self.later(minutes)
         self.assertEqual([pane for pane, _ in self.world.typed], ["keeper", "boss", "boss", "boss"])
         self.store.opened(1)
         self.later(60)
