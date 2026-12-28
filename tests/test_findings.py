@@ -636,6 +636,18 @@ class FinderTests(unittest.TestCase):
             rows = fish_say._messages_since(mock.Mock())(NOW - 1000)
         self.assertEqual([(item["room"], item["body"]) for item in rows], [("#zh", "hello")])
 
+    def test_the_bot_is_read_in_its_plain_line_and_nobody_else(self):
+        client = mock.Mock()
+        client.cfg.bot_user_id = BOT
+        client.list_rooms.return_value = [(ROOM, "#zh:example.org", "zh")]
+        client.room_members.return_value = {}
+        client.api.return_value = {"chunk": [
+            {"type": "m.room.message", "event_id": f"$x{number}", "sender": sender, "origin_server_ts": NOW,
+             "content": {"body": "這箇還沒囘", fish_say.PLAIN_KEY: "这个还没回"}} for number, sender in enumerate((BOT, "@alice:example.org"))]}
+        with mock.patch.object(fish_say, "MatrixClient", return_value=client):
+            rows = fish_say._messages_since(mock.Mock())(NOW - 1000)
+        self.assertEqual([item["body"] for item in rows], ["这个还没回", "這箇還沒囘"])
+
 
 class CommandTests(unittest.TestCase):
     def test_evidence_is_quoted_and_ids_are_hidden(self):
