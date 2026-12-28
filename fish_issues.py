@@ -27,7 +27,8 @@ import fish_replies as fr
 DAY = 86_400_000
 MAX_AGE = 7 * DAY
 MAX_TITLE, MAX_BODY = 200, 12_000
-PER_HOUR, PER_DAY = 10, 40
+PER_HOUR, PER_DAY = 10, 100
+TELL_AT = 80
 MAX_TRIES = 5
 FULL = "many issues were opened just now; this one is opened by itself as soon as there is room"
 
@@ -162,7 +163,7 @@ class Issues:
     def __init__(self, store: fr.Store, settings: Settings, client: Any, *, bot_id: str, github: Any = None,
                  excluded: re.Pattern[str] | None = None, name: Callable[[str, str], str] | None = None, pool: Any = None,
                  say: Callable[[str], None] = lambda line: print(line, flush=True)) -> None:
-        self.db, self.settings, self.client, self.bot_id = store.db, settings, client, bot_id
+        self.store, self.db, self.settings, self.client, self.bot_id = store, store.db, settings, client, bot_id
         self.github, self.excluded, self.say = github or GitHub(), excluded, say
         self.name = name or self._name
         # GitHub can take half a minute, and the listener must hear replies and votes meanwhile.
@@ -255,8 +256,18 @@ class Issues:
             if opened:
                 self._set(row, state="opened", number=opened, opened=fr.now_ms(), why="", told=0, next=0)
                 self.say(f"commented on {row['repo']}" if "#" in row["repo"] else f"opened {row['repo']}#{opened}")
+                self._count()
             else:
                 self._set(row, state="failed", why="GitHub did not take it", told=0, next=0)
+
+    def _count(self) -> None:
+        """Tell the coordinator once a day when most of the day's room is used."""
+        now = fr.now_ms()
+        used = self.db.execute("SELECT count(*) FROM issues WHERE opened>?", (now - DAY,)).fetchone()[0]
+        if used >= TELL_AT and now - int(self.store.setting("issues_told") or 0) >= DAY:
+            self.store.set(issues_told=str(now))
+            self.store.tell_coordinator("issues", f"{used} of {PER_DAY} issues and comments for members were written on GitHub in the last 24 hours. "
+                                                  "Beyond that they wait until there is room.")
 
     def _refusal(self, row: sqlite3.Row) -> str:
         text = f"{row['title']}\n{row['body']}"

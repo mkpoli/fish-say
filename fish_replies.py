@@ -361,6 +361,16 @@ class Store:
         with self.db:
             self.db.execute("INSERT INTO notices VALUES(?,?)", (receiver, now_ms()))
 
+    def tell_coordinator(self, subject: str, text: str) -> None:
+        """Leave a program's own words for the coordinator tab. Nothing a member wrote belongs in them."""
+        now, post = now_ms(), f"program-{subject}"
+        with self.db:
+            # A notice hangs on a post. This one stands for the program and is in no room.
+            self.db.execute("INSERT OR REPLACE INTO posts VALUES(?,'','',?,'','',?,'',?,1)", (post, now, subject, f"notices about {subject}"))
+            self.db.execute("INSERT INTO replies(event_id, post_id, room_id, room, ts, seen_ts, name, platform, body, fingerprint, how, "
+                            "answers, notice, coordinator) VALUES(?,?,'','',?,?,'','','','',?,'nobody',?,1)",
+                            (f"{post}-{now}", post, now, now, subject, text))
+
     def recover(self) -> None:
         """Answers a stopped listener was handing over may already be in the tab."""
         with self.db:
