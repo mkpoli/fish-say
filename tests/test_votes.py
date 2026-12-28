@@ -1722,13 +1722,16 @@ class GitHubChecks(unittest.TestCase):
         rabbit = {"name": "CodeRabbit", "workflowName": "", "conclusion": "SUCCESS"}
         for checks, words in (([rabbit], "there is no test run"), ([{"context": "CodeRabbit", "state": "SUCCESS"}], "there is no test run"), ([], "there is no test run"),
                               ([rabbit, {**run, "conclusion": "SKIPPED"}], "was skipped"), ([{**run, "name": "claude-review"}], "there is no test run"),
+                              ([{**run, "name": "analyze", "workflowName": "PR Agent"}], "there is no test run"), ([{**run, "conclusion": "NEUTRAL"}], "gave no result"),
                               ([{**run, "name": "deploy", "workflowName": "Deploy"}], "there is no test run")):
             with self.subTest(checks):
                 self.view["statusCheckRollup"] = checks
                 with self.assertRaisesRegex(fv.VoteError, words):
                     self.check()
-        self.view["statusCheckRollup"] = [rabbit, run]
-        self.assertEqual(self.check().head, HEAD)
+        for workflow, job in (("CI", "test"), ("worker-tests", "test"), ("build", "build"), ("ci", "rust"), ("Test and Deploy", "unit-tests"), ("Deploy", "build")):
+            with self.subTest(workflow=workflow, job=job):
+                self.view["statusCheckRollup"] = [rabbit, {**run, "workflowName": workflow, "name": job}]
+                self.assertEqual(self.check().head, HEAD)
 
     def test_a_ready_pull_request(self):
         self.assertEqual((self.check().head, self.check().public), (HEAD, False))
