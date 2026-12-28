@@ -91,12 +91,12 @@ class GitHub:
     def __init__(self, run: Callable[..., Any] = subprocess.run) -> None:
         self._run = run
 
-    def _api(self, path: str, content: Mapping[str, str] | None = None) -> Any:
+    def _api(self, path: str, content: Mapping[str, Any] | None = None, method: str = "POST") -> Any:
         """Read something, or write `content`. The headers are read as well, since a refusal names its end there."""
         try:
             # From this folder, since the account in use can depend on the folder.
-            done = self._run(["gh", "api", "--include", path, *(["--method", "POST", "--input", "-"] if content else [])],
-                             input=json.dumps(content) if content else "", capture_output=True, text=True, timeout=30, cwd=Path(__file__).resolve().parent)
+            done = self._run(["gh", "api", "--include", path, *(["--method", method, "--input", "-"] if content is not None else [])],
+                             input=json.dumps(content) if content is not None else "", capture_output=True, text=True, timeout=30, cwd=Path(__file__).resolve().parent)
         except (OSError, subprocess.SubprocessError) as error:
             raise GhError(type(error).__name__) from None
         head, _, body = (done.stdout or "").replace("\r\n", "\n").partition("\n\n")
@@ -265,8 +265,8 @@ class Issues:
     def tick(self) -> None:
         if self.job and self.job[1].done():
             number, done = self.job
-            self.job = None
             self._finish(number, done)
+            self.job = None  # Only now, so that a result the store did not take is taken in the next round.
         if fr.now_ms() < self.closed_until:
             with self.db:
                 self.db.execute("UPDATE issues SET state='late', why=?, told=0, tell=0 WHERE state='new' AND asked<=?", (FULL, fr.now_ms() - QUIET))
@@ -338,8 +338,7 @@ class Issues:
                 self.store.tell_coordinator(f"issue-{row['id']}", f"An issue or a comment for {row['repo']} could not be written {MAX_TRIES} times. It is tried again every hour.")
             self._set(row, next=fr.now_ms() + min(HOUR, 10_000 * 3 ** min(row["tries"], 9)), **(late if row["tries"] >= MAX_TRIES else {}))
         else:
-            if self.closed_times:
-                self._remember(0, 0)
+            self._taken()
             self._set(row, state="opened", number=opened, opened=fr.now_ms(), why="", told=0, tell=0, next=0)
             self.say(f"commented on {row['repo']}" if "#" in row["repo"] else f"opened {row['repo']}#{opened}")
 
@@ -348,8 +347,14 @@ class Issues:
         now = fr.now_ms()
         if not self.closed_times:
             self.store.tell_coordinator("github-limit", "GitHub takes no more issues and comments just now. They wait and are written by themselves.")
-        self._remember(now + (wait * 1000 if wait else min(HOUR, MINUTE * 2 ** min(self.closed_times, 6))), self.closed_times + 1)
+        until = now + (wait * 1000 if wait else min(HOUR, MINUTE * 2 ** min(self.closed_times, 6)))
+        self._remember(max(until, self.closed_until), self.closed_times + 1)
         self.say(f"GitHub takes nothing more for {(self.closed_until - now) // 1000} s")
+
+    def _taken(self) -> None:
+        """GitHub took something, so the next refusal is a first one again. Something else may have been refused while this was on its way."""
+        if self.closed_times and fr.now_ms() >= self.closed_until:
+            self._remember(0, 0)
 
     def _remember(self, until: int, times: int) -> None:
         self.closed_until, self.closed_times = until, times
