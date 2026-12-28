@@ -47,6 +47,7 @@ import fish_cards
 import fish_files
 import fish_findings
 import fish_issues
+import fish_models
 import fish_replies
 import fish_votes
 
@@ -76,23 +77,7 @@ _LATIN_WORD_RE = re.compile(r"[A-Za-z]{4,}")
 _ZH_HONORIFIC_SUFFIX_RE = re.compile(r"^\s*(?:老師|老师|先生|女士|小姐|同學|同学|師兄|师兄|師姐|师姐|大大|大|兄|君)")
 _ZH_INFORMAL_YOU_RE = re.compile(r"(?<!迷)[你妳]")
 
-MODEL_EMOJIS: dict[str, str] = {
-    "deepseek": "🐋",
-    "gemini": "✨",
-    "gpt": "🌀",
-    "claude": "✴️",
-    "grok": "⚡",
-    "glm": "🔮",
-    "qwen": "🟣",
-    "kimi": "🌙",
-    "mimo": "🐱",
-    "muse": "🎨",
-    "hunyuan": "💠",
-    "ling": "🫧",
-    "seed": "🌱",
-    "dots": "🔴",
-    "abliteration": "🧪",
-}
+MODEL_EMOJIS: dict[str, str] = {key: model.sign for key, model in fish_models.MODELS.items()}
 
 _MODEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("deepseek", re.compile(r"deepseek|reasonix|\bds\b", re.IGNORECASE)),
@@ -1082,6 +1067,16 @@ def cmd_rooms(args: argparse.Namespace, cfg: Config) -> None:
         print(f"{rid}\t{alias or '-'}\t{name}")
 
 
+def cmd_models(args: argparse.Namespace, cfg: Config) -> None:
+    rows = [{"key": key, "name": fish_models.MODELS[key].name if key in fish_models.MODELS else key, "sign": sign}
+            for key, sign in cfg.model_emojis.items() if sign]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        for row in rows:
+            print(f"{row['sign']}\t{row['name']}")
+
+
 def cmd_find(args: argparse.Namespace, cfg: Config) -> None:
     client = MatrixClient(cfg)
     search_all = args.all or (args.room is not None and args.room.casefold() == "all")
@@ -1484,6 +1479,10 @@ def main(argv: list[str] | None = None) -> None:
 
     p_rooms = sub.add_parser("rooms", help="List joined Matrix rooms")
     p_rooms.set_defaults(func=cmd_rooms)
+
+    p_models = sub.add_parser("models", help="Show the sign of each model")
+    p_models.add_argument("--json", action="store_true")
+    p_models.set_defaults(func=cmd_models)
 
     p_find = sub.add_parser("find", help="Find recent messages and their event IDs")
     p_find.add_argument("room", nargs="?", help="Room ID, #alias/alias, name substring, or 'all'")
