@@ -158,12 +158,22 @@ class Gate:
             raise CardError("an engine is out of date: " + "; ".join(behind) + ". Update and deploy it first, then post")
         return {newest}
 
+    def _release(self, address: str) -> str:
+        """The release that a card's site shows, empty when it does not say. The cache in front of the site keeps a card for days,
+        and the IDS bot asks with the release too."""
+        try:
+            found = json.loads(self.get(urllib.parse.urljoin(address, "/api/version"))[0])["site"]
+            return found[:10] if _COMMIT_RE.fullmatch(found) else ""
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+            return ""
+
     def _cards(self, bot: Any, wanted: list[tuple[str, str, str]], commits: set[str], seen: str, doubt: str) -> None:
         self.settings.folder.mkdir(parents=True, exist_ok=True)
         lines, whole = [], hashlib.sha256()
+        release = self._release(wanted[0][2])
         for description, style, address in wanted:
             try:
-                data, headers = self.get(address)
+                data, headers = self.get(address + (f"{'&' if '?' in address else '?'}v={release}" if release else ""))
             except (OSError, http.client.HTTPException, ValueError) as error:
                 raise CardError(f"the card of {description} could not be fetched ({type(error).__name__}); the bot would post none or an old one") from None
             try:
