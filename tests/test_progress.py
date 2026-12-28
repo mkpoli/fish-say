@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import json
+import re
 import sys
 import unittest
 import urllib.parse
@@ -135,7 +136,20 @@ class Asking(Jobs):
         self.rounds()
         self.write(line="Now made.")
         self.rounds()
-        self.assertEqual([said["state"] for said in self.news()], ["asked"])
+        self.assertEqual([said["state"] for said in self.news()], ["asked", "silent"])
+
+    def test_a_question_older_than_a_day_after_a_stop_still_gets_its_end(self):
+        self.write()
+        self.older(line=fp.FRESH + 1)
+        self.ask(job="a/site#5")
+        self.older(question=2 * fp.DAY, line=2 * fp.DAY)
+        self.fresh()
+        self.rounds()
+        self.assertEqual([said["state"] for said in self.news()], ["asked", "silent"])
+
+    def test_a_reference_that_is_kept_apart(self):
+        with self.assertRaises(ValueError):
+            self.write("table", ref="a/ids#7", excluded=re.compile("ids"))
 
     def test_a_closed_tab_is_gone_and_the_coordinator_hears(self):
         self.write(origin=fr.Origin("w5:p5", "other-session", "old"))
@@ -230,6 +244,7 @@ class Asking(Jobs):
             self.ask(f"$m{number}", job="a/site#5")
         self.assertEqual(self.herdr.agents.call_count, 1)
         self.assertEqual({said["state"] for said in self.news()}, {"asked"})
+        self.assertEqual([(coordinator, session) for coordinator, session, _ in self.notices()], [(0, SESSION)])
 
 
 class Board(Jobs):

@@ -83,7 +83,7 @@ def write(db: sqlite3.Connection, job: str, line: str, *, origin: fr.Origin, rep
     for event in (event_id, answers):
         if event and not fr.EVENT_ID_RE.fullmatch(event):
             raise ValueError(f"{event} is no event ID")
-    if found := why_not(f"{job}\n{title}\n{line}", excluded):
+    if found := why_not(f"{job}\n{title}\n{line}\n{ref}", excluded):
         raise ValueError(f"it holds {found}, and it may be read out in the room")
     if answers and not db.execute("SELECT 1 FROM job_questions WHERE event_id=?", (answers,)).fetchone():
         raise ValueError(f"nobody asked with {answers}")
@@ -175,6 +175,9 @@ class Progress:
         if not job:
             self.store.tell_coordinator(f"job-{event_id}", f"Somebody asks in the chat how far a job is, and no line fits: https://matrix.to/#/{room_id}/{event_id} . "
                                         f"The tab that does it writes: fish-say job NAME \"what is done, what comes next\" --state {'|'.join(STATES)} --answers '{event_id}'")
+        elif first and owner is None and row and row["session"] and not self.fresh:
+            # herdr does not answer. The notice waits for the tab that wrote the line.
+            self.store.tell_tab(fr.Origin(row["pane"], row["session"], row["tab"]), f"job-{job}", f"How far is {what}? Somebody asks in the chat. {write_it}")
         elif first and owner is None:
             self.store.tell_coordinator(f"job-{job}", f"How far is {what}? Somebody asks in the chat, and {'its tab is closed' if gone else 'no tab has it'}. {write_it}")
         elif first:
@@ -236,7 +239,7 @@ class Progress:
             job = self.db.execute("SELECT * FROM jobs WHERE id=? OR ref=? AND ref<>'' ORDER BY at DESC LIMIT 1", (row["job"], row["job"])).fetchone()
             if job and job["at"] > row["asked"]:
                 self._answer(row["event_id"], row["room_id"], job)
-            elif now - row["asked"] > DAY:
+            elif row["state"] == "silent" and now - row["asked"] > DAY:
                 with self.db:
                     self.db.execute("UPDATE job_questions SET state='closed' WHERE event_id=?", (row["event_id"],))
             elif row["state"] == "open" and self._gone(job):
@@ -316,7 +319,7 @@ class Progress:
             raise OSError(f"HTTP {status}")
 
     def _told(self, news: sqlite3.Row, done: concurrent.futures.Future[None]) -> None:
-        error, late = done.exception(), fr.now_ms() - news["made"] > DAY
+        error, late = done.exception(), fr.now_ms() - news["made"] > KEEP
         if error:
             self.say(f"jobs: news not sent: {error if isinstance(error, OSError) else type(error).__name__}")
         with self.db:
