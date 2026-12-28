@@ -99,3 +99,7 @@ repos = ["owner/site", "owner/other-site"]
 [looks]
 # A headless Chromium that opens the sites listed in fish_look.py for the chat bot. Without this table no page is opened.
 browser = "/opt/chrome-headless-shell/chrome-headless-shell"
+
+[brief]
+# Whether an answer to a member in the bot's name needs a brief of the last half hour (fish-say brief). The chat bot has to know the question.
+required = false

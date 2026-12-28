@@ -47,6 +47,11 @@ fish-say send general --reply-to '$EVENT_ID' --adds '$ANSWER_ID' "What the answe
 fish-say send general --reply-to '$EVENT_ID' --corrects '$ANSWER_ID' "What is right instead"        # opens with ↳ Correction:
 fish-say send general --reply-to '$EVENT_ID' --news '$ANSWER_ID' "The page is live"                 # no mark, ten minutes after the answer or later
 
+# What the bot knows before you answer a member in its name: open promises, corrections, last exchanges, memory, rules, voice.
+# With `required = true` under [brief], `send` to a member's message asks for the printed mark; it holds for half an hour
+fish-say brief general --reply-to '$EVENT_ID'
+fish-say send general --reply-to '$EVENT_ID' --brief-seen MARK "Your answer"
+
 # A post that comes by timer is marked, so that the QQ bridge does not translate it
 fish-say send general --scheduled "The weekly list"
 
