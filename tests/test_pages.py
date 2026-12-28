@@ -2,14 +2,17 @@ import concurrent.futures
 import io
 import json
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 import state_folder  # noqa: F401
@@ -79,9 +82,9 @@ class Drawing(Base):
         self.fresh()
         self.write("$m")
 
-    def fresh(self):
+    def fresh(self, **more):
         self.pages = self.listener.pages = fp.Pages(self.store, self.settings, self.client, bot_id=BOT, folder=self.home / "work", ignored=frozenset({IDS}),
-                                                    start=self.begin, stop=lambda: self.stopped.append(1), pool=AtOnce(), say=self.lines.append)
+                                                    start=self.begin, stop=lambda: self.stopped.append(1), pool=AtOnce(), say=self.lines.append, **more)
 
     def begin(self, line, **more):
         self.programs.append(Program(line))
@@ -127,6 +130,7 @@ class Drawing(Base):
     def test_a_second_one_meanwhile_is_told_so_at_once(self):
         self.ask()
         self.ask(2)
+        self.pages.tick()
         self.assertEqual((self.whys(), len(self.programs)), (["busy"], 1))
         self.assertTrue(self.pages.busy)
 
@@ -251,6 +255,57 @@ class Drawing(Base):
         self.pages.tick()
         self.assertEqual(self.whys(), ["invalid"])
 
+    def test_one_answer_goes_out_in_a_round(self):
+        self.client.fail = True
+        for number in range(3):
+            self.ask(number, style="sans")
+        self.client.fail = False
+        with self.store.db:
+            self.store.db.execute("UPDATE pages SET tell=1")
+        for sent in (1, 2, 3, 3):
+            self.pages.tick()
+            self.assertEqual(len(self.answers()), sent)
+
+    def test_a_store_that_cannot_be_written_leaves_nothing_hanging(self):
+        """Every write fails once, at whatever step it comes."""
+        real = fp.Pages._set
+        for at in range(1, 7):
+            self.setUp()
+            count = 0
+
+            def once(pages, page_id, **values):
+                nonlocal count
+                count += 1
+                if count == at:
+                    raise sqlite3.OperationalError("database is locked")
+                real(pages, page_id, **values)
+
+            with mock.patch.object(fp.Pages, "_set", once):
+                for step in range(9):
+                    try:
+                        if not step:
+                            self.ask()
+                        else:
+                            self.pages.tick()
+                    except sqlite3.OperationalError:
+                        pass
+                    if step == 3:
+                        self.programs[0].draws()
+            states = [tuple(row) for row in self.store.db.execute("SELECT state,told FROM pages")]
+            self.assertEqual((states, len(self.programs), self.pages.busy), ([("done", 1)], 1, False), at)
+
+    def test_a_request_the_store_lost_sight_of_ends_as_failed(self):
+        with mock.patch.object(fp.Pages, "_fail", side_effect=sqlite3.OperationalError), self.assertRaises(sqlite3.OperationalError):
+            self.ask(style="sans")
+        self.pages.tick()
+        self.assertEqual(self.whys(), ["tool"])
+
+    def test_a_single_pass_answers_and_draws_nothing(self):
+        self.fresh(once=True)
+        self.ask()
+        self.pages.finish()
+        self.assertEqual((self.whys(), self.programs, self.pages.busy), (["tool"], [], False))
+
     def test_the_listener_asks_for_these_events_only_when_it_draws(self):
         self.assertIn(fr.PAGE_TYPE, self.listener._types())
         self.listener.pages = None
@@ -260,6 +315,11 @@ class Drawing(Base):
 
 
 class Setting(unittest.TestCase):
+    def test_every_module_is_in_the_package(self):
+        root = Path(__file__).resolve().parents[1]
+        listed = tomllib.loads((root / "pyproject.toml").read_text())
+        self.assertEqual({path.name for path in root.glob("fish_*.py")}, set(listed["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"]))
+
     def test_it_is_off_without_a_table_and_strict_with_one(self):
         self.assertIsNone(fp.Settings.load(None))
         good = {"command": "/opt/draw/bin/draw.js", "code": "/opt/draw", "exports": {"serif": "/opt/exports/serif"}}

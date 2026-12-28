@@ -152,12 +152,13 @@ class Pages:
     """The listener's part. States: asked, looked at, drawing, sending, and at the end done or failed."""
 
     def __init__(self, store: fr.Store, settings: Settings, client: Any, *, bot_id: str, folder: Path, ignored: frozenset[str] = frozenset(),
-                 start: Callable[..., Any] = subprocess.Popen, stop: Callable[[], None] | None = None, pool: Any = None,
+                 start: Callable[..., Any] = subprocess.Popen, stop: Callable[[], None] | None = None, pool: Any = None, once: bool = False,
                  say: Callable[[str], None] = lambda line: print(line, flush=True)) -> None:
         self.store, self.db, self.settings, self.client, self.bot_id = store, store.db, settings, client, bot_id
         self.ignored, self.start, self.stop, self.say = ignored | {bot_id}, start, stop or _stop_unit, say
         # The chat server can be slow, and the listener must hear replies and votes meanwhile. This thread never touches the store.
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
+        self.once = once  # a single pass is over before a drawing would be
         self.page_id = ""
         self.job: concurrent.futures.Future[Any] | None = None
         self.process: Any = None
@@ -190,6 +191,8 @@ class Pages:
             self._fail(page_id, "invalid")
         elif self.page_id:
             self._fail(page_id, "busy")
+        elif self.once:
+            self._fail(page_id, "tool")
         else:
             self.page_id = page_id
             self.job = self.pool.submit(self._writer, room_id, event_id)
@@ -200,8 +203,18 @@ class Pages:
                 self._go_on(self._row())
             except Failed as error:
                 self._end(str(error))
-        for row in self.db.execute("SELECT * FROM pages WHERE told=0 AND tell<=? ORDER BY asked LIMIT 3", (fr.now_ms(),)).fetchall():
+        for row in self.db.execute("SELECT page_id FROM pages WHERE state NOT IN ('done','failed') AND page_id<>?", (self.page_id,)).fetchall():
+            # Left behind when the store could not be written.
+            self._fail(row["page_id"], "tool")
+        # One a round: the chat server may take its time, and receipts for replies must not wait for several of these.
+        row = self.db.execute("SELECT * FROM pages WHERE told=0 AND tell<=? ORDER BY tell, asked LIMIT 1", (fr.now_ms(),)).fetchone()
+        if row:
             self._tell(row)
+
+    def finish(self) -> None:
+        """For a single pass: send the answers that are due."""
+        for _ in range(self.db.execute("SELECT count(*) FROM pages WHERE told=0 AND tell<=?", (fr.now_ms(),)).fetchone()[0]):
+            self.tick()
 
     def _row(self) -> sqlite3.Row:
         return self.db.execute("SELECT * FROM pages WHERE page_id=?", (self.page_id,)).fetchone()
@@ -234,6 +247,8 @@ class Pages:
         if own >= PER_MEMBER or all_of_them >= PER_HOUR:
             raise Failed("limit")
         page = json.loads(row["request"])
+        # Written before the start, so that a store that cannot be written never leads to a second start.
+        self._set(row["page_id"], state="drawing", person=person, begun=fr.now_ms())
         try:
             self.parent.mkdir(parents=True, exist_ok=True)
             self.folder = Path(tempfile.mkdtemp(prefix="page-", dir=self.parent))
@@ -246,7 +261,6 @@ class Pages:
         except OSError as error:
             self.say(f"page not begun: {type(error).__name__}")
             raise Failed("tool") from None
-        self._set(row["page_id"], state="drawing", person=person, begun=fr.now_ms())
 
     def _look(self, row: sqlite3.Row) -> None:
         code, seconds = self.process.poll(), (fr.now_ms() - row["begun"]) / 1000
@@ -257,27 +271,29 @@ class Pages:
                 # It is alive a round after its start, so it may be said that it draws.
                 self._set(row["page_id"], told=0, tell=1)
             return
-        self.process = None
         if code not in (0, 1):
             self.say(f"page not drawn: exit {code} after {seconds:.0f} s")
             raise Failed("invalid" if code == 2 else "timeout" if code == 3 or seconds >= SECONDS else "tool")
         png, answer = drawing_in(self.folder)
         self.say(f"page drawn in {seconds:.0f} s, {len(png) // 1024} KB")
         self._set(row["page_id"], state="sending", answer=json.dumps(answer, ensure_ascii=False))
+        self.process = None
         self.job = self.pool.submit(self.client.upload, "page.png", "image/png", png)
 
     def _end(self, why: str, answer: Mapping[str, Any] | None = None) -> None:
-        page_id, self.page_id, self.job = self.page_id, "", None
+        # Written first: when that fails, the next round comes here again.
+        if why:
+            self._fail(self.page_id, why)
+        else:
+            self._set(self.page_id, state="done", answer=json.dumps(answer, ensure_ascii=False), request="", ended=fr.now_ms(), told=0, tell=1)
+        self.page_id, self.job = "", None
         if self.process is not None:
-            self.stop()
+            if self.process.poll() is None:
+                self.stop()
             self.process = None
         if self.folder != self.parent:
             shutil.rmtree(self.folder, ignore_errors=True)
             self.folder = self.parent
-        if why:
-            self._fail(page_id, why)
-        else:
-            self._set(page_id, state="done", answer=json.dumps(answer, ensure_ascii=False), request="", ended=fr.now_ms(), told=0, tell=1)
 
     def _fail(self, page_id: str, why: str) -> None:
         self._set(page_id, state="failed", answer=json.dumps({"why": why}), request="", ended=fr.now_ms(), told=0, tell=1)

@@ -1088,6 +1088,8 @@ class Listener:
                     self.say(f"pages: {error}")
             if once and self.issues:
                 self.issues.finish()
+            if once and self.pages:
+                self.pages.finish()
             if once:
                 return
             if self.findings:
@@ -1219,13 +1221,13 @@ def _issues(store: Store, cfg: Any, client: Any) -> Any:
     return fish_issues.Issues(store, cfg.issues, client, bot_id=cfg.bot_user_id, excluded=cfg.exclude_text_pattern)
 
 
-def _pages(store: Store, cfg: Any, client: Any, directory: Path) -> Any:
+def _pages(store: Store, cfg: Any, client: Any, directory: Path, *, once: bool) -> Any:
     """What draws texts for the chat bot, or None when it is off."""
     import fish_pages
 
     if cfg.pages is None:
         return None
-    return fish_pages.Pages(store, cfg.pages, client, bot_id=cfg.bot_user_id, folder=directory / "pages", ignored=cfg.replies.ignored_senders)
+    return fish_pages.Pages(store, cfg.pages, client, bot_id=cfg.bot_user_id, folder=directory / "pages", ignored=cfg.replies.ignored_senders, once=once)
 
 
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:
@@ -1251,6 +1253,6 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
         try:
             votes = _votes(store, cfg, client, directory)
             Listener(client, store, cfg.replies, Herdr(), votes=votes, allowed=_allowed(votes),
-                     issues=_issues(store, cfg, client), pages=None if args.once else _pages(store, cfg, client, directory), findings=_findings(store, cfg, rooms)).run(once=args.once)
+                     issues=_issues(store, cfg, client), pages=_pages(store, cfg, client, directory, once=args.once), findings=_findings(store, cfg, rooms)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")
