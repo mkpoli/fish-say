@@ -385,6 +385,26 @@ class Opening(Base):
             self.work()
         self.assertTrue(self.waits()[-1]["first"])
 
+    def test_a_restart_does_not_repeat_the_notice(self):
+        self.start, self.github.closed = fr.now_ms(), 7200
+        self.ask("$m0", title="wish 0")
+        with self.at(11):
+            self.work()
+            old = self.issues
+            self.issues = self.listener.issues = fi.Issues(self.store, old.settings, self.client, bot_id=BOT, github=self.github, name=old.name, pool=old.pool,
+                                                           say=lambda _: None)
+            self.ask("$m1", title="wish 1")
+        with self.at(23):
+            self.work()
+        self.assertEqual([(a["event_id"], a["first"]) for a in self.waits()], [("$m0", True), ("$m1", False)])
+
+    def test_better_words_that_are_there_already_are_not_written_again(self):
+        self.ask("$m0", repo="a/ids#1", body="The part is wrong.")
+        self.ask("$m1", repo="a/ids#1", body="allen says the part is wrong.")
+        self.assertEqual(self.answers()[-1]["state"], "refused")
+        self.ask("$m1", repo="a/ids#1", body="The part is wrong.")
+        self.assertEqual((len(self.github.made), self.answers()[-1]["number"]), (1, 1))
+
     def test_a_short_wait_is_not_mentioned(self):
         self.start, self.github.closed = fr.now_ms(), 60
         self.ask()
@@ -484,8 +504,14 @@ class Opening(Base):
         self.assertEqual(len(self.github.made), fi.LOOP)
         self.assertEqual([answer["state"] for answer in self.answers()[-5:]], ["refused"] * 5)
         self.assertEqual(len([row for row in self.store.inbox(everything=True) if "is stopped" in (row["notice"] or "")]), 1)
+        self.ask("$first", repo="a/ids#1", title="")
+        for n in range(fi.LOOP):
+            self.ask("$first", repo=f"a/ids#{n + 2}", title="Comment", body=f"other {n}")
+        made = len(self.github.made)
+        self.ask("$first", repo="a/ids#1", title="Comment", body="better words")
+        self.assertEqual((made, len(self.github.made)), (2 * fi.LOOP, 2 * fi.LOOP))
         self.ask("$another", title="a member's next wish")
-        self.assertEqual(len(self.github.made), fi.LOOP + 1)
+        self.assertEqual(len(self.github.made), 2 * fi.LOOP + 1)
 
     def test_the_writer_is_an_account(self):
         said = message("$m", "x", sender="@z:example.org")
