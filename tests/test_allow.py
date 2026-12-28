@@ -56,7 +56,7 @@ class Pages(fa.GitHub):
 
 class Allowing(Base):
     def make(self, **changes):
-        super().make(**{"accounts": frozenset({"mkpoli"}), "active_days": 7, "by_hand": {ORDERED: "w9:p9"}, **changes})
+        super().make(**{"accounts": frozenset({"mkpoli"}), "active_days": 3, "by_hand": {ORDERED: "w9:p9"}, **changes})
         self.pages = Pages()
         self.allowed = self.listener.allowed = fa.Allowed(self.votes, self.pages, self.herdr)
         self.rule = "public"
@@ -132,9 +132,9 @@ class Allowing(Base):
         self.assertEqual(self.merged(), [(TOOL, 12)])
 
     def test_who_may(self):
-        self.client.first[MEMBER] = self.now - 6 * fv.DAY
+        self.client.first[MEMBER] = self.now - 2 * fv.DAY
         sent = self.said(message("$a", "#464 可以"))
-        self.assertTrue(any("滿7天" in part for part in sent))
+        self.assertTrue(any("滿3天" in part for part in sent))
         self.said(message("$b", "#464 可以", sender=IDS), message("$c", "#464 可以", sender="@x:elsewhere.org"), message("$d", "#464 可以", sender=BOT))
         self.assertEqual(self.merged(), [])
         self.said(message("$e", "#464 可以", sender=SECOND))
