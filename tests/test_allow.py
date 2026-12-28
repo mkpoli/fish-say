@@ -67,8 +67,7 @@ class Allowing(Base):
 
     def look(self):
         self.allowed._next.clear()
-        self.allowed._heard_again = -1e9
-        self.allowed.tick(self.listener._name)
+        self.allowed.tick()
 
     def merged(self):
         return [entry[:2] for entry in self.pages.merges]
@@ -328,12 +327,49 @@ class Allowing(Base):
         self.said(message("$a", "#464 不要", sender=SECOND), removal("$a", sender=SECOND), message("$b", "#464 可以"))
         self.assertEqual(self.merged(), [(REPO, 464)])
 
-    def test_an_unreachable_server_loses_nothing(self):
+    def test_a_yes_that_cannot_be_looked_up_is_asked_for_again(self):
         self.pages.down = True
-        self.said(message("$a", "#464 可以"), message("$b", "#471 可以"), removal("$b"))
-        self.make()
+        sent = self.said(message("$a", "#464 可以"))
+        self.assertTrue(any("再說一次" in part for part in sent))
+        self.pages.down = False
         self.look()
+        self.assertEqual(self.merged(), [])
+        self.said(message("$b", "#464 可以"))
         self.assertEqual(self.merged(), [(REPO, 464)])
+
+    def test_a_refusal_needs_no_look_up(self):
+        self.pages.down, waiting = True, self.pages.open
+        self.pages.open = lambda settings: (_ for _ in ()).throw(fv.NotYet("down"))
+        self.said(message("$a", "#464 不要", sender=SECOND))
+        self.pages.down, self.pages.open = False, waiting
+        self.said(message("$b", "#464 可以"))
+        self.assertEqual(self.merged(), [])
+
+    def test_a_yes_heard_late_is_asked_for_again(self):
+        late = message("$a", "#464 可以")
+        late["origin_server_ts"] = self.now - 10 * 60_000
+        self.listener.handle(ROOM, late)
+        self.look()
+        self.assertEqual(self.merged(), [])
+        self.assertIn("再說一次", str(self.client.sent))
+
+    def test_an_order_waits_for_a_question_asked_meanwhile(self):
+        self.said(message("$a", "ordered#5 可以"))
+        with mock.patch.object(self.votes, "read_up_to_now"), mock.patch.object(fa, "GitHub", lambda: self.pages), \
+                mock.patch.object(fa.Allowed, "_asked_about", lambda *_: True), self.assertRaisesRegex(SystemExit, "question"):
+            fa.check_handed(self.votes, ORDERED, 5)
+
+    def test_a_yes_from_the_same_unread_stretch(self):
+        self.listener._incomplete(ROOM)
+        late = message("$a", "#464 可以")
+        late["origin_server_ts"] = self.now - 1000
+        self.listener.handle(ROOM, late)
+        self.look()
+        self.assertEqual(self.merged(), [])
+
+    def test_a_yes_for_one_leaves_the_refusal_of_the_other(self):
+        self.said(message("$a", "#12 不要"), message("$b", "tool#12 可以"), message("$c", "other#12 可以", sender=SECOND))
+        self.assertEqual(self.merged(), [(TOOL, 12)])
 
     def test_one_of_two_is_closed_or_unclear(self):
         sent = self.said(message("$a", "#464 #999 #12 可以"))

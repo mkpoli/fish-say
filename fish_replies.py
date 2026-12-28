@@ -1045,7 +1045,7 @@ class Listener:
                     if self.votes.caught_up or self.votes.catch_up(self._name):
                         self.votes.tick()
                         if self.allowed:
-                            self.allowed.tick(self._name)
+                            self.allowed.tick()
             except (ListenError, sqlite3.OperationalError) as error:
                 if once or getattr(error, "status", 0) in (401, 403):
                     raise
