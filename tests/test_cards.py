@@ -42,7 +42,7 @@ class Checked(unittest.TestCase):
         place = tempfile.TemporaryDirectory()
         self.addCleanup(place.cleanup)
         self.site, self.drawn, self.newest, self.run_, self.picture = NEW, NEW, NEW, ("completed", "success"), PNG + b"1"
-        self.asked = []
+        self.asked, self.release = [], {}
         settings = fc.Settings.load({"engine": "a/engine", "bot": "/nowhere.py", "folder": place.name, "about": "engine|組字",
                                      "sites": {"ids": "https://ids.example.org/api/version"}})
 
@@ -51,7 +51,7 @@ class Checked(unittest.TestCase):
             if address.endswith("version"):
                 if self.site is None:
                     raise OSError("404")
-                return json.dumps({"han_compose": self.site}).encode(), {}
+                return json.dumps({"han_compose": self.site, **self.release}).encode(), {}
             return self.picture, {"x-han-compose": self.drawn}
 
         def github(path):
@@ -126,6 +126,17 @@ class Checked(unittest.TestCase):
         whole = self.gate.get
         self.gate.get = lambda address: (whole(address)[0], {**whole(address)[1], "x-og-face": "sans"})
         self.assertIn("in sans where woodblock", self.held("The engine: ⿰木木 in Woodblock is fixed"))
+
+    def test_each_release_of_the_site_has_its_own_card_address(self):
+        self.release = {"site": "0123456789" * 4}
+        self.held("⿰木木 楷")
+        self.assertEqual(self.asked[-1], "https://ids.example.org/og/⿰木木.png?face=regular&v=0123456789")
+        self.held("⿰木木")
+        self.assertEqual(self.asked[-1], "https://ids.example.org/og/⿰木木.png?v=0123456789")
+        for wrong in ({"site": "a&b"}, {"site": None}, {}):
+            self.release = wrong
+            self.held("⿰木木")
+            self.assertEqual(self.asked[-1], "https://ids.example.org/og/⿰木木.png")
 
     def test_a_silent_sans_and_the_python_version_hold_the_post(self):
         for body in ("engine: ⿰木木 in serif is fixed.", "명조 ⿰木木 고쳤습니다", "組字：木版體的⿰木木"):
