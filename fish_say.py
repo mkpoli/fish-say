@@ -43,6 +43,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
+import fish_brief
 import fish_cards
 import fish_files
 import fish_follows
@@ -145,6 +146,7 @@ class Config:
     cards: fish_cards.Settings | None = None
     issues: fish_issues.Settings | None = None
     looks: fish_looks.Settings | None = None
+    brief: fish_brief.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -231,6 +233,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         cards=fish_cards.Settings.load(raw.get("cards")),
         issues=fish_issues.Settings.load(raw.get("issues")),
         looks=fish_looks.Settings.load(raw.get("looks")),
+        brief=fish_brief.Settings.load(raw.get("brief")),
     )
 
 
@@ -1238,6 +1241,30 @@ def read_places(path: Path) -> list[dict]:
     return items
 
 
+def cmd_brief(args: argparse.Namespace, cfg: Config) -> None:
+    client = MatrixClient(cfg)
+    rid = client.resolve_room(args.room)
+    asked, folder = args.reply_to, fish_replies.state_dir()
+    for _ in range(3):
+        event = client.api("GET", f"/_matrix/client/v3/rooms/{urllib.parse.quote(rid, safe='')}/event/{urllib.parse.quote(asked, safe='')}", allow_error=True)
+        if not isinstance(event, dict) or not event.get("sender"):
+            sys.exit(f"{asked} is not in this room")
+        if not (above := _answered_by_bot(event, cfg.bot_user_id)):
+            break
+        asked = above
+    if event["sender"] == cfg.bot_user_id:
+        sys.exit("this is a post of the bot's account; name the message of the member")
+    marks, person = fish_brief.Marks(folder), fish_issues.writer_of(event)
+    try:
+        print("\n".join(fish_brief.lines(fish_brief.ask(client, cfg.bot_user_id, rid, asked, folder=folder))))
+        mark = marks.add(rid, person)
+    except ValueError as error:
+        if not (mark := marks.unanswered(rid, person, error)):
+            sys.exit(f"no brief: {error}. Ask once more; if that fails too, you may answer without it")
+        print(f"Without her memory: {error}, for the second time. Read the thread with fish-say find before you write.")
+    print(f"\nPass --brief-seen {mark} to send. It holds for this member and room for half an hour.")
+
+
 def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None = None,
              sent: Callable[[str], None] | None = None) -> None:
     client = client or MatrixClient(cfg)
@@ -1390,6 +1417,15 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
                 sys.exit(f"not sent: {error}")
             if kind != "news":
                 follows = {"event": answers[0][0], "kind": kind}
+        if hasattr(args, "news") and cfg.brief and cfg.brief.required:
+            writer = target_ev.get("sender") if isinstance(target_ev, dict) else None
+            if not writer:
+                sys.exit(f"not sent: {reply_to} cannot be read now, so nobody knows whom this answers. Try again")
+            known = writer == cfg.bot_user_id or fish_brief.Marks(fish_replies.state_dir()).holds(args.brief_seen or "", rid, fish_issues.writer_of(target_ev))
+            # Not lifted by --force: the member would meet somebody who has forgotten what they said.
+            if not known:
+                sys.exit(f"not sent: read first what 大肥魚 knows of this member and matter: fish-say brief '{rid}' --reply-to '{reply_to}'. "
+                         "It prints a mark for --brief-seen, which holds for half an hour")
         relates = {"m.in_reply_to": {"event_id": follows["event"] if follows else args.reply_to}}
         if isinstance(target_ev, dict):
             reply_sender = str(target_ev.get("sender") or "")
@@ -1544,6 +1580,11 @@ def main(argv: list[str] | None = None) -> None:
     p_find.add_argument("--json", action="store_true", help="Output JSON")
     p_find.set_defaults(func=cmd_find)
 
+    p_brief = sub.add_parser("brief", help="Before you write in the bot's name: its character, and what it remembers of a member and the matter")
+    p_brief.add_argument("room", help="Room ID, #alias/alias, or name substring")
+    p_brief.add_argument("--reply-to", metavar="EVENT", required=True, help="The member's message you are going to answer")
+    p_brief.set_defaults(func=cmd_brief)
+
     p_send = sub.add_parser("send", help="Send a text, pictures and/or documents to a Matrix room")
     p_send.add_argument("room", help="Room ID, #alias/alias, or name substring")
     p_send.add_argument("--reply-to", help="Matrix event ID ($...) to reply to (auto-populates m.mentions)")
@@ -1564,6 +1605,7 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
     p_send.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
     p_send.add_argument("--scheduled", action="store_true", help="The post comes by timer, such as a daily report; it gets no translation on QQ")
+    p_send.add_argument("--brief-seen", metavar="MARK", help="You have read the brief on this member; fish-say brief prints the mark")
     p_send.add_argument("--bot-answer-seen", nargs="?", const="", metavar="EVENT", help=argparse.SUPPRESS)
     p_follow = p_send.add_mutually_exclusive_group()
     p_follow.add_argument("--adds", metavar="EVENT", help="The chat bot answered this message, you have read that answer, and the post says more. It opens with a mark that says so")
