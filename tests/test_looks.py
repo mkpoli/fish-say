@@ -209,7 +209,7 @@ class Looking(Base):
         self.write("$ids", sender=IDS)
         self.write("$new", sender="@new:example.org")
         self.write("$silent", sender="@silent:example.org")
-        self.spoke.update({"@new:example.org": fr.now_ms() - 6 * DAY, "@silent:example.org": 0})
+        self.spoke.update({"@new:example.org": fr.now_ms() - 2 * DAY, "@silent:example.org": 0})
         for number, event in enumerate(("$old", "$bot", "$ids", "$elsewhere", "$new", "$silent")):
             self.ask(number, event)
         self.ask(9, age=61_000)
@@ -223,30 +223,66 @@ class Looking(Base):
             self.rounds()
         self.assertEqual(sum("/messages?" in path for path in self.asked), 1)
 
-    def test_the_hour_has_room_for_twelve_of_a_member_and_sixty_in_all(self):
-        def read(number, sender):
-            self.write("$m", sender=sender)
+    def test_no_count_an_hour_and_only_a_circle_is_stopped(self):
+        for number in range(80):
+            self.write(f"$m{number // 20}")
+            self.ask(number, f"$m{number // 20}")
+            self.programs[-1].reads()
+            self.rounds()
+        self.assertEqual((len(self.programs), self.whys()), (80, []))
+        for number in range(100, 102 + fu.LOOP):
             self.ask(number)
-            if self.looks.busy:
+            if self.looks.process:
                 self.programs[-1].reads()
-                self.rounds()
+            self.rounds()
+        self.assertEqual((len(self.programs), self.whys()), (80 + fu.LOOP, ["limit"] * 2))
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM replies WHERE coordinator=1").fetchone()[0], 1)
 
-        for number in range(13):
-            read(number, "@one:example.org")
-        self.assertEqual((len(self.programs), self.whys()), (12, ["limit"]))
-        for number in range(13, 70):
-            read(number, f"@many{number}:example.org")
-        self.assertEqual(len(self.programs), 60)
-        self.later(3601)
-        read(99, "@one:example.org")
-        self.assertEqual(len(self.programs), 61)
-
-    def test_one_at_a_time_and_each_request_once(self):
+    def test_the_others_wait_in_line_and_each_request_counts_once(self):
         self.ask()
         self.ask()
         self.ask(2)
+        self.ask(3)
+        self.rounds(6)
+        self.assertEqual((self.whys(), len(self.programs)), ([], 1))
+        self.assertEqual([(answer["look_id"][-1], answer.get("ahead")) for answer in self.answers()], [("1", None), ("2", 1), ("3", 2)])
+        self.assertEqual({answer["state"] for answer in self.answers()}, {"looking"})
+        for count in (2, 3, 3):
+            self.programs[-1].reads()
+            self.rounds(6)
+            self.assertEqual(len(self.programs), count)
+        self.assertEqual([answer["look_id"][-1] for answer in self.answers() if answer["state"] == "done"], ["1", "2", "3"])
+        self.assertEqual([answer.get("ahead") for answer in self.answers() if answer["look_id"][-1] == "3"], [2, None, None])
+
+    def test_a_request_right_after_a_restart_hears_that_it_waits(self):
+        self.ask()
+        self.ask(2)
+        self.fresh()
+        self.ask(3)
+        self.rounds(6)
+        self.assertEqual([answer.get("ahead") for answer in self.answers() if answer["look_id"][-1] == "3"], [1])
+
+    def test_a_single_pass_leaves_nobody_waiting(self):
+        self.ask()
+        self.ask(2)
+        self.fresh(once=True)
+        self.looks.tick()
+        self.looks.finish()
+        self.assertEqual(self.whys(), ["tool", "tool"])
+
+    def test_who_waits_goes_on_after_a_restart_and_after_a_failure(self):
+        self.ask()
+        self.ask(2)
+        self.ask(3)
+        with self.store.db:
+            self.store.db.execute("UPDATE looks SET asked=asked-? WHERE id=?", (fu.WAIT_AGE + 1, f"{3:040x}"))
+        self.fresh()
+        self.rounds(6)
+        self.assertEqual((self.whys(), len(self.programs)), (["tool", "tool"], 2))
+        self.programs[-1].reads()
         self.rounds()
-        self.assertEqual((self.whys(), len(self.programs)), (["busy"], 1))
+        self.assertEqual(self.answers()[-1]["look_id"], f"{2:040x}")
+        self.assertEqual(self.answers()[-1]["state"], "done")
 
     def test_each_way_to_fail_has_its_word(self):
         for number, (code, why) in enumerate(((2, "invalid"), (3, "timeout"), (4, "tool"), (137, "tool"))):
