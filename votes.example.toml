@@ -24,7 +24,7 @@ names = []
 
 # Yes votes needed, from members first seen in the rooms active_days ago. Any open objection holds the merge.
 yes_needed = 1
-active_days = 30
+active_days = 3
 objection_minutes = 30
 open_per_room = 3
 quiet_from = 0

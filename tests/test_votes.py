@@ -291,7 +291,7 @@ class Counting(Base):
 
     def test_newcomers_bots_and_other_servers_do_not_count(self):
         new, named, away = "@qq_9:example.org", "@qq_8:example.org", "@x:elsewhere.org"
-        self.client.first[new] = self.now - 5 * fv.DAY
+        self.client.first[new] = self.now - 2 * fv.DAY
         self.client.answers = {named: "helper [bot]"}
         self.hear(reaction("$b", "👍", sender=new), reaction("$c", "👍", sender=named),
                   reaction("$d", "👍", sender=away), reaction("$e", "👍", sender=IDS), reaction("$f", "👍", sender=BOT))
@@ -1522,7 +1522,7 @@ class Commands(Base):
     def test_asking_posts_and_records(self):
         self.ask()
         self.assertIn("https://github.com/mkpoli/site/pull/8", self.posts[0])
-        self.assertIn("來滿30天的成員，一位說可以就夠了", self.posts[0])
+        self.assertIn("來滿3天的成員，一位說可以就夠了", self.posts[0])
         self.hear(reaction("$x", "👍", to="$new"), message("$y", "可以", to="$new-picture", sender=SECOND))
         self.assertEqual(len(self.votes.votes(2)), 2)
 
