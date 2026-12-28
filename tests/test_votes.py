@@ -1096,6 +1096,13 @@ class Course(Base):
         self.tick(1)
         self.assertEqual(len(self.client.sent), 1)
 
+    def test_two_reminders_do_not_come_together(self):
+        self.question("$q2", number=8)
+        self.tick(25 * 60)
+        self.assertEqual(len(self.client.sent), 1)
+        self.tick(10)
+        self.assertEqual(len(self.client.sent), 2)
+
     def test_a_reminder_does_not_wait_for_ever(self):
         self.now += 24 * 60 * MINUTE
         for number in range(36):
@@ -1106,6 +1113,7 @@ class Course(Base):
     def test_after_a_start_the_room_is_watched_first(self):
         self.now += 25 * 60 * MINUTE
         self.make()
+        self.votes.talked(ROOM, {**message("$old", "早些時候說的"), "origin_server_ts": self.now - 60 * MINUTE})
         self.tick()
         self.assertEqual(self.client.sent, [])
         self.tick(10)

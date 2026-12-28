@@ -119,7 +119,7 @@ fish-say votes stop          # stops the whole thing; `votes start` resumes
 - **Bringing in the main branch:** a yes and a review stay valid when only the main branch was merged in and the change is the same, line for line. After a solved conflict the new commit needs its own review note, and a yes stays only when that same line also says `nothing visible changed since 1a2b3c4d`, with the commit the yes was given to. Otherwise the question is asked again.
 - **Allowed unasked:** with `accounts` set, a member may allow any open pull request in a public repository of these accounts, in any public room: a plain line that names it (`#464和#471可以`), or a yes or 👍 under a post of the bot that asks about one. The listener merges the commit that stood there when it was said, answers under the message, and tells the tab to deploy. A number open in several repositories is asked back. An objection stops it, and it is not merged when it changed since. Repositories in `[by_hand]` are merged by their tab. Words in a quotation or in a forwarded record count for nothing.
 - **Outside a vote:** repositories not listed, pull requests by somebody else, and paths about sign-in, permissions, secrets, billing, licences, migrations, deployment settings, CI or the chat bots.
-- **Silence:** one reminder after a day, then the coordinator tab.
+- **Silence:** one reminder after a day, naming the question, once the room has been quiet for ten minutes (at most three hours late), then the coordinator tab.
 
 Decisions are logged in `~/.local/state/fish-say/votes.jsonl`.
 

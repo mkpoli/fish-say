@@ -1474,7 +1474,7 @@ class Votes:
         if now < due or self.settings.quiet(now):
             return False
         # After a start nothing is known of the talk before it, so the ten minutes begin there.
-        return now - self._talk.get(ask["room_id"], self._started) >= REMIND_QUIET or now >= due + REMIND_LATEST
+        return now - max(self._talk.get(ask["room_id"], 0), self._started) >= REMIND_QUIET or now >= due + REMIND_LATEST
 
     def _look(self, ask: sqlite3.Row) -> None:
         number, now = ask["id"], fr.now_ms()
@@ -1524,6 +1524,7 @@ class Votes:
                 if verdict == "open":
                     posted = self._send(ask["room_id"], _REMIND[ask["lang"]].format(what=question_name(ask)), ask["event_id"], scheduled=True)
                     if posted:
+                        self._talk[ask["room_id"]] = now
                         with self.db:
                             self.db.execute("INSERT OR IGNORE INTO ask_posts VALUES(?,?,'')", (posted, number))
         elif now - ask["reminded"] >= waited and verdict != "yes":
