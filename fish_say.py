@@ -1259,7 +1259,7 @@ def cmd_brief(args: argparse.Namespace, cfg: Config) -> None:
         print("\n".join(fish_brief.lines(fish_brief.ask(client, cfg.bot_user_id, rid, asked, folder=folder))))
         mark = marks.add(rid, person)
     except ValueError as error:
-        if not (mark := marks.unanswered(rid, person, str(error))):
+        if not (mark := marks.unanswered(rid, person, error)):
             sys.exit(f"no brief: {error}. Ask once more; if that fails too, you may answer without it")
         print(f"Without her memory: {error}, for the second time. Read the thread with fish-say find before you write.")
     print(f"\nPass --brief-seen {mark} to send. It holds for this member and room for half an hour.")
@@ -1417,12 +1417,15 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
                 sys.exit(f"not sent: {error}")
             if kind != "news":
                 follows = {"event": answers[0][0], "kind": kind}
-        if (hasattr(args, "news") and cfg.brief and cfg.brief.required and isinstance(target_ev, dict)
-                and target_ev.get("sender") not in (None, "", cfg.bot_user_id)
-                and not fish_brief.Marks(fish_replies.state_dir()).holds(args.brief_seen or "", rid, fish_issues.writer_of(target_ev))):
+        if hasattr(args, "news") and cfg.brief and cfg.brief.required:
+            writer = target_ev.get("sender") if isinstance(target_ev, dict) else None
+            if not writer:
+                sys.exit(f"not sent: {reply_to} cannot be read now, so nobody knows whom this answers. Try again")
+            known = writer == cfg.bot_user_id or fish_brief.Marks(fish_replies.state_dir()).holds(args.brief_seen or "", rid, fish_issues.writer_of(target_ev))
             # Not lifted by --force: the member would meet somebody who has forgotten what they said.
-            sys.exit(f"not sent: read first what 大肥魚 knows of this member and matter: fish-say brief '{rid}' --reply-to '{reply_to}'. "
-                     "It prints a mark for --brief-seen, which holds for half an hour")
+            if not known:
+                sys.exit(f"not sent: read first what 大肥魚 knows of this member and matter: fish-say brief '{rid}' --reply-to '{reply_to}'. "
+                         "It prints a mark for --brief-seen, which holds for half an hour")
         relates = {"m.in_reply_to": {"event_id": follows["event"] if follows else args.reply_to}}
         if isinstance(target_ev, dict):
             reply_sender = str(target_ev.get("sender") or "")

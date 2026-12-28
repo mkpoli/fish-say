@@ -4,6 +4,7 @@ import concurrent.futures
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -72,6 +73,7 @@ class AskTests(unittest.TestCase):
         with mock.patch.object(fb, "_empty"):  # stopped before it could empty the account
             self.ask(client)
         self.assertEqual(client.data[fb.ANSWER_KEY]["rules"], ["a"])
+        os.utime(self.folder / "brief.open", (1, 1))
         with fb._alone(self.folder):
             fb.sweep(client, OWN, self.folder)  # another tab is asking
         self.assertTrue(client.data[fb.ANSWER_KEY])
@@ -80,6 +82,19 @@ class AskTests(unittest.TestCase):
         client.calls.clear()
         fb.sweep(client, OWN, self.folder)
         self.assertEqual(client.calls, [])
+
+    def test_an_answer_that_comes_too_late_is_emptied(self):
+        client = Client()
+        with self.assertRaises(ValueError):
+            self.ask(client)
+        fb.sweep(client, OWN, self.folder)
+        client.data[fb.ANSWER_KEY] = {"id": "late", "rules": ["a"]}
+        fb.sweep(client, OWN, self.folder)
+        self.assertEqual(client.data[fb.ANSWER_KEY], {})
+        self.assertTrue((self.folder / "brief.open").exists())
+        os.utime(self.folder / "brief.open", (1, 1))
+        fb.sweep(client, OWN, self.folder)
+        self.assertFalse((self.folder / "brief.open").exists())
 
     def test_several_tabs_each_get_their_own_answer(self):
         class Bot(Client):
@@ -179,6 +194,20 @@ class SendTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.send("$ask", "--brief-seen", mark)
         self.assertEqual(len(self.sent), 1)
+
+    def test_a_message_that_cannot_be_read_is_not_answered(self):
+        self.assertIn("cannot be read now", self.send("$gone", "--force"))
+        self.assertEqual(self.sent, [])
+
+    def test_a_reason_of_the_bot_is_shown_and_not_kept(self):
+        self.answer = Client({"why": "somebody said 女書"})
+        self.assertIn("女書", self.run_it("brief", "zh", "--reply-to", "$ask"))
+        self.assertNotIn("女書", (self.folder / "brief.log").read_text())
+
+    def test_the_whole_print_has_sixty_lines(self):
+        self.answer = Client({"character": "x\n" * 200})
+        told, _ = self.brief("$ask")
+        self.assertEqual(len(told.splitlines()), 60)
 
     def test_people_behind_a_bridge_are_told_apart(self):
         _, mark = self.brief("$bridge1")
