@@ -194,8 +194,9 @@ class Changes:
                 or not _CHANGE_RE.fullmatch(change_id)):
             return
         wanted = {key: value for key, value in content.items() if key not in ("event_id", "change_id", "place", "act")}
-        why = self._refusal(event_id, place, act, wanted)
-        if not why:
+        known = self.db.execute("SELECT 1 FROM issue_changes WHERE change_id=?", (change_id,)).fetchone()
+        why = "" if known else self._refusal(event_id, place, act, wanted)
+        if not why and not known:
             wanted = {key: fr.clean_line(value, fi.MAX_TITLE) if key == "title" else _cleaned(value) if key == "body" else value for key, value in wanted.items()}
         with self.db:
             # One that was asked for already only has its answer repeated.
@@ -230,7 +231,8 @@ class Changes:
                 return f"the {'title' if key == 'title' else 'text'} is empty"
             if key in wanted and len(wanted[key]) > limit:
                 return "the text is too long"
-        text = "\n".join(str(wanted.get(key, "")) for key in ("title", "body"))
+        # Also as it will be written: without its hidden comments, parts of a name can come together.
+        text = "\n".join((str(wanted.get("title", "")), str(wanted.get("body", "")), _cleaned(str(wanted.get("body", "")))))
         if found := fr.private_text(text):
             return f"the text holds {found}"
         if self.issues.excluded and any(self.issues.excluded.search(read) for read in fr.readings(text)):
@@ -292,8 +294,7 @@ class Changes:
                 self.store.tell_coordinator(f"change-{row['id']}", f"A change of {row['place']} could not be made {tries} times. It is tried again every hour.")
             self._set(row, tries=tries, next=fr.now_ms() + min(fi.HOUR, 10_000 * 3 ** min(tries - 1, 9)), **(self._late(row) if tries >= 3 else {}))
         else:
-            if self.issues.closed_times:
-                self.issues._remember(0, 0)
+            self.issues._taken()
             self._set(row, state="done", url=url, why="", waits=0, told=0, tell=0)
             self.say(f"{row['act']} of {row['place']}")
 

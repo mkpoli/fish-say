@@ -239,6 +239,26 @@ class Changing(Base):
         self.soon()
         self.assertEqual((len(paths), len(set(paths))), (2, 1))
 
+    def test_a_hidden_comment_hides_no_name(self):
+        self.ask("edit", body="it is ap<!-- x -->art")
+        self.assertEqual((self.github.writes, self.answers()[-1]["state"]), ([], "refused"))
+
+    def test_an_old_request_that_is_repeated_raises_no_alarm(self):
+        for number in range(fi.LOOP):
+            self.ask("close", change_id=f"{number:040x}")
+        self.store.tell_coordinator = mock.Mock()
+        self.ask("close", change_id=f"{0:040x}")
+        self.assertEqual((self.answers()[-1]["state"], self.store.tell_coordinator.mock_calls), ("done", []))
+        self.ask("close", change_id="f" * 40)
+        self.assertEqual((self.answers()[-1]["state"], len(self.store.tell_coordinator.mock_calls)), ("refused", 1))
+
+    def test_the_longer_pause_of_github_holds(self):
+        self.issues._close(3600)
+        until = self.issues.closed_until
+        self.issues._close(30)
+        self.issues._taken()
+        self.assertEqual(self.issues.closed_until, until)
+
     def test_only_the_bot_asks(self):
         self.ask("close", sender="@qq_1:example.org")
         self.ask("close", change_id="no")

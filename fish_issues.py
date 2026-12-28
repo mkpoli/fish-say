@@ -338,8 +338,7 @@ class Issues:
                 self.store.tell_coordinator(f"issue-{row['id']}", f"An issue or a comment for {row['repo']} could not be written {MAX_TRIES} times. It is tried again every hour.")
             self._set(row, next=fr.now_ms() + min(HOUR, 10_000 * 3 ** min(row["tries"], 9)), **(late if row["tries"] >= MAX_TRIES else {}))
         else:
-            if self.closed_times:
-                self._remember(0, 0)
+            self._taken()
             self._set(row, state="opened", number=opened, opened=fr.now_ms(), why="", told=0, tell=0, next=0)
             self.say(f"commented on {row['repo']}" if "#" in row["repo"] else f"opened {row['repo']}#{opened}")
 
@@ -348,8 +347,14 @@ class Issues:
         now = fr.now_ms()
         if not self.closed_times:
             self.store.tell_coordinator("github-limit", "GitHub takes no more issues and comments just now. They wait and are written by themselves.")
-        self._remember(now + (wait * 1000 if wait else min(HOUR, MINUTE * 2 ** min(self.closed_times, 6))), self.closed_times + 1)
+        until = now + (wait * 1000 if wait else min(HOUR, MINUTE * 2 ** min(self.closed_times, 6)))
+        self._remember(max(until, self.closed_until), self.closed_times + 1)
         self.say(f"GitHub takes nothing more for {(self.closed_until - now) // 1000} s")
+
+    def _taken(self) -> None:
+        """GitHub took something, so the next refusal is a first one again. Something else may have been refused while this was on its way."""
+        if self.closed_times and fr.now_ms() >= self.closed_until:
+            self._remember(0, 0)
 
     def _remember(self, until: int, times: int) -> None:
         self.closed_until, self.closed_times = until, times
