@@ -300,7 +300,8 @@ _QUESTION_RE = re.compile(r"[嗎吗呢][？?]|(?<![「『（(\"'\s])[？?](?=\s|
 # in PRIVATE_LINES; saying them is what brings the wish to the owner.
 _PRIVATE_RE = re.compile(
     r"愿望已经转给管理网站的人|願望已經轉給管理網站的人|ご希望はサイトを運営している人に伝えました|요청은 사이트를 운영하는 사람에게 전했어요"
-    r"|đã được chuyển tới người điều hành trang|wish has been passed on to the person who runs the sites")
+    r"|đã được chuyển tới người điều hành trang|wish has been passed on to the person who runs the sites"
+    r"|愿望已经转给殿下|願望已經轉給殿下|ご希望は殿下に伝えました|요청은 전하\(殿下\)께 전했어요|đã được chuyển tới 殿下|wish has been passed on to 殿下")
 PRIVATE = "private-wish:"
 
 
