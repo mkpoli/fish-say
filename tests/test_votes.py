@@ -1175,6 +1175,65 @@ class EarlierPostings(Base):
         self.hear(removal("$a"))
         self.assertIsNone(self.votes.db.execute("SELECT 1 FROM earlier_answers").fetchone())
 
+    def test_only_the_writer_takes_an_uncounted_objection_back(self):
+        self.again(same=False)
+        self.hear(message("$a", "不要", to="$q"), message("$b", "可以", to="$q", sender=SECOND), removal("$a", OWNER), removal("$b", OWNER))
+        self.assertEqual([row[0] for row in self.votes.db.execute("SELECT value FROM earlier_answers")], ["no"])
+        self.hear(removal("$a"))
+        self.assertEqual(self.votes.db.execute("SELECT count(*) FROM earlier_answers").fetchone()[0], 0)
+
+    def test_an_edit_or_removal_that_came_first(self):
+        self.again(same=False)
+        self.hear(edit("$a", "不要"), message("$a", "可以", to="$q"), removal("$b"), message("$b", "可以", to="$q"))
+        self.votes.replay()
+        self.assertEqual([tuple(row) for row in self.votes.db.execute("SELECT event_id, value FROM earlier_answers")], [("$a", "no")])
+
+    def test_the_number_does_not_carry_a_yes_to_another_change(self):
+        self.again(same=False)
+        self.hear(message("$a", "#7 可以", to="$q"))
+        self.assertEqual((self.values(), len(self.notices())), ([], 1))
+        self.assertEqual(self.votes.db.execute("SELECT value FROM earlier_answers").fetchone()[0], "yes")
+        self.hear(message("$b", "#7 不要", to="$q"))
+        self.assertEqual((self.values(), len(self.notices())), ([("no", 0)], 1))
+
+    def test_an_answer_heard_while_the_question_is_asked_again(self):
+        for body in ("不要", "#7 不要"):
+            with self.subTest(body):
+                self.setUp()
+                look, done = self.votes._human, []
+
+                def human(*args):
+                    if not done:
+                        done.append(1)
+                        self.again()
+                    return look(*args)
+                with mock.patch.object(self.votes, "_human", human):
+                    self.hear(message("$a", body, to="$q" if body == "不要" else None))
+                self.assertEqual((self.values(), self.values(self.old)), ([("no", 0)], []))
+
+    def test_an_answer_reworded_after_the_question_was_asked_again(self):
+        for same in (True, False):
+            for body in ("不要", "#7 不要"):
+                with self.subTest(body, same=same):
+                    self.setUp()
+                    self.hear(message("$a", "可以", to="$q"))
+                    self.again(same)
+                    self.hear(edit("$a", body))
+                    self.assertEqual(self.values(), [("no", 0)] if same or "#" in body else [])
+                    self.assertEqual(len(self.notices()), int(not same))
+        self.setUp()
+        self.hear(message("$a", "我想想", to="$q"))
+        self.again(same=False)
+        self.hear(edit("$a", "#7 可以"))
+        self.assertEqual((self.values(), len(self.notices())), ([], 1))
+
+    def test_an_old_answer_read_again_is_nothing_new(self):
+        event = message("$a", "可以", to="$q")
+        self.hear(event)
+        self.again(same=False)
+        self.hear(event)
+        self.assertEqual((self.values(), self.notices()), ([], []))
+
     def test_bots_are_not_heard(self):
         for same in (True, False):
             with self.subTest(same=same):
@@ -1525,19 +1584,19 @@ class GitHubChecks(unittest.TestCase):
         self.check()
 
     def test_the_same_change_on_a_newer_base(self):
-        old, new = "a" * 40, "b" * 40
-        patches = {old: "@@ -1,2 +1,2 @@\n one\n-a\n+b", new: "@@ -5,2 +5,2 @@\n uno\n-a\n+b"}
-        parents, more = [{}, {}], {}
+        old, new, first, second = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+        page = {"filename": "a.js", "status": "modified", "sha": "s"}
+        files = {old: [{**page, "patch": "@@ -2,2 +2,2 @@\n one\n-a\n+b"}],
+                 new: [{**page, "patch": "@@ -5,2 +5,2 @@\n uno\n-a\n+b"}],
+                 second: [{**page, "patch": "@@ -1,2 +1,5 @@\n+x\n+y\n+z\n top\n-one\n+uno"}]}
+        parents = [{}, {}]
 
         def run(command, **_):
             path = command[-1]
-            commits = {"total_commits": 1, "commits": [{"sha": new, "parents": parents}]}
-            if path.endswith(f"{old}...{new}"):
-                answer = {"status": "ahead", "behind_by": 0, **commits}
-            else:
-                commit = path[-40:]
-                answer = {**commits, "files": [{"filename": "a.js", "status": "modified", "sha": commit, "patch": patches[commit]},
-                                               *more.get(commit, [])]}
+            answer = {"total_commits": 1, "commits": [{"sha": new, "parents": parents}], "status": "ahead", "behind_by": 0,
+                      "merge_base_commit": {"sha": first if path.endswith(old) else second}}
+            if not path.endswith(f"{old}...{new}"):
+                answer["files"] = files[path[-40:]]
             return subprocess.CompletedProcess(command, 0, json.dumps(answer), "")
 
         def same():
@@ -1546,16 +1605,38 @@ class GitHubChecks(unittest.TestCase):
         parents.pop()  # a commit of its own, even with the same lines
         self.assertFalse(same())
         parents.append({})
-        patches[new] = "@@ -1,2 +1,2 @@\n one\n-a\n+c"
-        self.assertFalse(same())
-        patches[new] = patches[old]
+        for patch in ("@@ -5,2 +5,2 @@\n uno\n-a\n+c", "@@ -40,2 +40,2 @@\n uno\n-a\n+b"):  # another line, another place
+            before, files[new] = files[new], [{**page, "patch": patch}]
+            with self.subTest(patch):
+                self.assertFalse(same())
+            files[new] = before
         picture = {"filename": "a.png", "status": "modified"}
-        more.update({old: [{**picture, "sha": "1"}], new: [{**picture, "sha": "1"}]})
+        files[old].append({**picture, "sha": "1"})
+        self.assertFalse(same())
+        files[new].append({**picture, "sha": "1"})
         self.assertTrue(same())
-        more[new] = [{**picture, "sha": "2"}]
+        files[new][1]["sha"] = "2"
         self.assertFalse(same())
-        more.update({commit: [{"filename": f"{n}", "status": "added", "sha": "1"} for n in range(299)] for commit in (old, new)})
+        files[new][1]["sha"] = "1"
+        files[second][0].pop("patch")  # too large for GitHub to show
         self.assertFalse(same())
+        files[second] = [{"filename": f"{n}", "status": "added", "sha": "1"} for n in range(300)]
+        with self.assertRaises(fv.NotYet):
+            same()
+
+    def test_places(self):
+        base = "@@ -3,0 +4,2 @@\n+x\n+y\n@@ -10,2 +12,0 @@\n-p\n-q"
+        for first, second, value in (("@@ -1,0 +2 @@\n+n", "@@ -1,0 +2 @@\n+n", True),
+                                     ("@@ -3,0 +4 @@\n+n", "@@ -3,0 +4 @@\n+n", True),  # still after line 3
+                                     ("@@ -3,0 +4 @@\n+n", "@@ -5,0 +6 @@\n+n", True),  # still before line 4
+                                     ("@@ -3,0 +4 @@\n+n", "@@ -4,0 +5 @@\n+n", False),
+                                     ("@@ -20 +20 @@\n-m\n+n", "@@ -20 +20 @@\n-m\n+n", True),
+                                     ("@@ -20 +20 @@\n-m\n+n", "@@ -22 +22 @@\n-m\n+n", False),
+                                     ("@@ -8 +8 @@\n-m\n+n", "@@ -10 +10 @@\n-m\n+n", True),
+                                     ("@@ -10 +10 @@\n-p\n+n", "@@ -12 +12 @@\n-p\n+n", False),
+                                     ("@@ -0,0 +1 @@\n+n", "@@ -0,0 +1 @@\n+n", True)):
+            with self.subTest(first=first, second=second):
+                self.assertEqual(fv.same_places(first, second, base), value)
 
     def test_a_moved_hunk_is_the_same_diff(self):
         before = self.check().diff
