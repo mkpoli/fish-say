@@ -95,3 +95,10 @@ site_hosts = ["example.org"]
 [issues]
 # Repositories in which the listener opens issues the chat bot asks for. Without this table none are opened.
 repos = ["owner/site", "owner/other-site"]
+
+[pages]
+# The program that draws a text for the chat bot, the folder it lives in with its packages, and a folder with one export
+# for each style (sans, serif, woodblock, fangsong, regular, pen-writing). Without this table nothing is drawn.
+command = "/opt/han-compose/js/bin/han-compose-text.js"
+code = "/opt/han-compose"
+exports = "/opt/han-compose-exports"

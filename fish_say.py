@@ -47,6 +47,7 @@ import fish_cards
 import fish_files
 import fish_findings
 import fish_issues
+import fish_pages
 import fish_replies
 import fish_votes
 
@@ -157,6 +158,7 @@ class Config:
     findings: fish_findings.Settings | None = None
     cards: fish_cards.Settings | None = None
     issues: fish_issues.Settings | None = None
+    pages: fish_pages.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -242,6 +244,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         findings=fish_findings.Settings.load(raw["findings"], merged_emojis.values()) if isinstance(raw.get("findings"), dict) else None,
         cards=fish_cards.Settings.load(raw.get("cards")),
         issues=fish_issues.Settings.load(raw.get("issues")),
+        pages=fish_pages.Settings.load(raw.get("pages")),
     )
 
 
