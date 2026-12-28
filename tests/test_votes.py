@@ -1070,6 +1070,55 @@ class Course(Base):
             self.listener.deliver()
         self.assertEqual([pane for pane, _ in self.herdr.typed], ["w9:p9"])
 
+    def test_a_reminder_names_its_question(self):
+        self.tick(25 * 60)
+        ask = self.votes.ask(self.q)
+        body = self.client.sent[0][-1]["body"]
+        self.assertTrue(body.startswith(f"{ask['repo'].split('/')[1]} #{ask['number']}: "), body)
+        self.assertNotIn("{", body)
+
+    def test_the_name_of_a_question(self):
+        def name(text):
+            return fv.question_name({"repo": "me/han-input", "number": 464, "text": text})
+        self.assertEqual(name("@NGWU YOH老師，樂譜頁再補八個字。可以上線嗎？"), "han-input #464: 樂譜頁再補八個字。")
+        self.assertEqual(name("字" * 60), "han-input #464: " + "字" * 40 + "…")
+        self.assertEqual(name("Show {what} on version 5.21. May it go live?"), "han-input #464: Show {what} on version 5.21.")
+        self.assertEqual(name(""), "han-input #464")
+        for text in fv._REMIND.values():
+            self.assertIn("a {b}\n", text.format(what="a {b}"))
+
+    def test_a_reminder_waits_for_a_quiet_room(self):
+        self.now += 24 * 60 * MINUTE
+        self.hear(message("$talk", "別的事情", sender=SECOND))
+        self.tick(9)
+        self.assertEqual(self.client.sent, [])
+        self.hear(edit("$talk", "別的事"))
+        self.tick(1)
+        self.assertEqual(len(self.client.sent), 1)
+
+    def test_two_reminders_do_not_come_together(self):
+        self.question("$q2", number=8)
+        self.tick(25 * 60)
+        self.assertEqual(len(self.client.sent), 1)
+        self.tick(10)
+        self.assertEqual(len(self.client.sent), 2)
+
+    def test_a_reminder_does_not_wait_for_ever(self):
+        self.now += 24 * 60 * MINUTE
+        for number in range(36):
+            self.hear(message(f"$talk{number}", "別的事情", sender=SECOND))
+            self.tick(5)
+        self.assertEqual(len(self.client.sent), 1)
+
+    def test_after_a_start_the_room_is_watched_first(self):
+        self.now += 25 * 60 * MINUTE
+        self.make()
+        self.votes.talked(ROOM, {**message("$old", "早些時候說的"), "origin_server_ts": self.now - 60 * MINUTE})
+        self.tick()
+        self.assertEqual(self.client.sent, [])
+        self.tick(10)
+        self.assertEqual(len(self.client.sent), 1)
+
     def test_no_reminder_at_night(self):
         self.tick(36 * 60)  # midnight in Japan
         self.assertEqual(self.client.sent, [])
