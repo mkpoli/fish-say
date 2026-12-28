@@ -618,8 +618,9 @@ class Settings:
 class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
                  say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
-                 issues: Any = None, allowed: Any = None, looks: Any = None) -> None:
+                 issues: Any = None, allowed: Any = None, looks: Any = None, tell: Any = None) -> None:
         self.client = client
+        self.tell = tell
         self.allowed = allowed
         self.issues = issues
         self.looks = looks
@@ -656,7 +657,7 @@ class Listener:
         nothing = {"types": [], "limit": 0}
         query = {
             "timeout": str(timeout_ms if since else 0),
-            "filter": json.dumps({"presence": nothing, "account_data": nothing, "room": {
+            "filter": json.dumps({"presence": nothing, "account_data": {"types": [self.tell.KEY], "limit": 1} if self.tell else nothing, "room": {
                 "timeline": wanted, "state": nothing, "ephemeral": nothing, "account_data": nothing}}),
         }
         if since:
@@ -666,6 +667,10 @@ class Listener:
         token = answer.get("next_batch")
         if not isinstance(token, str):
             raise ListenError("sync without next_batch")
+        account = answer.get("account_data")
+        for event in (account.get("events") or [] if self.tell and isinstance(account, dict) else []):
+            if isinstance(event, dict) and event.get("type") == self.tell.KEY:
+                self.tell.hear(event.get("content"))
         rooms = answer.get("rooms")
         joined = rooms.get("join") if isinstance(rooms, dict) else None
         for room_id, room in (joined or {}).items():
@@ -1056,7 +1061,7 @@ class Listener:
         pruned = 0.0
         while True:
             try:
-                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.looks and self.looks.busy
+                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.looks and self.looks.busy or self.tell and self.tell.busy
                            else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
                 if self.votes:
@@ -1090,6 +1095,11 @@ class Listener:
                     self.say(f"looks: {error}")
                 except Exception as error:  # Votes and replies go on whatever happens to a page.
                     self.looks.give_up(error)
+            if self.tell:
+                try:
+                    self.tell.tick()
+                except Exception as error:  # Its words are left out, since they can hold a part of the message.
+                    self.say(f"tell: {type(error).__name__}")
             if once and self.issues:
                 self.issues.finish()
             if once and self.looks:
@@ -1234,6 +1244,13 @@ def _looks(store: Store, cfg: Any, client: Any, directory: Path, *, once: bool) 
     return fish_looks.Looks(store, cfg.looks, client, bot_id=cfg.bot_user_id, folder=directory / "looks", ignored=cfg.replies.ignored_senders, once=once)
 
 
+def _tell(store: Store, cfg: Any, client: Any, *, once: bool) -> Any:
+    """What sends the chat bot's private messages to the owner, or None when it is off."""
+    import fish_tell
+
+    return None if once or not cfg.tell else fish_tell.Tell(store, client, cfg.tell, bot_id=cfg.bot_user_id)
+
+
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:
     if not cfg.bot_user_id:
         sys.exit("listen needs [matrix].bot_user_id")
@@ -1258,6 +1275,6 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
             votes = _votes(store, cfg, client, directory)
             Listener(client, store, cfg.replies, Herdr(), votes=votes, allowed=_allowed(votes),
                      issues=_issues(store, cfg, client), looks=_looks(store, cfg, client, directory, once=args.once),
-                     findings=_findings(store, cfg, rooms)).run(once=args.once)
+                     findings=_findings(store, cfg, rooms), tell=_tell(store, cfg, client, once=args.once)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")

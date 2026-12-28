@@ -49,6 +49,7 @@ import fish_findings
 import fish_issues
 import fish_looks
 import fish_models
+import fish_tell
 import fish_replies
 import fish_votes
 
@@ -144,6 +145,7 @@ class Config:
     cards: fish_cards.Settings | None = None
     issues: fish_issues.Settings | None = None
     looks: fish_looks.Settings | None = None
+    tell: fish_tell.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -230,6 +232,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         cards=fish_cards.Settings.load(raw.get("cards")),
         issues=fish_issues.Settings.load(raw.get("issues")),
         looks=fish_looks.Settings.load(raw.get("looks")),
+        tell=fish_tell.Settings.load(raw.get("tell")),
     )
 
 

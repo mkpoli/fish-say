@@ -99,3 +99,9 @@ repos = ["owner/site", "owner/other-site"]
 [looks]
 # A headless Chromium that opens the sites listed in fish_look.py for the chat bot. Without this table no page is opened.
 browser = "/opt/chrome-headless-shell/chrome-headless-shell"
+
+# Private messages of the chat bot to the owner, through a message hub that takes {source, ttl, items}.
+# [tell]
+# url = "https://hub.example.org/notify"
+# token_file = "~/.config/message-hub/token"
+# link_hosts = ["matrix.to", "github.com", "example.org"]
