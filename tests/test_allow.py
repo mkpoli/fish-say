@@ -408,7 +408,6 @@ class Allowing(Base):
         self.assertEqual(self.merged(), [])
 
     def test_a_refusal_while_the_list_of_repositories_is_out_of_reach(self):
-        self.said(message("$x", "#999 可以"))
         ours, self.pages.ours = self.pages.ours, lambda settings: (_ for _ in ()).throw(fv.NotYet("down"))
         self.said(message("$a", "tool#12 不要", sender=SECOND))
         self.pages.ours = ours
@@ -433,6 +432,30 @@ class Allowing(Base):
         self.assertEqual(self.verdict(), "no")
         self.hear(message("$b", "可以", to="$q", sender=SECOND))
         self.assertEqual(self.verdict(), "yes", "the same person changed their mind")
+
+    def test_a_refusal_unasked_after_a_yes_or_a_settlement(self):
+        self.post("$p", "#7 可以上線嗎？")
+        self.now += 1000
+        self.hear(message("$a", "可以", to="$q"))
+        self.now += 1000
+        self.hear(message("$b", "不要", to="$p"))
+        self.assertEqual(self.verdict(), "no")
+        self.now += 1000
+        self.votes.move(self.q, "approved", "settled by the coordinator")
+        self.assertNotEqual(self.verdict(), "no")
+        self.now += 1000
+        self.hear(message("$c", "不要", to="$p", sender=SECOND))
+        self.assertEqual(self.verdict(), "no")
+
+    def test_a_refusal_taken_back_before_the_question(self):
+        self.votes.withdraw(self.q)
+        self.pages.error[REPO, 7] = fv.NotYet("checking")
+        self.said(message("$a", "#7 不要"), message("$b", "#7 可以"))
+        with self.db():
+            self.store.db.execute("UPDATE asks SET state='open'")
+        self.look()
+        self.assertEqual(self.store.db.execute("SELECT state FROM allowed WHERE event_id='$b'").fetchone()[0], "asked")
+        self.assertEqual(self.votes.refusals(REPO, 7), [])
 
     def test_a_yes_under_a_post_that_cannot_be_looked_up(self):
         self.post("$p", "#464 可以上線嗎？")

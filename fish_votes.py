@@ -523,6 +523,7 @@ class Votes:
                 event_id TEXT NOT NULL, ask INTEGER NOT NULL, posting INTEGER NOT NULL, account TEXT NOT NULL,
                 name TEXT NOT NULL, value TEXT NOT NULL, text TEXT NOT NULL, counted INTEGER NOT NULL,
                 PRIMARY KEY(event_id, ask));
+            CREATE TABLE IF NOT EXISTS sent_at(event_id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS known_since(account TEXT PRIMARY KEY, day INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS allowed(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, room_id TEXT NOT NULL, repo TEXT NOT NULL,
@@ -1338,13 +1339,25 @@ class Votes:
                 raise VoteError("the listener is not reading the rooms, so a late objection could be missing")
             time.sleep(1)
 
+    def refusals(self, repo: str, number: int) -> list[sqlite3.Row]:
+        """Refusals of a pull request that answer no question and still stand. A yes the same person wrote later, to a
+        question or unasked, takes one back; which came later is told by when they were sent, whatever order they were read in."""
+        name = repo.casefold()
+        said = self.db.execute("SELECT * FROM allowed WHERE number=? ORDER BY id", (number,)).fetchall()
+        agreed = [(self.settings.person(row["account"]), row["ts"], row["id"]) for row in said
+                  if row["repo"] == repo and row["state"] not in ("no", "removed", "again")]
+        agreed += [(self.settings.person(row["account"]), row["sent"], 0) for row in self.db.execute(
+            "SELECT votes.account, sent_at.ts AS sent FROM votes JOIN asks ON asks.id=votes.ask JOIN sent_at ON sent_at.event_id=votes.event_id "
+            "WHERE asks.repo=? AND asks.number=? AND votes.value='yes' AND votes.removed=0", (repo, number)).fetchall()]
+        return [row for row in said if row["state"] == "no" and row["repo"] in ("", name, name.split("/")[1]) and not any(
+            person == self.settings.person(row["account"]) and (sent, place) > (row["ts"], row["id"] if place else -1) for person, sent, place in agreed)]
+
     def refused_unasked(self, ask: sqlite3.Row) -> list[int]:
-        """Refusals of this pull request that answer no question, by people who gave no answer to this one."""
-        if ask["result"] == "settled by the coordinator":
-            return []
-        repo, standing = ask["repo"].casefold(), self.standing(ask["id"])
-        return [row["id"] for row in self.db.execute("SELECT * FROM allowed WHERE number=? AND state='no'", (ask["number"],)).fetchall()
-                if row["repo"] in ("", repo, repo.split("/")[1]) and not standing.get(self.settings.person(row["account"]), ("",))[0]]
+        """Those that hold this question. The coordinator's decision overrules the ones made before it."""
+        settled = ask["decided"] if ask["result"] == "settled by the coordinator" else 0
+        against = {person for person, entry in self.standing(ask["id"]).items() if entry[0] == "no"}
+        return [row["id"] for row in self.refusals(ask["repo"], ask["number"])
+                if row["ts"] > settled and self.settings.person(row["account"]) not in against]
 
     def tally(self, ask: sqlite3.Row) -> tuple[str, str, int]:
         """(`yes`, `no` or `open`, why, when the first counted yes came)."""

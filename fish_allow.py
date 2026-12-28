@@ -195,7 +195,7 @@ class GitHub(fv.GitHub):
 
 class Allowed:
     """The record of such messages. States: `waiting`, `merged`, `handed` (its tab merges it), `coordinator`
-    (the owner or the coordinator decides), `changed` (said about another version), `removed`, `no` (an objection),
+    (the owner or the coordinator decides), `changed` (said about another version), `removed`, `asked` (left to a question), `no` (an objection),
     `over` (not ready in time), `which` (the number fits several) and `closed` (none is open), `again` (to be said once more). `say` is what the room is
     still to be told, `told` what it was told."""
 
@@ -265,14 +265,16 @@ class Allowed:
             self._again(room_id, event_id, sender, language_of(words), ts, event["event_id"] if edited else "")
             return "vote"
 
-    def _known(self) -> frozenset[str]:
-        """The repositories a message may name; without GitHub, those known before."""
+    def _known(self, words: str = "") -> frozenset[str]:
+        """The repositories a message may name; without GitHub, those known before and whatever the words name as one."""
         kept = frozenset(self.votes.store.setting("allow_repos").split())
         with contextlib.suppress(fv.NotYet):
             ours = self.github.ours(self.settings)
             if ours != kept:
                 self.votes.store.set(allow_repos=" ".join(sorted(ours)))
             return ours
+        named = [(match[1] or match[4] or "").split("/")[-1] for match in fv._NAMED.finditer(unicodedata.normalize("NFKC", words))]
+        kept |= {f"{account}/{name}" for account in self.settings.accounts for name in named if name}
         return kept | self.settings.repos | frozenset(self.settings.by_hand)
 
     def _heard(self, room_id: str, event_id: str, sender: str, ts: int, content: Mapping[str, Any], relates: Mapping[str, Any],
@@ -297,7 +299,7 @@ class Allowed:
             else:
                 named = self._post(room_id, target, value == "no" or self._plainly(words))
         else:
-            named, value = fv.read_named(words, self._known(), self.votes.names)
+            named, value = fv.read_named(words, self._known(words), self.votes.names)
         if not named or value not in ("yes", "no") or len(named) > MOST_NAMED or (value == "yes" and refusal_only):
             return ""
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
@@ -422,11 +424,7 @@ class Allowed:
         self._report()
 
     def _objected(self, repo: str, number: int) -> bool:
-        rows = self.db.execute("SELECT * FROM allowed WHERE number=? ORDER BY id", (number,)).fetchall()
-        # A later yes by the same person takes their own refusal back.
-        if any(row["state"] == "no" and self._means(row["repo"], repo) and not any(
-                (other["ts"], other["id"]) > (row["ts"], row["id"]) and other["repo"] == repo and other["state"] not in ("no", "removed", "again")
-                and self.settings.person(other["account"]) == self.settings.person(row["account"]) for other in rows) for row in rows):
+        if self.votes.refusals(repo, number):
             return True
         last = self.db.execute("SELECT * FROM asks WHERE repo=? AND number=? AND state<>'asking' ORDER BY id DESC LIMIT 1", (repo, number)).fetchone()
         return last is not None and (last["state"] == "declined" or any(
@@ -436,7 +434,7 @@ class Allowed:
         repo, number = row["repo"], row["number"]
         if self._asked_about(repo, number):
             # Asked meanwhile, so the question decides.
-            self._move(row, "removed", "a question asks about it")
+            self._move(row, "asked", "a question asks about it")
             return
         if self.github.state(repo, number) == "MERGED":
             self._merged(row)

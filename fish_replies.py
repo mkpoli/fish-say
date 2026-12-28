@@ -735,6 +735,11 @@ class Listener:
         said = spoken(event)
         # Of a line that is to be left alone only a refusal is still taken, since a merge must not pass over it.
         counted = bool(self.votes) and (rest is None or self.votes.refuses(rest)) and self.votes.hear(room_id, said, self._name) == "vote"
+        if counted and event.get("type") != "m.room.redaction" and isinstance(event.get("origin_server_ts"), int):
+            changed = content.get("m.relates_to") if "m.new_content" in content else None
+            with self.store.db:
+                self.store.db.execute("INSERT OR REPLACE INTO sent_at VALUES(?,?)", (
+                    str((changed or {}).get("event_id") or event["event_id"]), event["origin_server_ts"]))
         if self.allowed and rest is None:
             counted = self.allowed.hear(room_id, said, self._name) == "vote" or counted
         elif self.allowed:
