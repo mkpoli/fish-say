@@ -1115,7 +1115,7 @@ class Listener:
                     self.say(f"looks: {error}")
                 except Exception as error:  # Votes and replies go on whatever happens to a page.
                     self.looks.give_up(error)
-            if self.progress:
+            if self.progress and not once:  # A single pass keeps the questions for the next listener.
                 try:
                     self.progress.tick()
                 except Exception as error:  # Votes and replies go on whatever happens to a job.
@@ -1273,14 +1273,14 @@ def _looks(store: Store, cfg: Any, client: Any, directory: Path, *, once: bool) 
     return fish_looks.Looks(store, cfg.looks, client, bot_id=cfg.bot_user_id, folder=directory / "looks", ignored=cfg.replies.ignored_senders, once=once)
 
 
-def _progress(store: Store, cfg: Any, client: Any, *, once: bool) -> Any:
+def _progress(store: Store, cfg: Any, client: Any) -> Any:
     """What tells the chat bot how far each job is, or None when it is off."""
     import fish_progress
 
-    if once or not cfg.jobs:
+    if not cfg.jobs:
         return None
     return fish_progress.Progress(store, client, Herdr(), bot_id=cfg.bot_user_id, repos=cfg.issues.repos if cfg.issues else frozenset(),
-                                  excluded=cfg.exclude_text_pattern, owners=cfg.findings.owners if cfg.findings else {})
+                                  excluded=cfg.exclude_text_pattern, owners=cfg.job_owners)
 
 
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:
@@ -1308,6 +1308,6 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
             issues = _issues(store, cfg, client)
             Listener(client, store, cfg.replies, Herdr(), votes=votes, allowed=_allowed(votes),
                      issues=issues, changes=_changes(issues), looks=_looks(store, cfg, client, directory, once=args.once),
-                     findings=_findings(store, cfg, rooms), progress=_progress(store, cfg, client, once=args.once)).run(once=args.once)
+                     findings=_findings(store, cfg, rooms), progress=_progress(store, cfg, client)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")

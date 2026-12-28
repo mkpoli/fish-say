@@ -151,6 +151,41 @@ class Asking(Jobs):
         with self.assertRaises(ValueError):
             self.write("table", ref="a/ids#7", excluded=re.compile("ids"))
 
+    def test_the_line_that_was_too_old_is_no_answer(self):
+        self.write()
+        self.older(line=fp.FRESH + 1)
+        self.ask(job="a/site#5", age=5 * 60 * 60_000)
+        self.assertNotIn("answered", [said["state"] for said in self.news()])
+        self.write(line="Sent.")
+        self.rounds()
+        self.assertEqual(self.news()[-1]["line"], "Sent.")
+
+    def test_askers_of_a_job_nobody_knows_join_and_are_all_answered(self):
+        self.ask("$m1", job="baiwen", ref="a/site#9")
+        self.ask("$m2", job="baiwen", ref="a/site#9")
+        self.assertEqual(len(self.notices()), 1)
+        self.write("baiwen", "Made.")
+        self.rounds()
+        self.assertEqual([said["event_id"] for said in self.news() if said["state"] == "answered"], ["$m1", "$m2"])
+
+    def test_the_named_job_answers_and_no_other_of_the_same_issue(self):
+        self.write("table", "The table.", ref="a/site#5")
+        self.older(line=fp.FRESH + 1)
+        self.ask(job="table")
+        self.write("page", "The page.", ref="a/site#5")
+        self.rounds()
+        self.assertEqual([said["state"] for said in self.news()], ["asked"])
+
+    def test_a_tab_that_comes_to_a_dialog_later(self):
+        self.write()
+        self.older(line=fp.FRESH + 1)
+        self.ask(job="a/site#5")
+        self.assertEqual(len(self.notices()), 1)
+        self.herdr.list[0]["agent_status"] = "blocked"
+        self.progress.tabs_at = self.progress.looked = -1e12
+        self.rounds()
+        self.assertEqual([coordinator for coordinator, *_ in self.notices()], [0, 1])
+
     def test_a_closed_tab_is_gone_and_the_coordinator_hears(self):
         self.write(origin=fr.Origin("w5:p5", "other-session", "old"))
         self.older(line=fp.FRESH + 1)
@@ -273,6 +308,20 @@ class Board(Jobs):
         self.progress.looked = 0
         self.rounds()
         self.assertEqual([job["state"] for job in self.boards()[-1]["jobs"]], ["running"])
+
+    def test_an_issue_of_a_repository_that_is_not_ours_to_name(self):
+        self.fresh(excluded=re.compile("ids"))
+        fi.make_tables(self.store.db) if hasattr(fi, "make_tables") else fi.Issues(self.store, fi.Settings(REPOS), self.client, bot_id=BOT)
+        with self.store.db:
+            for number, repo in enumerate(("old/private", "a/ids", "a/site")):
+                self.store.db.execute("INSERT INTO issues(event_id,repo,room_id,title,body,mark,asked,state,number,opened) VALUES(?,?,?,?,'','',?,'opened',8,?)",
+                                      (f"$e{number}", repo, ROOM, "A page", fr.now_ms(), fr.now_ms()))
+        self.rounds()
+        self.assertEqual([job["id"] for job in self.boards()[-1]["jobs"]], ["a/site#8"])
+        self.fresh()
+        self.progress.repos = frozenset({"a/ids"})
+        self.rounds()
+        self.assertNotIn("a/site#8", [job["id"] for job in self.boards()[-1]["jobs"]])
 
     def test_a_title_that_may_not_be_read_out_is_left_out(self):
         fi.make_tables(self.store.db)

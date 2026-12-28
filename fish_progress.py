@@ -46,7 +46,8 @@ def make_tables(db: sqlite3.Connection) -> None:
             event_id TEXT NOT NULL DEFAULT '', room_id TEXT NOT NULL DEFAULT '', pane TEXT NOT NULL DEFAULT '',
             session TEXT NOT NULL DEFAULT '', tab TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS job_questions(
-            event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, job TEXT NOT NULL, ref TEXT NOT NULL, asked INTEGER NOT NULL, state TEXT NOT NULL);
+            event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, job TEXT NOT NULL, ref TEXT NOT NULL, asked INTEGER NOT NULL, state TEXT NOT NULL,
+            seen INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS job_news(
             id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, content TEXT NOT NULL, made INTEGER NOT NULL, next INTEGER NOT NULL DEFAULT 0);
     """)
@@ -77,7 +78,7 @@ def write(db: sqlite3.Connection, job: str, line: str, *, origin: fr.Origin, rep
         raise ValueError("a job is named with letters, digits and . _ / # -")
     if not line or len(line) > MAX_LINE:
         raise ValueError(f"the line has 1 to {MAX_LINE} characters")
-    ref = ref or (before["ref"] if before else job if REF_RE.fullmatch(job) else "")
+    given, ref = ref, ref or (before["ref"] if before else job if REF_RE.fullmatch(job) else "")
     if ref and (not REF_RE.fullmatch(ref) or ref.partition("#")[0] not in repos):
         raise ValueError(f"{ref} is not in a repository of the list under [issues]")
     for event in (event_id, answers):
@@ -90,6 +91,9 @@ def write(db: sqlite3.Connection, job: str, line: str, *, origin: fr.Origin, rep
     room = db.execute("SELECT room_id FROM replies WHERE event_id=? UNION SELECT room_id FROM job_questions WHERE event_id=?", (event_id, event_id)).fetchone()
     now = fr.now_ms()
     with db:
+        db.execute("BEGIN IMMEDIATE")
+        if before and not given:  # Another tab may have named one meanwhile.
+            ref = db.execute("SELECT ref FROM jobs WHERE id=?", (job,)).fetchone()[0]
         db.execute("INSERT OR IGNORE INTO jobs(id,title,state,made) VALUES(?,?,'running',?)", (job, job, now))
         db.execute("UPDATE jobs SET line=?, at=?, pane=?, session=?, tab=?, state=CASE WHEN ?<>'' THEN ? WHEN at=0 THEN 'running' ELSE state END, "
                    "title=CASE ? WHEN '' THEN title ELSE ? END, ref_state=CASE ref WHEN ? THEN ref_state ELSE '' END, "
@@ -133,6 +137,7 @@ class Progress:
         self.tabs_at = -1e12
         self.looked = self.sent_at = -1e12
         self.sent = ""
+        self.blocked: set[str] = set()  # jobs whose tab waits on a dialog, as the coordinator was told
         self.board_next = 0  # not before, after a failure
         make_tables(self.db)
 
@@ -153,7 +158,7 @@ class Progress:
                 or self.db.execute("SELECT 1 FROM job_questions WHERE event_id=?", (event_id,)).fetchone()):
             return
         with self.db:
-            self.db.execute("INSERT INTO job_questions VALUES(?,?,?,?,?,'new')", (event_id, room_id, name, ref, min(at, fr.now_ms())))
+            self.db.execute("INSERT INTO job_questions(event_id,room_id,job,ref,asked,state) VALUES(?,?,?,?,?,'new')", (event_id, room_id, name, ref, min(at, fr.now_ms())))
 
     def _route(self, question: sqlite3.Row) -> None:
         """Answer a new question or hand it on. Stopped in the middle, it is done again from the start."""
@@ -161,7 +166,7 @@ class Progress:
         row = (self.db.execute("SELECT * FROM jobs WHERE id=?", (name,)).fetchone()
                or self.db.execute("SELECT * FROM jobs WHERE ref=? AND ref<>'' ORDER BY at DESC LIMIT 1", (ref,)).fetchone()
                or (None if name or ref else self.db.execute("SELECT * FROM jobs WHERE event_id=? ORDER BY at DESC LIMIT 1", (event_id,)).fetchone()))
-        job = row["id"] if row else ref
+        job = row["id"] if row else name or ref
         first = not job or not self.db.execute("SELECT 1 FROM job_questions WHERE job=? AND state='open'", (job,)).fetchone()
         if row and row["at"] and (row["state"] in ENDED or fr.now_ms() - row["at"] < FRESH):
             self._answer(event_id, room_id, row)
@@ -183,8 +188,9 @@ class Progress:
         elif first:
             self.store.tell_tab(fr.Origin(str(owner.get("pane_id") or ""), fr._session_of(owner), self.labels.get(str(owner.get("tab_id")), "")),
                                 f"job-{job}", f"How far is {what}? Somebody asks in the chat. {write_it}")
-            if owner.get("agent_status") == "blocked":
-                self.store.tell_coordinator(f"job-{job}-blocked", f"Somebody asks in the chat how far {what} is, and its tab waits on a dialog.")
+        with self.db:
+            # Only a line written after this one answers the question.
+            self.db.execute("UPDATE job_questions SET seen=? WHERE event_id=?", (row["at"] if row else 0, event_id))
         if gone:
             self._move(event_id, "silent", room_id, job, "gone")
             return
@@ -201,6 +207,15 @@ class Progress:
 
     def _gone(self, job: sqlite3.Row | None) -> bool:
         return bool(job and job["session"] and self.fresh and self._owner(job, "") is None)
+
+    def _see_dialog(self, question: sqlite3.Row, job: sqlite3.Row | None) -> None:
+        """Tell the coordinator once when the tab that was asked waits on a dialog, now or later."""
+        name = question["job"]
+        if not name or (self._owner(job, question["ref"] or name) or {}).get("agent_status") != "blocked":
+            self.blocked.discard(name)
+        elif name not in self.blocked:
+            self.blocked.add(name)
+            self.store.tell_coordinator(f"job-{name}-blocked", f"Somebody asks in the chat how far {name} is, and its tab waits on a dialog.")
 
     def _look_at_tabs(self, age: int) -> None:
         """Ask herdr, unless its answer is younger than this. After a failure it is left alone for a minute."""
@@ -236,8 +251,11 @@ class Progress:
         for row in self.db.execute("SELECT * FROM job_questions WHERE state='new' ORDER BY asked").fetchall():
             self._route(row)
         for row in self.db.execute("SELECT * FROM job_questions WHERE state IN ('open','silent')").fetchall():
-            job = self.db.execute("SELECT * FROM jobs WHERE id=? OR ref=? AND ref<>'' ORDER BY at DESC LIMIT 1", (row["job"], row["job"])).fetchone()
-            if job and job["at"] > row["asked"]:
+            job = self.db.execute("SELECT * FROM jobs WHERE id=? OR ref<>'' AND ref IN (?,?) ORDER BY id<>?, at DESC LIMIT 1",
+                                  (row["job"], row["job"], row["ref"], row["job"])).fetchone()
+            if row["state"] == "open":
+                self._see_dialog(row, job)
+            if job and job["at"] > row["seen"]:
                 self._answer(row["event_id"], row["room_id"], job)
             elif row["state"] == "silent" and now - row["asked"] > DAY:
                 with self.db:
@@ -260,6 +278,8 @@ class Progress:
             if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='issues'").fetchone():
                 for row in self.db.execute("SELECT * FROM issues WHERE state='opened' AND number>0 AND repo NOT LIKE '%#%' AND opened>?", (fr.now_ms() - KEEP,)).fetchall():
                     ref = f"{row['repo']}#{row['number']}"
+                    if row["repo"] not in self.repos or why_not(ref, self.excluded):
+                        continue
                     title = fr.clean_line(row["title"], MAX_TITLE)
                     self.db.execute("INSERT INTO jobs(id,title,state,made,ref,event_id,room_id) SELECT ?,?,'waiting',?,?,?,? "
                                     "WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE id=? OR ref=?)",
@@ -276,6 +296,8 @@ class Progress:
     def board(self) -> list[dict[str, Any]]:
         found, size = [], 100
         for row in self.shown():
+            if row["ref"] and row["ref"].partition("#")[0] not in self.repos:
+                continue
             entry = {**{key: row[key] for key in ("id", "title", "state", "line", "at", "ref", "ref_state", "event_id", "room_id")},
                      "owner": "here" if self._owner(row, "") else "gone"}
             size += len(json.dumps(entry, ensure_ascii=False).encode()) + 2
@@ -360,8 +382,7 @@ def cmd_job(args: Any, cfg: Any) -> None:
 def cmd_jobs(args: Any, cfg: Any) -> None:
     db = fr.Store(fr.state_dir() / "replies.db").db
     make_tables(db)
-    rows = db.execute("SELECT * FROM jobs WHERE ? OR max(at,made)>? AND state NOT IN ('sent','stopped') ORDER BY at=0, at DESC, made DESC",
-                      (args.all, fr.now_ms() - KEEP)).fetchall()
+    rows = db.execute("SELECT * FROM jobs WHERE ? OR state NOT IN ('sent','stopped') ORDER BY at=0, at DESC, made DESC", (args.all,)).fetchall()
     if args.json:
         print(json.dumps([dict(row) for row in rows], ensure_ascii=False, indent=2))
         return
