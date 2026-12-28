@@ -71,7 +71,7 @@ class Looks(fu.Work):
         return fu.unit_line(self.unit_name(folder), "A page of ours for the chat bot", folder,
                             ["/usr/bin/python3", "-I", str(program), "--browser", str(self.settings.browser), "--out", str(folder), "--cache", str(self.cache),
                              *(["--picture"] if request["picture"] else []), "--", request["url"]],
-                            seconds=self.seconds + 5, memory=MEMORY, tasks=256, network=True, reads=(program, self.settings.browser.parent), writes=(self.cache,))
+                            seconds=self.seconds + 5, memory=MEMORY, tasks=256, network=True, awaited=True, reads=(program, self.settings.browser.parent), writes=(self.cache,))
 
     def look_at(self, said: Mapping[str, Any]) -> None:
         account = said["sender"]
