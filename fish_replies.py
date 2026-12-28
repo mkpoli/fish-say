@@ -47,7 +47,10 @@ HANDOVER_TYPE = "io.github.mkpoli.fish_say.handover"
 PROGRESS_TYPE, PROGRESS_STATE_TYPE = "io.github.mkpoli.fish_say.progress", "io.github.mkpoli.fish_say.progress_state"
 # Sent by the chat bot: an issue for a repository it cannot write to (fish_issues), and the answer.
 ISSUE_TYPE = "io.github.mkpoli.fish_say.issue"
+CHANGE_TYPE, CHANGE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_change", "io.github.mkpoli.fish_say.issue_change_state"
 ISSUE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_state"
+# How the last line of a text begins that is written on GitHub for a member. It stands there under the owner's account.
+CHAT_MARK = "<!-- from-chat"
 # Sent by the chat bot: a page of ours to be read as a visitor sees it (fish_looks), and the answers.
 LOOK_TYPE = "io.github.mkpoli.fish_say.look"
 LOOK_STATE_TYPE = "io.github.mkpoli.fish_say.look_state"
@@ -624,8 +627,10 @@ class Settings:
 class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
                  say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
-                 issues: Any = None, allowed: Any = None, looks: Any = None, progress: Any = None) -> None:
+                 issues: Any = None, allowed: Any = None, looks: Any = None, changes: Any = None,
+                 progress: Any = None) -> None:
         self.client = client
+        self.changes = changes
         self.progress = progress
         self.allowed = allowed
         self.issues = issues
@@ -696,7 +701,7 @@ class Listener:
                        voting="1" if self.votes and self.votes.caught_up else "0", read_to=str(read_to))
 
     def _types(self) -> list[str]:
-        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *([ISSUE_TYPE] if self.issues else []),
+        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *([ISSUE_TYPE] if self.issues else []), *([CHANGE_TYPE] if self.changes else []),
                 *([LOOK_TYPE] if self.looks else []), *([PROGRESS_TYPE] if self.progress else []),
                 *(["m.reaction"] if self.votes else [])]
 
@@ -738,6 +743,10 @@ class Listener:
         content = event["content"]
         if event.get("type") == HANDOVER_TYPE:
             self._handed_over(room_id, event)
+            return
+        if event.get("type") == CHANGE_TYPE:
+            if self.changes:
+                self.changes.hear(room_id, event)
             return
         if event.get("type") == ISSUE_TYPE:
             if self.issues:
@@ -1067,7 +1076,7 @@ class Listener:
         pruned = 0.0
         while True:
             try:
-                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.looks and self.looks.busy or self.progress and self.progress.busy
+                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.changes and self.changes.busy or self.looks and self.looks.busy or self.progress and self.progress.busy
                            else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
                 if self.votes:
@@ -1094,6 +1103,11 @@ class Listener:
                     self.issues.tick()
                 except sqlite3.OperationalError as error:
                     self.say(f"issues: {error}")
+            if self.changes:
+                try:
+                    self.changes.tick()
+                except sqlite3.OperationalError as error:
+                    self.say(f"changes: {error}")
             if self.looks:
                 try:
                     self.looks.tick()
@@ -1108,6 +1122,8 @@ class Listener:
                     self.say(f"jobs: {type(error).__name__}: {error}")
             if once and self.issues:
                 self.issues.finish()
+            if once and self.changes:
+                self.changes.finish()
             if once and self.looks:
                 self.looks.finish()
             if once:
@@ -1241,6 +1257,13 @@ def _issues(store: Store, cfg: Any, client: Any) -> Any:
     return fish_issues.Issues(store, cfg.issues, client, bot_id=cfg.bot_user_id, excluded=cfg.exclude_text_pattern)
 
 
+def _changes(issues: Any) -> Any:
+    """What changes issues for the chat bot, or None when it is off."""
+    import fish_changes
+
+    return None if issues is None else fish_changes.Changes(issues)
+
+
 def _looks(store: Store, cfg: Any, client: Any, directory: Path, *, once: bool) -> Any:
     """What reads our own pages for the chat bot, or None when it is off."""
     import fish_looks
@@ -1282,8 +1305,9 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
             sys.exit("another fish-say listen is running")
         try:
             votes = _votes(store, cfg, client, directory)
+            issues = _issues(store, cfg, client)
             Listener(client, store, cfg.replies, Herdr(), votes=votes, allowed=_allowed(votes),
-                     issues=_issues(store, cfg, client), looks=_looks(store, cfg, client, directory, once=args.once),
+                     issues=issues, changes=_changes(issues), looks=_looks(store, cfg, client, directory, once=args.once),
                      findings=_findings(store, cfg, rooms), progress=_progress(store, cfg, client, once=args.once)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")

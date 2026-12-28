@@ -170,11 +170,11 @@ class Progress:
         owner = self._owner(row, ref)
         gone = self._gone(row)
         what = job if not row or not row["ref"] or row["ref"] == job else f"{job} ({row['ref']})"
-        write_it = (f"Write its line and post nothing yourself: fish-say job '{job}' \"what is done, what comes next\" "
+        write_it = (f"Write its line, in plain Chinese as you would say it to the member, and post nothing yourself: fish-say job '{job}' \"what is done, what comes next\" "
                     f"--state {'|'.join(STATES)}")
         if not job:
             self.store.tell_coordinator(f"job-{event_id}", f"Somebody asks in the chat how far a job is, and no line fits: https://matrix.to/#/{room_id}/{event_id} . "
-                                        f"The tab that does it writes: fish-say job NAME \"what is done, what comes next\" --state {'|'.join(STATES)} --answers '{event_id}'")
+                                        f"The tab that does it writes, in plain Chinese as to the member: fish-say job NAME \"what is done, what comes next\" --state {'|'.join(STATES)} --answers '{event_id}'")
         elif first and owner is None and row and row["session"] and not self.fresh:
             # herdr does not answer. The notice waits for the tab that wrote the line.
             self.store.tell_tab(fr.Origin(row["pane"], row["session"], row["tab"]), f"job-{job}", f"How far is {what}? Somebody asks in the chat. {write_it}")

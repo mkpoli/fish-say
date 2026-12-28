@@ -1532,7 +1532,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p_job = sub.add_parser("job", help="Write one line on how far your job is; the chat bot answers members from it")
     p_job.add_argument("job", help="Name of the job; REPO#NUMBER when it has an issue or a pull request")
-    p_job.add_argument("line", help=f"What is done, what comes next, what it waits for: up to {fish_progress.MAX_LINE} characters, without names of members")
+    p_job.add_argument("line", help=f"What is done, what comes next, what it waits for: up to {fish_progress.MAX_LINE} characters, in plain Chinese as to a member, without names of members")
     p_job.add_argument("--state", choices=fish_progress.STATES, help="ready: made or merged, not yet live or sent. sent: live or handed over")
     p_job.add_argument("--issue", metavar="REPO#N", help="Its issue or pull request")
     p_job.add_argument("--title", help="What the job is, in a few words")
