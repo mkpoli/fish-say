@@ -305,10 +305,10 @@ class Issues:
         self.job = row["id"], self.pool.submit(self._work, dict(row), f"<!-- from-chat {row['mark']} -->")
 
     def _work(self, row: Mapping[str, Any], mark: str) -> int:
-        """In the other thread: no access to the store. The number of the issue, or 0 when it is given up."""
+        """In the other thread: no access to the store. The number of the issue or comment."""
         if row["tries"]:
             number = self.github.find(row["repo"], mark, row["asked"])
-            if number or row["tries"] >= MAX_TRIES:
+            if number:
                 return number
         named = self.name(row["room_id"], row["event_id"])
         if names(named, f"{row['title']}\n{row['body']}"):
@@ -334,15 +334,14 @@ class Issues:
         except Exception as error:  # Whatever happened there, the listener goes on and looks again later.
             self.say(f"issue for {row['repo']} not opened: {error if isinstance(error, GhError) else type(error).__name__}")
             late = {"state": "late", "why": "GitHub cannot be asked now; it is tried again every hour", "told": row["told"] if row["tries"] > MAX_TRIES else 0}
+            if row["tries"] == MAX_TRIES:
+                self.store.tell_coordinator(f"issue-{row['id']}", f"An issue or a comment for {row['repo']} could not be written {MAX_TRIES} times. It is tried again every hour.")
             self._set(row, next=fr.now_ms() + min(HOUR, 10_000 * 3 ** min(row["tries"], 9)), **(late if row["tries"] >= MAX_TRIES else {}))
         else:
             if self.closed_times:
                 self._remember(0, 0)
-            if opened:
-                self._set(row, state="opened", number=opened, opened=fr.now_ms(), why="", told=0, tell=0, next=0)
-                self.say(f"commented on {row['repo']}" if "#" in row["repo"] else f"opened {row['repo']}#{opened}")
-            else:
-                self._set(row, state="failed", why="GitHub did not take it", told=0, tell=0, next=0)
+            self._set(row, state="opened", number=opened, opened=fr.now_ms(), why="", told=0, tell=0, next=0)
+            self.say(f"commented on {row['repo']}" if "#" in row["repo"] else f"opened {row['repo']}#{opened}")
 
     def _close(self, wait: int) -> None:
         """Ask nothing of GitHub for the time it named, or for a minute that doubles with every refusal in a row."""
