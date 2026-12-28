@@ -1227,6 +1227,57 @@ class EarlierPostings(Base):
         self.hear(edit("$a", "#7 可以"))
         self.assertEqual((self.values(), len(self.notices())), ([], 1))
 
+    def test_a_late_reading_compares_too(self):
+        late = message("$a", "#7 可以", to="$q")
+        self.again(same=False)
+        late["origin_server_ts"] = self.now + 1000
+        self.now += 5000
+        self.client.earlier = [late]
+        for _ in range(2):
+            self.votes.catch_up(lambda *_: "Reader")
+            self.assertEqual((self.values(), len(self.notices())), ([], 1))
+
+    def test_an_edit_that_names_the_number_compares_too(self):
+        self.again(same=False)
+        with mock.patch.object(self.votes, "_read", lambda path: {"sender": MEMBER, "content": message("$a", "x", to="$q")["content"]}):
+            self.hear(edit("$a", "#7 可以"))
+        self.assertEqual((self.values(), len(self.notices())), ([], 1))
+
+    def test_an_edit_reaches_counted_and_uncounted_answers(self):
+        other = self.question("$other", 8, diff="8")
+        self.again(same=False)
+        self.hear(message("$a", "#7 #8 可以", to="$q"))
+        self.assertEqual((self.values(), self.values(other)), ([], [("yes", 0)]))
+        self.hear(edit("$a", "不要"))
+        self.assertEqual(self.values(other), [("no", 0)])
+        self.assertEqual(self.votes.db.execute("SELECT value FROM earlier_answers").fetchone()[0], "no")
+
+    def test_an_edit_that_names_another_number_is_for_that_one(self):
+        other = self.question("$other", 8, diff="8")
+        self.hear(message("$a", "不要", to="$q"))
+        self.again()
+        self.hear(edit("$a", "#8 可以"))
+        self.assertEqual((self.values(), self.values(other)), ([], [("yes", 0)]))
+
+    def test_an_objection_with_new_words_holds_the_new_question(self):
+        self.hear(message("$a", "不要，標題有錯", to="$q"))
+        self.again()
+        self.hear(edit("$a", "不要，頁尾也有錯"))
+        self.assertEqual(self.values(), [("no", 0)])
+
+    def test_a_third_posting_that_comes_while_an_answer_is_read(self):
+        self.again(same=False)
+        look, done = self.votes._human, []
+
+        def human(*args):
+            if len(done) == 0:
+                done.append(1)
+                self.again(event_id="$third")
+            return look(*args)
+        with mock.patch.object(self.votes, "_human", human):
+            self.hear(message("$a", "不要", to="$q"))
+        self.assertEqual((self.values(), self.notices()), ([("no", 0)], []))
+
     def test_an_old_answer_read_again_is_nothing_new(self):
         event = message("$a", "可以", to="$q")
         self.hear(event)
@@ -1337,9 +1388,11 @@ class Commands(Base):
 
     def test_a_change_that_cannot_be_compared_is_another_one(self):
         self.github.error = fv.NotYet("down")
-        pull = dataclasses.replace(self.github.pull, diff="other")
+        pull = dataclasses.replace(self.github.pull, head="c" * 40, diff="other")
         self.assertEqual(self.votes.unchanged(REPO, 7, pull), [])
         self.assertEqual(self.votes.unchanged(REPO, 7, self.github.pull), [self.q])
+        # The stored diff leaves places out, so it proves nothing alone.
+        self.assertEqual(self.votes.unchanged(REPO, 7, dataclasses.replace(self.github.pull, head="b" * 40)), [])
         self.assertEqual(self.votes.unchanged(REPO, 7, dataclasses.replace(self.github.pull, base="dev")), [])
 
     def test_the_languages_of_a_question(self):

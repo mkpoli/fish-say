@@ -590,7 +590,7 @@ class Votes:
         for old in self.db.execute("SELECT * FROM asks WHERE repo=? AND number=? AND state NOT IN ('asking','withdrawn','merged')",
                                    (repo, number)).fetchall():
             with contextlib.suppress(NotYet, KeyError, TypeError, AttributeError):
-                if old["base"] == pull.base and (old["diff"] == pull.diff or self.github.same_change(
+                if old["base"] == pull.base and (old["head"] == pull.head or self.github.same_change(
                         repo, pull.base, old["head"], pull.head)):
                     same.append(old["id"])
         return same
@@ -657,25 +657,55 @@ class Votes:
                                  (ask["repo"], ask["number"], ask["id"])).fetchone()
         return newest if newest is not None and newest["state"] in ("open", "approved", "coordinator") else None
 
-    def _show_earlier(self, old: sqlite3.Row, new: sqlite3.Row, event_id: str, sender: str, name: str, value: str, text: str) -> None:
-        """Keep an answer to an earlier posting that showed another change, for the coordinator. It is no vote."""
+    def _elsewhere(self, content: Mapping[str, Any]) -> tuple[sqlite3.Row, sqlite3.Row] | None:
+        """The earlier posting a message replies to or stands in the thread of, and the question that took its place,
+        when the two are not known to show the same change."""
+        relates = content.get("m.relates_to")
+        relates = relates if isinstance(relates, dict) else {}
+        reply = relates.get("m.in_reply_to")
+        for target in (reply.get("event_id") if isinstance(reply, dict) else None, relates.get("event_id")):
+            old = self._place(target, "")[0] if isinstance(target, str) else None
+            if old is not None:
+                new = self._successor(old) if old["state"] == "replaced" else None
+                return (old, new) if new is not None and not self._carries(old, new) else None
+        return None
+
+    def _carries(self, old: sqlite3.Row, new: sqlite3.Row) -> bool:
+        return self.db.execute("SELECT 1 FROM same_change WHERE old=? AND new=?", (old["id"], new["id"])).fetchone() is not None
+
+    def _says(self, words: str, ask: sqlite3.Row) -> str:
+        """What words said to one question mean for it, also when they name it by a number that no open question has."""
+        value = read_answer(words, self.names)
+        if value != "unclear":
+            return value
+        named, said = read_named(words, self.settings.repos, self.names)
+        ours = {("", ask["number"]), (ask["repo"].casefold(), ask["number"]), (ask["repo"].casefold().split("/")[1], ask["number"])}
+        return said if said in ("yes", "no") and named & ours else value
+
+    def _show_earlier(self, old: sqlite3.Row, new: sqlite3.Row, event_id: str, sender: str, name: str, value: str, text: str) -> bool:
+        """Keep an answer to an earlier posting that showed another change, for the coordinator. It is no vote. False
+        when the question was asked again in another process meanwhile, so that the answer must be heard anew."""
         with self.db:
-            fresh = self.db.execute("INSERT OR IGNORE INTO earlier_answers VALUES(?,?,?,?,?,?,?,0)",
-                                    (event_id, new["id"], old["id"], sender, name, value, text)).rowcount
+            fresh = self.db.execute("INSERT OR IGNORE INTO earlier_answers SELECT ?,?,?,?,?,?,?,0 WHERE EXISTS("
+                                    "SELECT 1 FROM asks WHERE id=? AND state<>'replaced')",
+                                    (event_id, new["id"], old["id"], sender, name, value, text, new["id"])).rowcount
         if fresh:
             self.log("not counted", new["id"], account=sender, value=value, message=event_id, posting=old["id"])
             self._tell(new, f"got an answer to its earlier posting, question {old['id']}. The change is not known to be the same, "
                             "so it does not count. The coordinator decides whether it matters.", coordinator=True)
+        return bool(fresh) or self.ask(new["id"])["state"] != "replaced"
 
     def _pass_on(self, old: sqlite3.Row, vote: sqlite3.Row, value: str, text: str) -> None:
         """An answer reworded after its question was asked again is an answer to the earlier posting."""
         new = self._successor(old) if old["state"] == "replaced" else None
         if new is None or self.db.execute("SELECT 1 FROM votes WHERE event_id=? AND ask=?", (vote["event_id"], new["id"])).fetchone():
             return
-        if not self.db.execute("SELECT 1 FROM same_change WHERE old=? AND new=?", (old["id"], new["id"])).fetchone():
-            self._show_earlier(old, new, vote["event_id"], vote["account"], vote["name"], value, text)
-        elif value != "unclear" and not self._record([new], vote["event_id"], vote["account"], vote["name"], value, text,
-                                                     bool(vote["may_agree"]), old["id"]):
+        if not self._carries(old, new):
+            done = self._show_earlier(old, new, vote["event_id"], vote["account"], vote["name"], value, text)
+        else:
+            done = value == "unclear" or self._record([new], vote["event_id"], vote["account"], vote["name"], value, text,
+                                                      bool(vote["may_agree"]), old["id"])
+        if not done:
             self._pass_on(old, vote, value, text)
 
     def _reworded(self, sender: str, target: str, content: Mapping[str, Any]) -> bool:
@@ -683,10 +713,11 @@ class Votes:
         False when the message is no such answer."""
         fresh = content.get("m.new_content")
         body = fr.split_quote(str((fresh if isinstance(fresh, dict) else {}).get("body") or ""))[1]
-        value = read_answer(body, self.names) if isinstance(fresh, dict) and fresh.get("msgtype") == "m.text" else "unclear"
+        plain = isinstance(fresh, dict) and fresh.get("msgtype") == "m.text"
         rows = self.db.execute("SELECT * FROM earlier_answers WHERE event_id=? AND account=? AND counted=0", (target, sender)).fetchall()
         for row in rows:
             new = self.ask(row["ask"])
+            value = self._says(body, new) if plain else "unclear"
             with self.db:
                 self.db.execute("UPDATE earlier_answers SET value=?, text=? WHERE event_id=? AND ask=?",
                                 (value, fr.clean_text(body), target, row["ask"]))
@@ -716,12 +747,11 @@ class Votes:
         if not fr.EVENT_ID_RE.fullmatch(event_id):
             return ""
         if relates.get("rel_type") == "m.replace":
-            if self._reworded(sender, str(relates.get("event_id") or ""), content):
-                return ""
+            shown = self._reworded(sender, str(relates.get("event_id") or ""), content)
             heard = self._edited(sender, str(relates.get("event_id") or ""), content, event.get("origin_server_ts"))
             if not heard:
                 heard = self._hear_named(room_id, self._as_edited(room_id, event), name_of)
-            if not heard:
+            if not heard and not shown:
                 self._hold(room_id, event, name_of, relates.get("event_id"))
             return heard
         reply = relates.get("m.in_reply_to")
@@ -744,21 +774,20 @@ class Votes:
             return "vote"
         posting = ask
         if ask["state"] == "replaced" and (newer := self._successor(ask)) is not None:
-            if self.db.execute("SELECT 1 FROM same_change WHERE old=? AND new=?", (ask["id"], newer["id"])).fetchone():
+            if self._carries(ask, newer):
                 ask = newer
             else:
-                # Its number does not make it an answer to the new version, but a refusal holds that too.
-                heard = self._hear_named(room_id, event, name_of, unless=newer["id"])
-                if self.db.execute("SELECT 1 FROM votes WHERE event_id=? AND ask=?", (event_id, newer["id"])).fetchone():
+                heard = self._hear_named(room_id, event, name_of)
+                if any(self.db.execute(f"SELECT 1 FROM {table} WHERE event_id=? AND ask=?", (event_id, newer["id"])).fetchone()
+                       for table in ("votes", "earlier_answers")):
                     return heard
                 words = fr.split_quote(str(content.get("body") or ""))[1]
                 value = (read_reaction(str(relates.get("key") or "")) if kind == "m.reaction"
-                         else read_answer(words, self.names) if content.get("msgtype") == "m.text" else "unclear")
-                if value == "unclear" and (said := read_named(words, self.settings.repos, self.names)[1]) in ("yes", "no"):
-                    value = said
+                         else self._says(words, ask) if content.get("msgtype") == "m.text" else "unclear")
                 name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
-                if value and (may_agree or value in ("no", "change")) and self._human(sender, name):
-                    self._show_earlier(ask, newer, event_id, sender, name, value, "" if kind == "m.reaction" else fr.clean_text(words))
+                if value and (may_agree or value in ("no", "change")) and self._human(sender, name) and not self._show_earlier(
+                        ask, newer, event_id, sender, name, value, "" if kind == "m.reaction" else fr.clean_text(words)):
+                    return self.hear(room_id, event, name_of)
                 return heard
         if ask["state"] not in ("open", "approved", "coordinator"):
             # The vote is over; what is said now is an ordinary answer for the tab, unless it names another question.
@@ -906,11 +935,11 @@ class Votes:
         return at >= 0 and (quoted[at:].startswith(text) or text.startswith(quoted[at:]))
 
     def _hear_named(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str],
-                    skip: Callable[[sqlite3.Row, str], bool] | None = None, unless: int = 0) -> str:
+                    skip: Callable[[sqlite3.Row, str], bool] | None = None) -> str:
         """Record a message that names pull requests asked about and says yes or no to them. One that mixes the
         two, sets a condition or asks is `unclear` and is asked about once; other words about them are talk.
-        With `skip`, the message is an old one, and only a plain answer is taken from it. The question `unless`
-        takes only a refusal."""
+        With `skip`, the message is an old one, and only a plain answer is taken from it. Named in an
+        answer to an earlier posting that showed another change, a question takes only a refusal."""
         content, sender, event_id, ts = event["content"], event["sender"], event["event_id"], event.get("origin_server_ts")
         if (event.get("type") != "m.room.message" or not fr.EVENT_ID_RE.fullmatch(event_id)
                 or content.get("msgtype") != "m.text" or not isinstance(ts, int)
@@ -923,9 +952,15 @@ class Votes:
                                     (event_id, sender, text)).fetchone()):
             # An answer that was edited into a refusal unheard holds every question it names, as in `_edited`.
             asks, value = self._named(content["body"], "no")
-        asks = [ask for ask in asks if ts >= ask["asked"] and (value != "yes" or self._seen(ask, ts)) and not (skip and skip(ask, value))
-                and (ask["id"] != unless or value == "no")]
-        if not asks and not skip and not unless and value in ("yes", "no"):
+        asks = [ask for ask in asks if ts >= ask["asked"] and (value != "yes" or self._seen(ask, ts)) and not (skip and skip(ask, value))]
+        elsewhere = self._elsewhere(content)
+        if (elsewhere and value != "no" and elsewhere[1]["id"] in [ask["id"] for ask in asks] and not self.db.execute(
+                "SELECT 1 FROM votes WHERE event_id=? AND ask=?", (event_id, elsewhere[1]["id"])).fetchone()):
+            asks = [ask for ask in asks if ask["id"] != elsewhere[1]["id"]]
+            name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
+            if value == "yes" and self._human(sender, name) and not self._show_earlier(*elsewhere, event_id, sender, name, value, text):
+                return self._hear_named(room_id, event, name_of, skip)
+        if not asks and not skip and not elsewhere and value in ("yes", "no"):
             # The number of a question that was withdrawn, and not asked again since.
             for ask in self._named(content["body"], states=("withdrawn",))[0]:
                 if ts >= ask["asked"] and not self.db.execute("SELECT 1 FROM asks WHERE repo=? AND number=? AND id>?", (ask["repo"], ask["number"], ask["id"])).fetchone():
@@ -947,7 +982,7 @@ class Votes:
         if not self._human(sender, name):
             return ""
         if not self._record(asks, event_id, sender, name, value, text, self._sure(content["body"])):
-            return self._hear_named(room_id, event, name_of, skip, unless)
+            return self._hear_named(room_id, event, name_of, skip)
         if value != "unclear":
             return "vote"
         self._clarify([ask for ask in asks if ask["state"] == "open"], room_id, event_id, sender)
@@ -973,6 +1008,9 @@ class Votes:
             words = original.get("content")
             if original.get("sender") != event["sender"] or not isinstance(words, dict) or "body" not in words:
                 fresh = {}
+            elif "m.relates_to" in words:
+                # An edit does not repeat which post the message replies to.
+                fresh["m.relates_to"] = words["m.relates_to"]
         return {**event, "event_id": target, "content": fresh}
 
     def catch_up(self, name_of: Callable[[str, str, Any], str]) -> bool:
@@ -1106,11 +1144,11 @@ class Votes:
                                     "WHERE event_id=? AND ask=?",
                                     (value, text, self._moment(), target, vote["ask"]))
                 self.log("edited", vote["ask"], account=sender, value=value, message=target)
-            # A question that is over is no longer named by its number, so the plain words are read here.
-            said = read_named(fr.split_quote(body)[1], self.settings.repos, self.names)[1] if plain and value == "unclear" else value
-            passed = said if said in ("yes", "no") else value
-            if passed != vote["value"]:
-                self._pass_on(self.ask(vote["ask"]), vote, passed, text)
+                passed = self._says(fr.split_quote(body)[1], self.ask(vote["ask"])) if plain else value
+                if passed == "yes" and value != "yes" and not vote["may_agree"]:
+                    passed = "unclear"
+                if passed != vote["value"] or (passed in ("no", "change") and text != vote["text"]):
+                    self._pass_on(self.ask(vote["ask"]), vote, passed, text)
         if plain and isinstance(ts, int) and all(vote["removed"] != 1 for vote in votes):
             # A refusal holds every question it names, as it does in a new message.
             whole = "no" if read_answer(fr.split_quote(body)[1], self.names) == "no" else ""
