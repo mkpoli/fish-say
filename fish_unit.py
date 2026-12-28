@@ -26,16 +26,18 @@ from typing import Any
 import fish_issues as fi
 import fish_replies as fr
 
-HOUR = 3_600_000
 MAX_AGE = 60_000  # of a request; nothing is done after a stop for a turn that is over
 MESSAGE_AGE = 600_000
+WAIT_AGE = 600_000  # of a request that waits in line; a stop can lie in between
 TELL_FOR = 90_000  # the bot has stopped waiting after that
 ENDS = ("done", "failed")
+# One message leads to a few pieces of work. So many are a program that goes round in a circle.
+LOOP = 40
 _ID_RE = re.compile(r"[0-9a-f]{40}")
 
 
 class Failed(Exception):
-    """Why there is no answer, in one of the words busy, limit, new, invalid, timeout, tool and upload."""
+    """Why there is no answer, in one of the words limit, new, invalid, timeout, tool and upload."""
 
 
 def folder_path(value: Any) -> Path:
@@ -76,7 +78,7 @@ def read_file(path: Path, limit: int) -> bytes:
 
 
 class Work:
-    """The listener's part. States: asked, doing, sending, and at the end done or failed. A kind of work names the first fields and
+    """The listener's part, one piece at a time. States: waiting, asked, doing, sending, and at the end done or failed. A kind of work names the first fields and
     fills in the methods down to `answer_in`."""
 
     kind = ""  # also the name of its table
@@ -84,7 +86,6 @@ class Work:
     state_type = ""
     doing = "doing"  # how the room event calls the state
     seconds = 60
-    per_member, per_hour = 6, 30
     good_codes: tuple[int, ...] = (0,)
 
     def request_of(self, content: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -113,7 +114,7 @@ class Work:
         # The chat server can be slow, and the listener must hear replies and votes meanwhile. These threads never touch the store.
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
         self.teller = pool or concurrent.futures.ThreadPoolExecutor(1)
-        self.telling: tuple[str, bool, concurrent.futures.Future[str]] | None = None
+        self.telling: tuple[str, str, concurrent.futures.Future[str]] | None = None
         self.once = once  # a single pass is over before a piece of work would be
         self.now = ""
         self.job: concurrent.futures.Future[Any] | None = None
@@ -125,7 +126,7 @@ class Work:
                 state TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '{{}}', person TEXT NOT NULL DEFAULT '', begun INTEGER NOT NULL DEFAULT 0,
                 ended INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 1, tell INTEGER NOT NULL DEFAULT 0);
         """)
-        cut = self.db.execute(f"SELECT * FROM {self.kind} WHERE state NOT IN ('done','failed')").fetchall()
+        cut = self.db.execute(f"SELECT * FROM {self.kind} WHERE state NOT IN ('done','failed') AND (state<>'waiting' OR asked<=?)", (fr.now_ms() - (0 if once else WAIT_AGE),)).fetchall()
         if cut:
             self.stop()
         for row in cut:
@@ -150,17 +151,24 @@ class Work:
             return
         request = self.request_of({name: value for name, value in content.items() if name not in (self.key, "event_id")})
         with self.db:
-            self.db.execute(f"INSERT INTO {self.kind}(id,event_id,room_id,request,asked,state) VALUES(?,?,?,?,?,'asked')",
+            self.db.execute(f"INSERT INTO {self.kind}(id,event_id,room_id,request,asked,state) VALUES(?,?,?,?,?,'waiting')",
                             (number, event_id, room_id, json.dumps(request, ensure_ascii=False) if request else "", fr.now_ms()))
         if request is None:
             self._fail(number, "invalid")
-        elif self.now:
-            self._fail(number, "busy")
         elif self.once:
             self._fail(number, "tool")
         else:
-            self.now = number
-            self.job = self.pool.submit(self._writer, room_id, event_id)
+            # The bot hears that its request has arrived, and how many are before it.
+            self._set(number, told=0, tell=1)
+            if not self.now:
+                self._next()
+
+    def _next(self) -> None:
+        row = self.db.execute(f"SELECT * FROM {self.kind} WHERE state='waiting' ORDER BY asked, rowid LIMIT 1").fetchone()
+        if row:
+            self._set(row["id"], state="asked", told=1, tell=0)
+            self.now = row["id"]
+            self.job = self.pool.submit(self._writer, row["room_id"], row["event_id"], row["asked"])
 
     def tick(self) -> None:
         if self.now:
@@ -168,14 +176,18 @@ class Work:
                 self._go_on(self._row())
             except Failed as error:
                 self._end(str(error))
-        for row in self.db.execute(f"SELECT id FROM {self.kind} WHERE state NOT IN ('done','failed') AND id<>?", (self.now,)).fetchall():
+        if not self.now and not self.once:
+            self._next()
+        for row in self.db.execute(f"SELECT id FROM {self.kind} WHERE state NOT IN ('waiting','done','failed') AND id<>?", (self.now,)).fetchall():
             # Left behind when the store could not be written.
             self._fail(row["id"], "tool")
         self._settle()
         if not self.telling:
             row = self.db.execute(f"SELECT * FROM {self.kind} WHERE told=0 AND tell<=? ORDER BY tell, asked LIMIT 1", (fr.now_ms(),)).fetchone()
             if row:
-                self.telling = row["id"], row["state"] in ENDS, self.teller.submit(self._tell, dict(row))
+                ahead = self.db.execute(f"SELECT count(*) FROM {self.kind} WHERE state='waiting' AND (asked,rowid)<(SELECT asked,rowid FROM {self.kind} WHERE id=?)",
+                                        (row["id"],)).fetchone()[0] + 1 if row["state"] == "waiting" else 0
+                self.telling = row["id"], self._news(row), self.teller.submit(self._tell, dict(row), ahead)
                 self._settle()
 
     def give_up(self, error: Exception) -> None:
@@ -220,13 +232,14 @@ class Work:
             self._end("", {**json.loads(row["answer"]), "url": url})
 
     def _begin(self, row: sqlite3.Row, person: str) -> None:
-        since = fr.now_ms() - HOUR
-        own, everybody = self.db.execute(f"SELECT count(*) FILTER (WHERE person=?), count(*) FROM {self.kind} WHERE begun>?", (person, since)).fetchone()
-        if own >= self.per_member or everybody >= self.per_hour:
+        if self.db.execute(f"SELECT count(*) FROM {self.kind} WHERE event_id=? AND begun>0", (row["event_id"],)).fetchone()[0] >= LOOP:
+            if self.store.setting(f"{self.kind}_loop") != row["event_id"]:
+                self.store.set(**{f"{self.kind}_loop": row["event_id"]})
+                self.store.tell_coordinator(f"{self.kind}-loop", f"The chat bot asked for more than {LOOP} {self.kind} for one message. The rest is stopped.")
             raise Failed("limit")
         request = json.loads(row["request"])
         # Written before the start, so that a store that cannot be written never leads to a second start.
-        self._set(row["id"], state="doing", person=person, begun=fr.now_ms())
+        self._set(row["id"], state="doing", person=person, begun=fr.now_ms(), told=1, tell=0)
         try:
             self.parent.mkdir(parents=True, exist_ok=True)
             self.folder = Path(tempfile.mkdtemp(prefix="work-", dir=self.parent))
@@ -285,23 +298,27 @@ class Work:
         with self.db:
             self.db.execute(f"UPDATE {self.kind} SET {', '.join(f'{name}=?' for name in values)} WHERE id=?", (*values.values(), number))
 
-    def _writer(self, room_id: str, event_id: str) -> str:
-        """In the other thread: who wrote the message, when it is a person's own and recent."""
+    def _writer(self, room_id: str, event_id: str, asked: int) -> str:
+        """In the other thread: who wrote the message, when it is a person's own and was recent at the request."""
         try:
             said = fi.said_in(self.client, room_id, event_id)
         except fi.Refused:
             raise Failed("invalid") from None
         sent = said.get("origin_server_ts")
         if (said.get("type") != "m.room.message" or said["sender"] in self.ignored or not isinstance(sent, int)
-                or fr.now_ms() - sent > MESSAGE_AGE):
+                or asked - sent > MESSAGE_AGE):
             raise Failed("invalid")
         self.look_at(said)
         return fi.writer_of(said)
 
-    def _tell(self, row: Mapping[str, Any]) -> str:
+    @staticmethod
+    def _news(row: Mapping[str, Any] | sqlite3.Row) -> str:
+        return row["state"] if row["state"] in (*ENDS, "waiting") else "doing"
+
+    def _tell(self, row: Mapping[str, Any], ahead: int) -> str:
         """In a thread of its own, since the other may be uploading and the chat server may take its time: what went wrong, or nothing."""
         state = row["state"] if row["state"] in ENDS else self.doing
-        content = {"event_id": row["event_id"], self.key: row["id"], "state": state, **(json.loads(row["answer"]) if state in ENDS else {})}
+        content = {"event_id": row["event_id"], self.key: row["id"], "state": state, **({"ahead": ahead} if ahead else {}), **(json.loads(row["answer"]) if state in ENDS else {})}
         data = json.dumps(content, ensure_ascii=False).encode()
         # The same news sent again after a lost answer has the same number, so that the chat server keeps one.
         path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(row['room_id'], safe='')}/send/{self.state_type}/{hashlib.sha256(data).hexdigest()[:32]}"
@@ -316,16 +333,16 @@ class Work:
             self._told(*self.telling)
             self.telling = None
 
-    def _told(self, number: str, ended: bool, sent: concurrent.futures.Future[str]) -> None:
+    def _told(self, number: str, news: str, sent: concurrent.futures.Future[str]) -> None:
         row = self.db.execute(f"SELECT * FROM {self.kind} WHERE id=?", (number,)).fetchone()
         trouble = type(error).__name__ if (error := sent.exception()) else sent.result()
         if trouble:
             self.say(f"{self.kind}: answer not sent: {trouble}")
-        if (row["state"] in ENDS) != ended:
-            return  # It ended while its beginning was being told, so the end is still to tell.
+        if self._news(row) != news:
+            return  # It went on while the step before was being told, so the new one is still to tell.
         late = fr.now_ms() - max(row["begun"], row["ended"], row["asked"]) > TELL_FOR
         self._set(number, **({"tell": fr.now_ms() + 3_000} if trouble and not late else {"told": 1}))
-        if ended and (late or not trouble):
+        if news in ENDS and (late or not trouble):
             # What was answered stays in the room; here only that it was done.
             self._set(number, answer="{}")
 

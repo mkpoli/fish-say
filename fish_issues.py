@@ -12,6 +12,7 @@ import concurrent.futures
 import dataclasses
 import datetime
 import hashlib
+import itertools
 import json
 import re
 import sqlite3
@@ -29,16 +30,20 @@ DAY = 86_400_000
 MAX_AGE = 7 * DAY
 MAX_TITLE, MAX_BODY = 200, 12_000
 HOUR = 3_600_000
-PER_HOUR, PER_DAY = 30, 100
-MEMBER_HOUR, MEMBER_DAY = 10, 40  # of that room, so that one member cannot fill it for all
-TELL_AT = 80
+MINUTE = 60_000
+# A request that waits longer than this is mentioned to the room.
+QUIET = 10 * MINUTE
+# One message of a member leads to a few requests at most. So many are a program that goes round in a circle.
+LOOP = 20
 MAX_TRIES = 5
-FULL = "many issues were opened just now; this one is opened by itself as soon as there is room"
+FULL = "GitHub takes nothing more just now; this one is written by itself as soon as it does"
 
 _REPO_RE = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
 # A repository for a new issue, or an issue for a comment.
 _PLACE_RE = re.compile(rf"{_REPO_RE.pattern}(?:#[1-9][0-9]{{0,6}})?")
 _CODE_RE = re.compile(r"((?:^|(?<=\n))```[^`\n]*\n.*?(?:\n```|\Z)|(?<![\\`])`[^`\n]+`(?!`))", re.DOTALL)
+# How GitHub words a refusal that ends by itself.
+_LIMIT_RE = re.compile(r"rate limit|HTTP 429|submitted too quickly|abuse detection", re.IGNORECASE)
 _COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _AT_RE = re.compile(r"&(?:#0*64|#[xX]0*40|commat);?")
 # A name of one character is also an everyday word, so it counts only where it stands for a person.
@@ -53,6 +58,18 @@ class Refused(Exception):
 
 class GhError(Exception):
     """GitHub gave no clear answer; it is asked again later."""
+
+
+class ChatDown(GhError):
+    """The chat server gave no answer, so nothing was sent to GitHub."""
+
+
+class Limited(GhError):
+    """GitHub takes no more for now and has written nothing. `wait` is its own time in seconds, or 0 when it names none."""
+
+    def __init__(self, wait: int = 0) -> None:
+        super().__init__("GitHub takes nothing more just now")
+        self.wait = wait
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,16 +91,34 @@ class GitHub:
     def __init__(self, run: Callable[..., Any] = subprocess.run) -> None:
         self._run = run
 
-    def _call(self, *args: str, text: str | None = None) -> str:
+    def _api(self, path: str, content: Mapping[str, Any] | None = None, method: str = "POST") -> Any:
+        """Read something, or write `content`. The headers are read as well, since a refusal names its end there."""
         try:
             # From this folder, since the account in use can depend on the folder.
-            done = self._run(["gh", *args], input=text if text is not None else "", capture_output=True, text=True, timeout=30,
-                             cwd=Path(__file__).resolve().parent)
+            done = self._run(["gh", "api", "--include", path, *(["--method", method, "--input", "-"] if content is not None else [])],
+                             input=json.dumps(content) if content is not None else "", capture_output=True, text=True, timeout=30, cwd=Path(__file__).resolve().parent)
         except (OSError, subprocess.SubprocessError) as error:
             raise GhError(type(error).__name__) from None
+        head, _, body = (done.stdout or "").replace("\r\n", "\n").partition("\n\n")
         if done.returncode:
+            said = dict(re.findall(r"(?m)^([\w-]+):[ \t]*(\d+)[ \t]*$", head.lower()))
+            used_up = said.get("x-ratelimit-remaining") == "0"
+            if (re.match(r"HTTP/\S+ (?:403|429)\b", head) and ("retry-after" in said or used_up or _LIMIT_RE.search(body))
+                    or _LIMIT_RE.search(done.stderr or "")):
+                until = int(said.get("x-ratelimit-reset", 0)) - fr.now_ms() // 1000 if used_up else 0
+                raise Limited(int(said.get("retry-after") or max(until, 0)))
             raise GhError((done.stderr or "failed").strip()[-200:])
-        return done.stdout
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise GhError("unreadable answer") from None
+
+    def _post(self, path: str, content: Mapping[str, str], key: str) -> int:
+        """Write something and give its number."""
+        try:
+            return int(self._api(path, content)[key])
+        except (ValueError, TypeError, KeyError):
+            raise GhError("unreadable answer") from None
 
     def find(self, repo: str, mark: str, since: int) -> int:
         """The issue or comment holding this mark, or 0. Read from the list, since the search lags behind."""
@@ -91,39 +126,32 @@ class GitHub:
         repo, _, on = repo.partition("#")
         path, key = (f"issues/{on}/comments?", "id") if on else ("issues?state=all&", "number")
         try:
-            pages = json.loads(self._call("api", "--paginate", "--slurp", f"repos/{repo}/{path}since={day}&per_page=100"))
-            return next((int(item[key]) for page in pages for item in page if mark in (item.get("body") or "")), 0)
+            for page in itertools.count(1):
+                items = self._api(f"repos/{repo}/{path}since={day}&per_page=100&page={page}")
+                number = next((int(item[key]) for item in items if mark in (item.get("body") or "")), 0)
+                if number or len(items) < 100:
+                    return number
         except (ValueError, TypeError, KeyError, AttributeError):
             raise GhError("unreadable answer") from None
 
     def comment(self, place: str, body: str) -> int:
-        """Write a comment on an issue and give its ID."""
+        """Write a comment on an issue or a pull request, open or closed, and give its ID."""
         repo, _, on = place.partition("#")
         try:
-            issue = json.loads(self._call("api", f"repos/{repo}/issues/{on}"))
+            issue = self._api(f"repos/{repo}/issues/{on}")
         except GhError as error:
             if "HTTP 404" in str(error) or "HTTP 410" in str(error):
                 raise Refused(f"there is no issue {place}") from None
             raise
-        except ValueError:
-            raise GhError("unreadable answer") from None
-        if not isinstance(issue, dict) or "pull_request" in issue or issue.get("locked") or issue.get("state") == "closed":
-            raise Refused(f"{place} is closed, locked or a pull request")
+        if not isinstance(issue, dict) or issue.get("locked"):
+            raise Refused(f"{place} is locked")
         # GitHub answers for an issue that was moved with the one in its new repository, which may not be on the list.
-        if str(issue.get("html_url")).casefold() != f"https://github.com/{repo}/issues/{on}".casefold():
+        if str(issue.get("html_url")).casefold() != f"https://github.com/{repo}/{'pull' if 'pull_request' in issue else 'issues'}/{on}".casefold():
             raise Refused(f"{place} was moved to another repository")
-        try:
-            return int(json.loads(self._call("api", "--method", "POST", f"repos/{repo}/issues/{on}/comments", "--input", "-",
-                                             text=json.dumps({"body": body})))["id"])
-        except (ValueError, TypeError, KeyError):
-            raise GhError("unreadable answer") from None
+        return self._post(f"repos/{repo}/issues/{on}/comments", {"body": body}, "id")
 
     def open(self, repo: str, title: str, body: str) -> int:
-        answer = self._call("issue", "create", "-R", repo, f"--title={title}", "--body-file", "-", text=body)
-        found = re.search(r"/issues/(\d+)\s*$", answer.strip())
-        if not found:
-            raise GhError("unreadable answer")
-        return int(found[1])
+        return self._post(f"repos/{repo}/issues", {"title": title, "body": body}, "number")
 
 
 def plain_mentions(text: str) -> str:
@@ -154,11 +182,11 @@ def ask_server(client: Any, path: str) -> dict[str, Any] | None:
         status, raw = client.request("GET", path, timeout=10.0)
         found = json.loads(raw) if status < 400 else {}
     except Exception as error:  # http.client raises its own family
-        raise GhError(f"chat server: {type(error).__name__}") from None
+        raise ChatDown(f"chat server: {type(error).__name__}") from None
     if status in (403, 404):
         return None
     if status >= 400 or not isinstance(found, dict):
-        raise GhError(f"chat server: HTTP {status}")
+        raise ChatDown(f"chat server: HTTP {status}")
     return found
 
 
@@ -190,10 +218,6 @@ def make_tables(db: sqlite3.Connection) -> None:
             opened INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 0,
             tell INTEGER NOT NULL DEFAULT 0,
             UNIQUE(event_id, repo));
-        CREATE TABLE IF NOT EXISTS issue_writers(issue INTEGER PRIMARY KEY, person TEXT NOT NULL);
-        -- When the member and when the coordinator (`who`) was last told of a limit. `person` is empty for one that holds all.
-        CREATE TABLE IF NOT EXISTS issue_limits(who TEXT NOT NULL, person TEXT NOT NULL, kind TEXT NOT NULL, told INTEGER NOT NULL,
-            PRIMARY KEY(who, person, kind));
     """)
 
 
@@ -202,20 +226,17 @@ class Issues:
 
     def __init__(self, store: fr.Store, settings: Settings, client: Any, *, bot_id: str, github: Any = None,
                  excluded: re.Pattern[str] | None = None, name: Callable[[str, str], str] | None = None,
-                 writer: Callable[[str, str], str] | None = None, pool: Any = None,
+                 pool: Any = None,
                  say: Callable[[str], None] = lambda line: print(line, flush=True)) -> None:
         self.store, self.db, self.settings, self.client, self.bot_id = store, store.db, settings, client, bot_id
         self.github, self.excluded, self.say = github or GitHub(), excluded, say
         self.name = name or self._name
-        self.writer = writer or (lambda room_id, event_id: writer_of(said_in(client, room_id, event_id)))
         # GitHub can take half a minute, and the listener must hear replies and votes meanwhile.
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
         self.job: tuple[int, concurrent.futures.Future[Any]] | None = None
-        self.looking = False  # whether the job only asks who wrote the message
+        # GitHub takes nothing before this, and how often in a row it said so. Both outlast a restart.
+        self.closed_until, self.closed_times = (int(store.setting(name) or 0) for name in ("github_closed_until", "github_closed_times"))
         make_tables(self.db)
-        with self.db:
-            # The limits may be others than when these were told to wait, so their time is worked out again.
-            self.db.execute("UPDATE issues SET next=0 WHERE state='late' AND tries=0")
 
     def hear(self, room_id: str, event: Mapping[str, Any]) -> None:
         content, sent = event.get("content"), event.get("origin_server_ts")
@@ -244,13 +265,16 @@ class Issues:
     def tick(self) -> None:
         if self.job and self.job[1].done():
             number, done = self.job
-            self.job = None
-            (self._know if self.looking else self._finish)(number, done)
-        if not self.job:
-            # Who waited for room goes first, in the order of asking.
+            self._finish(number, done)
+            self.job = None  # Only now, so that a result the store did not take is taken in the next round.
+        if fr.now_ms() < self.closed_until:
+            with self.db:
+                self.db.execute("UPDATE issues SET state='late', why=?, told=0, tell=0 WHERE state='new' AND asked<=?", (FULL, fr.now_ms() - QUIET))
+        elif not self.job:
+            # What waited goes first, in the order of asking.
             row = self.db.execute("SELECT * FROM issues WHERE state IN ('new','opening','late') AND next<=? "
-                                  "ORDER BY NOT (state='late' AND tries=0), CASE tries WHEN 0 THEN 0 ELSE next END, id LIMIT 1",
-                                  (fr.now_ms(),)).fetchone()
+                                  "ORDER BY NOT (state='late' AND why=?), CASE WHEN tries=0 OR why=? THEN 0 ELSE next END, id LIMIT 1",
+                                  (fr.now_ms(), FULL, FULL)).fetchone()
             if row:
                 self._begin(row)
         row = self.db.execute("SELECT * FROM issues WHERE told=0 AND state IN ('opened','refused','failed','late') AND tell<=? ORDER BY tell, id LIMIT 1",
@@ -268,33 +292,23 @@ class Issues:
         if why:
             self._set(row, state="refused", why=why, told=0, next=0)
             return
-        person = self.db.execute("SELECT person FROM issue_writers WHERE issue=?", (row["id"],)).fetchone()
-        if person is None and not row["tries"]:
-            self.looking = True
-            self.job = row["id"], self.pool.submit(self.writer, row["room_id"], row["event_id"])
-            return
-        if person and row["state"] == "new" and self.db.execute(
-                "SELECT count(*) FROM issues i JOIN issue_writers w ON w.issue=i.id WHERE i.state='late' AND i.tries=0 AND w.person=?",
-                (person[0],)).fetchone()[0] >= MEMBER_DAY:
-            self._set(row, state="refused", why="too many issues of this member are waiting; send it again tomorrow", told=0, next=0)
-            return
-        room, kind = self._room_at(row, person[0] if person else "")
-        if room:
-            if row["state"] == "new":
-                self._limited(person[0] if person else "", kind, room)
-            # Said once; it is opened by itself when there is room.
-            self._set(row, state="late", why=FULL, next=room, told=row["told"] if row["state"] == "late" else 0)
+        twin = None if row["tries"] else self.db.execute(
+            "SELECT * FROM issues WHERE repo=? AND (title=? OR repo LIKE '%#%') AND body=? AND id<>? AND (state='opened' OR id<? AND state IN ('new','opening','late')) "
+            "ORDER BY state<>'opened', id LIMIT 1", (row["repo"], row["title"], row["body"], row["id"], row["id"])).fetchone()
+        if twin:
+            # The same text in the same place is written once, and the second request gets the number of the first.
+            self._set(row, **({"state": "opened", "number": twin["number"], "opened": twin["opened"], "why": "", "told": 0, "tell": 0, "next": 0}
+                              if twin["state"] == "opened" else {"next": max(twin["next"], fr.now_ms() + 10_000)}))
             return
         # Written down before anything is sent: after a stop in the middle, the mark shows whether the issue exists.
-        self._set(row, state="opening", tries=row["tries"] + 1)
-        self.looking = False
-        self.job = row["id"], self.pool.submit(self._work, dict(row), f"<!-- from-chat {row['mark']} -->")
+        self._set(row, state="opening", why="", tries=row["tries"] + 1)
+        self.job = row["id"], self.pool.submit(self._work, dict(row), f"{fr.CHAT_MARK} {row['mark']} -->")
 
     def _work(self, row: Mapping[str, Any], mark: str) -> int:
-        """In the other thread: no access to the store. The number of the issue, or 0 when it is given up."""
+        """In the other thread: no access to the store. The number of the issue or comment."""
         if row["tries"]:
             number = self.github.find(row["repo"], mark, row["asked"])
-            if number or row["tries"] >= MAX_TRIES:
+            if number:
                 return number
         named = self.name(row["room_id"], row["event_id"])
         if names(named, f"{row['title']}\n{row['body']}"):
@@ -302,46 +316,49 @@ class Issues:
         body = f"{plain_mentions(row['body'])}\n\n{mark}\n"
         return self.github.comment(row["repo"], body) if "#" in row["repo"] else self.github.open(row["repo"], plain_mentions(row["title"]), body)
 
-    def _know(self, number: int, done: concurrent.futures.Future[str]) -> None:
-        """Keep who wrote the message; the issue itself is begun after that."""
-        row = self.db.execute("SELECT * FROM issues WHERE id=?", (number,)).fetchone()
-        try:
-            person = done.result()
-        except Refused as error:
-            self._set(row, state="refused", why=str(error), told=0, next=0)
-        except Exception as error:
-            self.say(f"issue for {row['repo']} waits: {error if isinstance(error, GhError) else type(error).__name__}")
-            self._set(row, next=fr.now_ms() + 60_000)
-        else:
-            with self.db:
-                self.db.execute("INSERT OR REPLACE INTO issue_writers VALUES(?,?)", (number, person))
-
     def _finish(self, number: int, done: concurrent.futures.Future[int]) -> None:
         row = self.db.execute("SELECT * FROM issues WHERE id=?", (number,)).fetchone()
         try:
             opened = done.result()
         except Refused as error:
-            self._set(row, state="refused", why=str(error), told=0, next=0)
+            # Nothing was written, now or in an earlier try, which is looked for first. Better words begin anew.
+            self._set(row, state="refused", why=str(error), tries=0, told=0, next=0)
+        except ChatDown as error:
+            # The name of the member could not be looked up, so this was no try either.
+            self.say(f"issue for {row['repo']} waits: {error}")
+            self._set(row, state="new", tries=row["tries"] - 1, next=fr.now_ms() + MINUTE)
+        except Limited as limit:
+            # Nothing was written, so this was no try. It waits as long as it takes.
+            self._close(limit.wait)
+            self._set(row, state="late", why=FULL, tries=row["tries"] - 1, next=self.closed_until, tell=max(fr.now_ms(), row["asked"] + QUIET))
         except Exception as error:  # Whatever happened there, the listener goes on and looks again later.
             self.say(f"issue for {row['repo']} not opened: {error if isinstance(error, GhError) else type(error).__name__}")
             late = {"state": "late", "why": "GitHub cannot be asked now; it is tried again every hour", "told": row["told"] if row["tries"] > MAX_TRIES else 0}
+            if row["tries"] == MAX_TRIES:
+                self.store.tell_coordinator(f"issue-{row['id']}", f"An issue or a comment for {row['repo']} could not be written {MAX_TRIES} times. It is tried again every hour.")
             self._set(row, next=fr.now_ms() + min(HOUR, 10_000 * 3 ** min(row["tries"], 9)), **(late if row["tries"] >= MAX_TRIES else {}))
         else:
-            if opened:
-                self._set(row, state="opened", number=opened, opened=fr.now_ms(), why="", told=0, next=0)
-                self.say(f"commented on {row['repo']}" if "#" in row["repo"] else f"opened {row['repo']}#{opened}")
-                self._count()
-            else:
-                self._set(row, state="failed", why="GitHub did not take it", told=0, next=0)
+            self._taken()
+            self._set(row, state="opened", number=opened, opened=fr.now_ms(), why="", told=0, tell=0, next=0)
+            self.say(f"commented on {row['repo']}" if "#" in row["repo"] else f"opened {row['repo']}#{opened}")
 
-    def _count(self) -> None:
-        """Tell the coordinator once a day when most of the day's room is used."""
+    def _close(self, wait: int) -> None:
+        """Ask nothing of GitHub for the time it named, or for a minute that doubles with every refusal in a row."""
         now = fr.now_ms()
-        used = self.db.execute("SELECT count(*) FROM issues WHERE opened>?", (now - DAY,)).fetchone()[0]
-        if used >= TELL_AT and now - int(self.store.setting("issues_told") or 0) >= DAY:
-            self.store.set(issues_told=str(now))
-            self.store.tell_coordinator("issues", f"{used} of {PER_DAY} issues and comments for members were written on GitHub in the last 24 hours. "
-                                                  "Beyond that they wait until there is room.")
+        if not self.closed_times:
+            self.store.tell_coordinator("github-limit", "GitHub takes no more issues and comments just now. They wait and are written by themselves.")
+        until = now + (wait * 1000 if wait else min(HOUR, MINUTE * 2 ** min(self.closed_times, 6)))
+        self._remember(max(until, self.closed_until), self.closed_times + 1)
+        self.say(f"GitHub takes nothing more for {(self.closed_until - now) // 1000} s")
+
+    def _taken(self) -> None:
+        """GitHub took something, so the next refusal is a first one again. Something else may have been refused while this was on its way."""
+        if self.closed_times and fr.now_ms() >= self.closed_until:
+            self._remember(0, 0)
+
+    def _remember(self, until: int, times: int) -> None:
+        self.closed_until, self.closed_times = until, times
+        self.store.set(github_closed_until=str(until), github_closed_times=str(times))
 
     def _refusal(self, row: sqlite3.Row) -> str:
         text = f"{row['title']}\n{row['body']}"
@@ -356,47 +373,14 @@ class Issues:
             return f"the text holds {found}"
         if self.excluded and any(self.excluded.search(read) for read in fr.readings(text)):
             return "the text names a project that is kept apart"
-        if not row["tries"] and row["state"] == "new" and self.db.execute(
-                "SELECT count(*) FROM issues WHERE state='late' AND tries=0").fetchone()[0] >= PER_DAY:
-            return "too many issues are waiting; send it again tomorrow"
+        if not row["tries"] and self.db.execute("SELECT count(*) FROM issues WHERE event_id=? AND (state='opened' OR id<? AND state<>'refused')",
+                                                (row["event_id"], row["id"])).fetchone()[0] >= LOOP:
+            if self.store.setting("issue_loop") != row["event_id"]:
+                self.store.set(issue_loop=row["event_id"])
+                self.store.tell_coordinator("issue-loop", f"The chat bot asked for more than {LOOP} issues and comments for one message. "
+                                                          "The rest is stopped.")
+            return f"more than {LOOP} requests for one message"
         return ""
-
-    def _room_at(self, row: sqlite3.Row, person: str) -> tuple[int, str]:
-        """When the next issue may be opened for this member and which limit holds it, or 0 for now."""
-        if row["tries"]:
-            return 0, ""
-        now, found = fr.now_ms(), (0, "")
-        for kind, span, limit, whose in (("hour", HOUR, PER_HOUR, ""), ("day", DAY, PER_DAY, ""),
-                                         ("member-hour", HOUR, MEMBER_HOUR, person), ("member-day", DAY, MEMBER_DAY, person)):
-            if kind.startswith("member") and not whose:
-                continue
-            last = self.db.execute("SELECT opened FROM issues i LEFT JOIN issue_writers w ON w.issue=i.id WHERE opened>? AND (?='' OR w.person=?) "
-                                   "ORDER BY opened DESC LIMIT 1 OFFSET ?", (now - span, whose, whose, limit - 1)).fetchone()
-            if last:
-                found = max(found, (last[0] + span, kind))
-        return found
-
-    def _news(self, who: str, person: str, kind: str) -> bool:
-        """Whether the member or the coordinator has not heard of this limit within its hour or day. Room comes back piece by
-        piece, so the end of a limit is no measure."""
-        last = self.db.execute("SELECT told FROM issue_limits WHERE who=? AND person=? AND kind=?", (who, person, kind)).fetchone()
-        return last is None or fr.now_ms() - last[0] >= (HOUR if kind.endswith("hour") else DAY)
-
-    def _heard(self, who: str, person: str, kind: str) -> None:
-        with self.db:
-            self.db.execute("INSERT OR REPLACE INTO issue_limits VALUES(?,?,?,?)", (who, person, kind, fr.now_ms()))
-
-    def _limited(self, person: str, kind: str, until: int) -> None:
-        """Tell the coordinator of a limit, without the member's account."""
-        whose = person if kind.startswith("member") else ""
-        if self._news("coordinator", whose, kind):
-            limit = {"hour": f"{PER_HOUR} an hour", "day": f"{PER_DAY} a day", "member-hour": f"{MEMBER_HOUR} an hour for one member",
-                     "member-day": f"{MEMBER_DAY} a day for one member"}[kind]
-            at = datetime.datetime.fromtimestamp(until / 1000).strftime("%m-%d %H:%M")
-            self.store.tell_coordinator(f"limit-{kind}", f"The limit of {limit} for issues and comments on GitHub is reached. Further ones wait "
-                                                         f"and are written by themselves from {at} on.")
-            # Afterwards, so that a stop in between repeats the line and does not lose it.
-            self._heard("coordinator", whose, kind)
 
     def _set(self, row: sqlite3.Row, **values: Any) -> None:
         with self.db:
@@ -421,13 +405,11 @@ class Issues:
                 "number": row["number"], "url": f"https://github.com/{repo}/issues/{row['number']}"}
         if row["why"]:
             content["why"] = row["why"]
-        kind = ""
-        if row["state"] == "late" and not row["tries"]:
-            person = self.db.execute("SELECT person FROM issue_writers WHERE issue=?", (row["id"],)).fetchone()
-            who = person[0] if person else ""
-            until, kind = self._room_at(row, who)
-            # `first` marks the one answer in which the member reads of the limit.
-            content |= {"waits": True, "until": until or fr.now_ms(), "limit": kind, "first": bool(kind) and self._news("member", who, kind)}
+        waits = row["state"] == "late" and row["why"] == FULL
+        if waits:
+            # `first` marks the one answer in an hour in which the room reads that GitHub takes nothing.
+            content |= {"waits": True, "until": max(self.closed_until, fr.now_ms()), "limit": "github",
+                        "first": fr.now_ms() - int(self.store.setting(f"github_said {row['room_id']}") or 0) >= HOUR}
         path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(row['room_id'], safe='')}/send/{fr.ISSUE_STATE_TYPE}/{uuid.uuid4().hex}"
         try:
             status, _ = self.client.request("PUT", path, data=json.dumps(content).encode(), content_type="application/json", timeout=3.0)
@@ -440,5 +422,5 @@ class Issues:
             self._set(row, tell=fr.now_ms() + 60_000)
             return
         self._set(row, told=1)
-        if kind and content["first"]:
-            self._heard("member", who, kind)
+        if waits and content["first"]:
+            self.store.set(**{f"github_said {row['room_id']}": str(fr.now_ms())})
