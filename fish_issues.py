@@ -170,6 +170,9 @@ class Issues:
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
         self.job: tuple[int, concurrent.futures.Future[int]] | None = None
         make_tables(self.db)
+        with self.db:
+            # The limits may be others than when these were told to wait, so their time is worked out again.
+            self.db.execute("UPDATE issues SET next=0 WHERE state='late' AND tries=0")
 
     def hear(self, room_id: str, event: Mapping[str, Any]) -> None:
         content, sent = event.get("content"), event.get("origin_server_ts")

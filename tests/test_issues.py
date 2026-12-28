@@ -363,6 +363,19 @@ class Opening(Base):
                 self.ask(f"$m{n}")
         self.assertEqual([answer["state"] for answer in self.answers()], ["opened", "failed", "failed", "refused"])
 
+    def test_a_higher_limit_lets_the_waiting_go_after_a_restart(self):
+        with mock.patch.object(fi, "PER_DAY", 1):
+            self.ask("$m0")
+            self.ask("$m1")
+            self.assertEqual(len(self.github.made), 1)
+        self.work()
+        self.assertEqual(len(self.github.made), 1)
+        old = self.issues
+        self.issues = fi.Issues(self.store, old.settings, self.client, bot_id=BOT, github=self.github, name=old.name, pool=old.pool,
+                                say=lambda line: None)
+        self.work()
+        self.assertEqual(len(self.github.made), 2)
+
     def test_the_coordinator_hears_once_a_day_that_room_runs_out(self):
         told = lambda: [row for row in self.store.inbox(everything=True) if row["notice"]]
         start = fr.now_ms()
