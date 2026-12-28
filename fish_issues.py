@@ -12,6 +12,7 @@ import concurrent.futures
 import dataclasses
 import datetime
 import hashlib
+import itertools
 import json
 import re
 import sqlite3
@@ -59,6 +60,10 @@ class GhError(Exception):
     """GitHub gave no clear answer; it is asked again later."""
 
 
+class ChatDown(GhError):
+    """The chat server gave no answer, so nothing was sent to GitHub."""
+
+
 class Limited(GhError):
     """GitHub takes no more for now and has written nothing. `wait` is its own time in seconds, or 0 when it names none."""
 
@@ -86,36 +91,32 @@ class GitHub:
     def __init__(self, run: Callable[..., Any] = subprocess.run) -> None:
         self._run = run
 
-    def _ask(self, *args: str, text: str | None = None) -> subprocess.CompletedProcess[str]:
+    def _api(self, path: str, content: Mapping[str, str] | None = None) -> Any:
+        """Read something, or write `content`. The headers are read as well, since a refusal names its end there."""
         try:
             # From this folder, since the account in use can depend on the folder.
-            return self._run(["gh", *args], input=text if text is not None else "", capture_output=True, text=True, timeout=30,
-                             cwd=Path(__file__).resolve().parent)
+            done = self._run(["gh", "api", "--include", path, *(["--method", "POST", "--input", "-"] if content else [])],
+                             input=json.dumps(content) if content else "", capture_output=True, text=True, timeout=30, cwd=Path(__file__).resolve().parent)
         except (OSError, subprocess.SubprocessError) as error:
             raise GhError(type(error).__name__) from None
-
-    def _call(self, *args: str) -> str:
-        done = self._ask(*args)
-        if done.returncode:
-            if _LIMIT_RE.search(done.stderr or ""):
-                raise Limited
-            raise GhError((done.stderr or "failed").strip()[-200:])
-        return done.stdout
-
-    def _post(self, path: str, content: Mapping[str, str], key: str) -> int:
-        """Write something and give its number. The headers are read as well, since a refusal names its end there."""
-        done = self._ask("api", "--include", "--method", "POST", path, "--input", "-", text=json.dumps(content))
         head, _, body = (done.stdout or "").replace("\r\n", "\n").partition("\n\n")
         if done.returncode:
             said = dict(re.findall(r"(?m)^([\w-]+):[ \t]*(\d+)[ \t]*$", head.lower()))
-            if re.match(r"HTTP/\S+ (?:403|429)\b", head) and ("retry-after" in said or said.get("x-ratelimit-remaining") == "0" or _LIMIT_RE.search(body)):
-                until = int(said["x-ratelimit-reset"]) - fr.now_ms() // 1000 if said.get("x-ratelimit-remaining") == "0" and "x-ratelimit-reset" in said else 0
+            used_up = said.get("x-ratelimit-remaining") == "0"
+            if (re.match(r"HTTP/\S+ (?:403|429)\b", head) and ("retry-after" in said or used_up or _LIMIT_RE.search(body))
+                    or _LIMIT_RE.search(done.stderr or "")):
+                until = int(said.get("x-ratelimit-reset", 0)) - fr.now_ms() // 1000 if used_up else 0
                 raise Limited(int(said.get("retry-after") or max(until, 0)))
-            if _LIMIT_RE.search(done.stderr or ""):
-                raise Limited
             raise GhError((done.stderr or "failed").strip()[-200:])
         try:
-            return int(json.loads(body)[key])
+            return json.loads(body)
+        except ValueError:
+            raise GhError("unreadable answer") from None
+
+    def _post(self, path: str, content: Mapping[str, str], key: str) -> int:
+        """Write something and give its number."""
+        try:
+            return int(self._api(path, content)[key])
         except (ValueError, TypeError, KeyError):
             raise GhError("unreadable answer") from None
 
@@ -125,8 +126,11 @@ class GitHub:
         repo, _, on = repo.partition("#")
         path, key = (f"issues/{on}/comments?", "id") if on else ("issues?state=all&", "number")
         try:
-            pages = json.loads(self._call("api", "--paginate", "--slurp", f"repos/{repo}/{path}since={day}&per_page=100"))
-            return next((int(item[key]) for page in pages for item in page if mark in (item.get("body") or "")), 0)
+            for page in itertools.count(1):
+                items = self._api(f"repos/{repo}/{path}since={day}&per_page=100&page={page}")
+                number = next((int(item[key]) for item in items if mark in (item.get("body") or "")), 0)
+                if number or len(items) < 100:
+                    return number
         except (ValueError, TypeError, KeyError, AttributeError):
             raise GhError("unreadable answer") from None
 
@@ -134,13 +138,11 @@ class GitHub:
         """Write a comment on an issue and give its ID."""
         repo, _, on = place.partition("#")
         try:
-            issue = json.loads(self._call("api", f"repos/{repo}/issues/{on}"))
+            issue = self._api(f"repos/{repo}/issues/{on}")
         except GhError as error:
             if "HTTP 404" in str(error) or "HTTP 410" in str(error):
                 raise Refused(f"there is no issue {place}") from None
             raise
-        except ValueError:
-            raise GhError("unreadable answer") from None
         if not isinstance(issue, dict) or "pull_request" in issue or issue.get("locked") or issue.get("state") == "closed":
             raise Refused(f"{place} is closed, locked or a pull request")
         # GitHub answers for an issue that was moved with the one in its new repository, which may not be on the list.
@@ -180,11 +182,11 @@ def ask_server(client: Any, path: str) -> dict[str, Any] | None:
         status, raw = client.request("GET", path, timeout=10.0)
         found = json.loads(raw) if status < 400 else {}
     except Exception as error:  # http.client raises its own family
-        raise GhError(f"chat server: {type(error).__name__}") from None
+        raise ChatDown(f"chat server: {type(error).__name__}") from None
     if status in (403, 404):
         return None
     if status >= 400 or not isinstance(found, dict):
-        raise GhError(f"chat server: HTTP {status}")
+        raise ChatDown(f"chat server: HTTP {status}")
     return found
 
 
@@ -232,12 +234,10 @@ class Issues:
         # GitHub can take half a minute, and the listener must hear replies and votes meanwhile.
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
         self.job: tuple[int, concurrent.futures.Future[Any]] | None = None
-        self.closed_until, self.closed_times = 0, 0  # GitHub takes nothing before this, and how often in a row it said so
+        # GitHub takes nothing before this, and how often in a row it said so. Both outlast a restart.
+        self.closed_until, self.closed_times = (int(store.setting(name) or 0) for name in ("github_closed_until", "github_closed_times"))
         self.mentioned: dict[str, int] = {}  # when a room was last told that something waits
         make_tables(self.db)
-        with self.db:
-            # What waited for GitHub is tried at once, since it may have opened meanwhile.
-            self.db.execute("UPDATE issues SET next=0 WHERE state='late' AND tries=0")
 
     def hear(self, room_id: str, event: Mapping[str, Any]) -> None:
         content, sent = event.get("content"), event.get("origin_server_ts")
@@ -274,8 +274,8 @@ class Issues:
         elif not self.job:
             # What waited goes first, in the order of asking.
             row = self.db.execute("SELECT * FROM issues WHERE state IN ('new','opening','late') AND next<=? "
-                                  "ORDER BY NOT (state='late' AND tries=0), CASE tries WHEN 0 THEN 0 ELSE next END, id LIMIT 1",
-                                  (fr.now_ms(),)).fetchone()
+                                  "ORDER BY NOT (state='late' AND why=?), CASE WHEN tries=0 OR why=? THEN 0 ELSE next END, id LIMIT 1",
+                                  (fr.now_ms(), FULL, FULL)).fetchone()
             if row:
                 self._begin(row)
         row = self.db.execute("SELECT * FROM issues WHERE told=0 AND state IN ('opened','refused','failed','late') AND tell<=? ORDER BY tell, id LIMIT 1",
@@ -294,7 +294,7 @@ class Issues:
             self._set(row, state="refused", why=why, told=0, next=0)
             return
         twin = None if row["tries"] else self.db.execute(
-            "SELECT * FROM issues WHERE repo=? AND title=? AND body=? AND id<>? AND (state='opened' OR id<? AND state IN ('new','opening','late')) "
+            "SELECT * FROM issues WHERE repo=? AND (title=? OR repo LIKE '%#%') AND body=? AND id<>? AND (state='opened' OR id<? AND state IN ('new','opening','late')) "
             "ORDER BY state<>'opened', id LIMIT 1", (row["repo"], row["title"], row["body"], row["id"], row["id"])).fetchone()
         if twin:
             # The same text in the same place is written once, and the second request gets the number of the first.
@@ -302,7 +302,7 @@ class Issues:
                               if twin["state"] == "opened" else {"next": max(twin["next"], fr.now_ms() + 10_000)}))
             return
         # Written down before anything is sent: after a stop in the middle, the mark shows whether the issue exists.
-        self._set(row, state="opening", tries=row["tries"] + 1)
+        self._set(row, state="opening", why="", tries=row["tries"] + 1)
         self.job = row["id"], self.pool.submit(self._work, dict(row), f"<!-- from-chat {row['mark']} -->")
 
     def _work(self, row: Mapping[str, Any], mark: str) -> int:
@@ -323,6 +323,10 @@ class Issues:
             opened = done.result()
         except Refused as error:
             self._set(row, state="refused", why=str(error), told=0, next=0)
+        except ChatDown as error:
+            # The name of the member could not be looked up, so this was no try either.
+            self.say(f"issue for {row['repo']} waits: {error}")
+            self._set(row, state="new", tries=row["tries"] - 1, next=fr.now_ms() + MINUTE)
         except Limited as limit:
             # Nothing was written, so this was no try. It waits as long as it takes.
             self._close(limit.wait)
@@ -332,7 +336,8 @@ class Issues:
             late = {"state": "late", "why": "GitHub cannot be asked now; it is tried again every hour", "told": row["told"] if row["tries"] > MAX_TRIES else 0}
             self._set(row, next=fr.now_ms() + min(HOUR, 10_000 * 3 ** min(row["tries"], 9)), **(late if row["tries"] >= MAX_TRIES else {}))
         else:
-            self.closed_times = 0
+            if self.closed_times:
+                self._remember(0, 0)
             if opened:
                 self._set(row, state="opened", number=opened, opened=fr.now_ms(), why="", told=0, tell=0, next=0)
                 self.say(f"commented on {row['repo']}" if "#" in row["repo"] else f"opened {row['repo']}#{opened}")
@@ -344,9 +349,12 @@ class Issues:
         now = fr.now_ms()
         if not self.closed_times:
             self.store.tell_coordinator("github-limit", "GitHub takes no more issues and comments just now. They wait and are written by themselves.")
-        self.closed_until = now + (max(wait, 1) * 1000 if wait else min(HOUR, MINUTE * 2 ** min(self.closed_times, 6)))
-        self.closed_times += 1
+        self._remember(now + (wait * 1000 if wait else min(HOUR, MINUTE * 2 ** min(self.closed_times, 6))), self.closed_times + 1)
         self.say(f"GitHub takes nothing more for {(self.closed_until - now) // 1000} s")
+
+    def _remember(self, until: int, times: int) -> None:
+        self.closed_until, self.closed_times = until, times
+        self.store.set(github_closed_until=str(until), github_closed_times=str(times))
 
     def _refusal(self, row: sqlite3.Row) -> str:
         text = f"{row['title']}\n{row['body']}"

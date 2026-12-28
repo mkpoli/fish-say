@@ -48,14 +48,15 @@ class Commands(unittest.TestCase):
         def run(args, **more):
             self.calls.append((args[1:], more["input"]))
             code, out = answers.pop(0)
-            return subprocess.CompletedProcess(args, code, out if not code else "", out if code else "")
+            return subprocess.CompletedProcess(args, code, f"HTTP/2.0 200 OK\r\nX: 1\r\n\r\n{out}" if not code else "", out if code else "")
         return fi.GitHub(run)
 
     def test_the_issue_is_looked_at_before_the_comment(self):
-        github = self.run_with((0, '{"number": 12, "html_url": "https://github.com/A/ids/issues/12"}'), (0, 'HTTP/2.0 201 Created\r\n\r\n{"id": 77}'))
+        github = self.run_with((0, '{"number": 12, "html_url": "https://github.com/A/ids/issues/12"}'), (0, '{"id": 77}'))
         self.assertEqual(github.comment("a/ids#12", "text"), 77)
-        self.assertEqual(self.calls[0][0], ["api", "repos/a/ids/issues/12"])
+        self.assertEqual(self.calls[0][0], ["api", "--include", "repos/a/ids/issues/12"])
         self.assertIn("repos/a/ids/issues/12/comments", self.calls[1][0])
+        self.assertIn("POST", self.calls[1][0])
         self.assertEqual(json.loads(self.calls[1][1]), {"body": "text"})
 
     def test_a_missing_or_locked_issue_and_a_pull_request_are_refused(self):
@@ -67,9 +68,11 @@ class Commands(unittest.TestCase):
             self.run_with((1, "HTTP 502")).comment("a/ids#12", "text")
 
     def test_a_comment_is_found_by_its_mark(self):
-        github = self.run_with((0, '[[{"id": 5, "body": "x"}, {"id": 6, "body": "x MARK"}]]'))
+        github = self.run_with((0, json.dumps([{"id": n, "body": None} for n in range(100)])), (0, '[{"id": 5, "body": "x"}, {"id": 6, "body": "x MARK"}]'))
         self.assertEqual(github.find("a/ids#12", "MARK", 1_798_000_000_000), 6)
         self.assertIn("repos/a/ids/issues/12/comments?since=", self.calls[0][0][-1])
+        self.assertTrue(self.calls[1][0][-1].endswith("&page=2"))
+        self.assertEqual(self.run_with((0, "[]")).find("a/ids", "MARK", 0), 0)
 
 
 class AtOnce:
@@ -314,7 +317,7 @@ class Opening(Base):
         self.ask("$n")
         self.assertEqual(self.github.made, [])
         self.client.request = plain
-        self.assertEqual(self.store.db.execute("SELECT state FROM issues WHERE event_id='$n'").fetchone()[0], "opening")
+        self.assertEqual(self.store.db.execute("SELECT state FROM issues WHERE event_id='$n'").fetchone()[0], "new")
 
     def test_a_closed_room_does_not_keep_the_other_answers(self):
         plain = self.client.request
@@ -395,6 +398,44 @@ class Opening(Base):
             self.work()
         self.assertEqual(len(self.github.made), 2)
 
+    def test_a_restart_keeps_the_time_github_named(self):
+        self.start, self.github.closed = fr.now_ms(), 3600
+        self.ask()
+        self.github.closed, old = None, self.issues
+        self.issues = fi.Issues(self.store, old.settings, self.client, bot_id=BOT, github=self.github, name=old.name, pool=old.pool, say=lambda _: None)
+        for minutes, made in ((1, 0), (59, 0), (61, 1)):
+            with self.at(minutes):
+                self.work()
+            self.assertEqual(len(self.github.made), made, minutes)
+        self.assertEqual(self.store.setting("github_closed_until"), "0")
+
+    def test_who_failed_before_the_refusal_still_goes_first(self):
+        self.start, self.github.fail = fr.now_ms(), 1
+        self.ask("$m0", title="wish 0")
+        self.soon()
+        self.github.closed = 120
+        self.work()
+        self.ask("$m1", title="wish 1")
+        with self.at(1):
+            self.ask("$m2", title="wish 2")
+        self.github.closed = None
+        with self.at(15):
+            for _ in range(3):
+                self.work()
+        self.assertEqual([title for _, title, _ in self.github.made], ["wish 0", "wish 1", "wish 2"])
+
+    def test_a_silent_chat_server_uses_up_no_try(self):
+        self.start, self.issues.name = fr.now_ms(), mock.Mock(side_effect=fi.ChatDown("chat server: HTTP 503"))
+        self.ask()
+        for minutes in range(1, 60):
+            with self.at(minutes):
+                self.work()
+        self.assertEqual((self.github.made, self.answers()), ([], []))
+        self.issues.name = lambda room, event: "allen"
+        with self.at(62):
+            self.work()
+        self.assertEqual(self.answers()[-1]["state"], "opened")
+
     def test_the_coordinator_hears_of_it_once(self):
         self.start, self.github.closed = fr.now_ms(), 0
         self.ask(title="secret words")
@@ -411,6 +452,14 @@ class Opening(Base):
         self.ask("$m2", repo="a/site")
         self.assertEqual([repo for repo, _, _ in self.github.made], ["a/ids", "a/site"])
         self.assertEqual([(answer["event_id"], answer["number"]) for answer in self.answers()], [("$m0", 1), ("$m1", 1), ("$m2", 2)])
+
+    def test_the_title_of_a_comment_does_not_count(self):
+        self.ask("$m0", repo="a/ids#1", title="Comment")
+        self.ask("$m1", repo="a/ids#1", title="Comment on #1")
+        self.assertEqual(len(self.github.made), 1)
+        self.ask("$m2", title="one")
+        self.ask("$m3", title="two")
+        self.assertEqual(len(self.github.made), 3)
 
     def test_the_same_text_waits_for_the_first(self):
         self.start, self.github.closed = fr.now_ms(), 60
@@ -471,7 +520,7 @@ class Command(unittest.TestCase):
     def test_the_text_is_no_argument(self):
         self.assertEqual(self.answers(0, 'HTTP/2.0 201 Created\r\nX: 1\r\n\r\n{"number": 12}').open("a/ids", "--web", "body"), 12)
         self.assertEqual(json.loads(self.ran[0][1]), {"title": "--web", "body": "body"})
-        self.assertEqual(self.ran[0][0], ["gh", "api", "--include", "--method", "POST", "repos/a/ids/issues", "--input", "-"])
+        self.assertEqual(self.ran[0][0], ["gh", "api", "--include", "repos/a/ids/issues", "--method", "POST", "--input", "-"])
 
     def test_a_refusal_names_its_end(self):
         reset = fr.now_ms() // 1000 + 900
@@ -481,6 +530,9 @@ class Command(unittest.TestCase):
             with self.subTest(head), self.assertRaises(fi.Limited) as caught:
                 self.answers(1, f"{head}\r\n\r\n{body}", "gh: HTTP 403").open("a/ids", "t", "b")
             self.assertAlmostEqual(caught.exception.wait, wait, delta=2)
+        with self.assertRaises(fi.Limited) as caught:
+            self.answers(1, "HTTP/2.0 429 Too Many Requests\r\nRetry-After: 3600\r\n\r\n{}", "gh: HTTP 429").comment("a/ids#1", "b")
+        self.assertEqual(caught.exception.wait, 3600)
         with self.assertRaises(fi.Limited):
             self.answers(1, "", "gh: API rate limit exceeded (HTTP 403)").find("a/ids", "x", 0)
 
