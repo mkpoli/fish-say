@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import concurrent.futures
 import fnmatch
+import hashlib
 import json
 import re
 import sqlite3
 import urllib.parse
-import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import fish_issues as fi
@@ -41,6 +41,10 @@ def foot(item: Mapping[str, Any]) -> str:
     return found[1]
 
 
+def print_of(text: str) -> str:
+    return hashlib.sha256("\n".join(line.rstrip() for line in text.strip().splitlines()).encode(errors="replace")).hexdigest()
+
+
 def _cleaned(text: str) -> str:
     return "\n".join(fr.clean_text(line, fi.MAX_BODY) if line.strip() else "" for line in fi._COMMENT_RE.sub("", text[:fi.MAX_BODY + 1]).splitlines())
 
@@ -67,6 +71,18 @@ class GitHub(fi.GitHub):
             raise fi.GhError("unreadable answer")
         return found
 
+    def _untouched(self, item: Mapping[str, Any], ours: Callable[[str], bool]) -> None:
+        """Refused when somebody changed the bot's text by hand. Our own changes are known by what they wrote."""
+        if ours(print_of(str(item.get("body") or ""))):
+            return
+        found = self._api("graphql", {"query": "query($id:ID!){node(id:$id){... on Comment{lastEditedAt}}}", "variables": {"id": item.get("node_id")}})
+        try:
+            edited = found["data"]["node"]["lastEditedAt"]
+        except (KeyError, TypeError):
+            raise fi.GhError("unreadable answer") from None
+        if edited:
+            raise fi.Refused("changed by hand since; write a comment")
+
     def labels(self, repo: str) -> list[str]:
         found: list[str] = []
         for page in range(1, 21):
@@ -78,8 +94,8 @@ class GitHub(fi.GitHub):
                 break
         return found
 
-    def change(self, place: str, act: str, wanted: Mapping[str, Any]) -> str:
-        """Do it and give the link."""
+    def change(self, place: str, act: str, wanted: Mapping[str, Any], ours: Callable[[str], bool]) -> tuple[str, str]:
+        """Do it and give the link, with the print of the text that stands there now, if it was written."""
         repo, _, on = place.partition("#")
         path = f"repos/{repo}/issues/{on}"
         issue = self._read(path, f"there is no issue {place}")
@@ -95,11 +111,13 @@ class GitHub(fi.GitHub):
             if str(comment.get("issue_url") or "").casefold() != f"https://api.github.com/{path}".casefold():
                 raise fi.Refused(gone)
             body = f"{fi.plain_mentions(wanted['body'])}\n\n{foot(comment)}"
+            self._untouched(comment, ours)
             self._write("PATCH", f"repos/{repo}/issues/comments/{wanted['comment']}", {"body": body})
-            return f"{link}#issuecomment-{wanted['comment']}"
+            return f"{link}#issuecomment-{wanted['comment']}", print_of(body)
         if pull:
             raise fi.Refused(f"{place} is a pull request")
         new: dict[str, Any] = {}
+        add, remove = [], []
         if act == "close":
             new = {"state": "closed", "state_reason": wanted.get("reason") or "completed"}
         elif act == "reopen":
@@ -110,20 +128,32 @@ class GitHub(fi.GitHub):
                 if "title" in wanted:
                     new["title"] = fi.plain_mentions(wanted["title"])
                 if "body" in wanted:
+                    self._untouched(issue, ours)
                     new["body"] = f"{fi.plain_mentions(wanted['body'])}\n\n{under}"
             if wanted.get("add_labels") or wanted.get("remove_labels"):
-                new["labels"] = self._labelled(repo, issue, wanted.get("add_labels") or [], wanted.get("remove_labels") or [])
-        self._write("PATCH", path, new)
-        return link
+                add, remove = self._known(repo, wanted.get("add_labels") or [], wanted.get("remove_labels") or [])
+        if new:
+            self._write("PATCH", path, new)
+        # One by one, since a whole list would undo what somebody changes in the same moment.
+        if add:
+            self._write("POST", f"{path}/labels", {"labels": add})
+        has = {str(label.get("name") if isinstance(label, dict) else label) for label in issue.get("labels") or []}
+        for name in remove:
+            if name in has:
+                try:
+                    self._api(f"{path}/labels/{urllib.parse.quote(name, safe='')}", {}, "DELETE")
+                except fi.GhError as error:
+                    if "HTTP 404" not in str(error):  # Somebody else took it off.
+                        raise
+        return link, print_of(new["body"]) if "body" in new else ""
 
-    def _labelled(self, repo: str, issue: Mapping[str, Any], add: list[str], remove: list[str]) -> list[str]:
+    def _known(self, repo: str, add: list[str], remove: list[str]) -> tuple[list[str], list[str]]:
+        """The labels as the repository writes them."""
         known = {name.casefold(): name for name in self.labels(repo)}
         unknown = [name for name in (*add, *remove) if name.casefold() not in known]
         if unknown:
             raise fi.Refused(f"{repo} has no label {', '.join(unknown)}")
-        has = {str(label.get("name") if isinstance(label, dict) else label) for label in issue.get("labels") or []}
-        out = {name.casefold() for name in remove}
-        return sorted({name for name in has if name.casefold() not in out} | {known[name.casefold()] for name in add})
+        return [known[name.casefold()] for name in add], [known[name.casefold()] for name in remove]
 
 
 class Changes:
@@ -133,13 +163,14 @@ class Changes:
         self.issues, self.store, self.db, self.client, self.say = issues, issues.store, issues.db, issues.client, issues.say
         self.github = github or GitHub()
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
-        self.job: tuple[int, concurrent.futures.Future[str]] | None = None
+        self.job: tuple[int, concurrent.futures.Future[tuple[str, str]]] | None = None
         fr.make_tables(self.db, """
             CREATE TABLE IF NOT EXISTS issue_changes(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL UNIQUE, event_id TEXT NOT NULL, room_id TEXT NOT NULL,
-                place TEXT NOT NULL, act TEXT NOT NULL, wanted TEXT NOT NULL, asked INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'new',
+                place TEXT NOT NULL, act TEXT NOT NULL, wanted TEXT NOT NULL, asked INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'new', times INTEGER NOT NULL DEFAULT 1,
                 url TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '', tries INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0,
                 waits INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 1, tell INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS issue_texts(print TEXT PRIMARY KEY, at INTEGER NOT NULL);
         """)
 
     @property
@@ -148,7 +179,7 @@ class Changes:
 
     def hear(self, room_id: str, event: Mapping[str, Any]) -> None:
         content, sent = event.get("content"), event.get("origin_server_ts")
-        if event.get("sender") != self.issues.bot_id or not isinstance(content, dict) or not isinstance(sent, int) or fr.now_ms() - sent > fi.MAX_AGE:
+        if event.get("sender") != self.issues.bot_id or not isinstance(content, dict) or not isinstance(sent, int):
             return
         event_id, change_id, place, act = (content.get(key) for key in ("event_id", "change_id", "place", "act"))
         if (not all(isinstance(value, str) for value in (event_id, change_id, place, act)) or not fr.EVENT_ID_RE.fullmatch(event_id)
@@ -161,8 +192,8 @@ class Changes:
         with self.db:
             # One that was asked for already only has its answer repeated.
             self.db.execute("INSERT INTO issue_changes(change_id,event_id,room_id,place,act,wanted,asked,state,why,told) VALUES(?,?,?,?,?,?,?,?,?,?) "
-                            "ON CONFLICT(change_id) DO UPDATE SET told=CASE WHEN state='new' AND waits=0 THEN 1 ELSE 0 END, tell=0",
-                            (change_id, event_id, room_id, place[:200], act[:20], "{}" if why else json.dumps(wanted, ensure_ascii=False), fr.now_ms(),
+                            "ON CONFLICT(change_id) DO UPDATE SET times=times+1, told=CASE WHEN state='new' AND waits=0 THEN 1 ELSE 0 END, tell=0",
+                            (change_id, event_id, room_id, place[:200], act[:20], "{}" if why else json.dumps(wanted, ensure_ascii=False), min(sent, fr.now_ms()),
                              "refused" if why else "new", why, 0 if why else 1))
 
     def _refusal(self, event_id: str, place: str, act: str, wanted: Mapping[str, Any]) -> str:
@@ -209,25 +240,29 @@ class Changes:
             (number, done), self.job = self.job, None
             self._finish(self.db.execute("SELECT * FROM issue_changes WHERE id=?", (number,)).fetchone(), done)
         if not self.job and now >= self.issues.closed_until:
-            # In the order of asking; a later change of the same issue waits for the one before it.
+            # In the order of asking, also between rooms; a later change of the same issue waits for the one before it.
             row = self.db.execute("SELECT * FROM issue_changes AS one WHERE state='new' AND next<=? AND NOT EXISTS("
-                                  "SELECT 1 FROM issue_changes WHERE state='new' AND place=one.place COLLATE NOCASE AND id<one.id) ORDER BY id LIMIT 1", (now,)).fetchone()
+                                  "SELECT 1 FROM issue_changes WHERE state='new' AND place=one.place COLLATE NOCASE AND (asked,id)<(one.asked,one.id)) ORDER BY asked, id LIMIT 1", (now,)).fetchone()
             if row:
-                self.job = row["id"], self.pool.submit(self._work, dict(row))
+                if row["place"].partition("#")[0] not in self.issues.settings.repos:
+                    self._set(row, state="refused", why="this repository is not on the list", waits=0, told=0, tell=0)
+                else:
+                    prints = {found["print"] for found in self.db.execute("SELECT print FROM issue_texts")}
+                    self.job = row["id"], self.pool.submit(self._work, dict(row), prints)
         row = self.db.execute("SELECT * FROM issue_changes WHERE told=0 AND tell<=? ORDER BY tell, id LIMIT 1", (now,)).fetchone()
         if row:
             self._tell(row)
 
-    def _work(self, row: Mapping[str, Any]) -> str:
+    def _work(self, row: Mapping[str, Any], prints: set[str]) -> tuple[str, str]:
         """In the other thread: no access to the store. The message must stand in the room of the request."""
         wanted = json.loads(row["wanted"])
         if fi.names(self.issues.name(row["room_id"], row["event_id"]), f"{wanted.get('title', '')}\n{wanted.get('body', '')}"):
             raise fi.Refused("the text names the member; write 'a member'")
-        return self.github.change(row["place"], row["act"], wanted)
+        return self.github.change(row["place"], row["act"], wanted, prints.__contains__)
 
-    def _finish(self, row: sqlite3.Row, done: concurrent.futures.Future[str]) -> None:
+    def _finish(self, row: sqlite3.Row, done: concurrent.futures.Future[tuple[str, str]]) -> None:
         try:
-            url = done.result()
+            url, written = done.result()
         except fi.Refused as error:
             self._set(row, state="refused", why=str(error), waits=0, told=0, tell=0)
         except fi.Limited as limit:
@@ -242,6 +277,9 @@ class Changes:
         else:
             if self.issues.closed_times:
                 self.issues._remember(0, 0)
+            if written:
+                with self.db:
+                    self.db.execute("INSERT OR REPLACE INTO issue_texts VALUES(?,?)", (written, fr.now_ms()))
             self._set(row, state="done", url=url, why="", waits=0, told=0, tell=0)
             self.say(f"{row['act']} of {row['place']}")
 
@@ -257,7 +295,9 @@ class Changes:
     def _tell(self, row: sqlite3.Row) -> None:
         content = {"event_id": row["event_id"], "change_id": row["change_id"], "state": "failed" if row["state"] == "new" else row["state"], "at": fr.now_ms(),
                    **({"url": row["url"]} if row["url"] else {}), **({"why": row["why"]} if row["why"] else {}), **({"waits": True} if row["waits"] else {})}
-        path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(row['room_id'], safe='')}/send/{fr.CHANGE_STATE_TYPE}/{uuid.uuid4().hex}"
+        # The same answer sent again has the same number, so that the chat server keeps one.
+        number = f"{row['change_id']}-{content['state']}-{row['times']}"
+        path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(row['room_id'], safe='')}/send/{fr.CHANGE_STATE_TYPE}/{number}"
         try:
             status, _ = self.client.request("PUT", path, data=json.dumps(content).encode(), content_type="application/json", timeout=3.0)
             trouble = f"HTTP {status}" if status >= 400 else ""

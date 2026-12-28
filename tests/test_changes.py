@@ -30,7 +30,7 @@ class AtOnce:
 
 class FakeGitHub(fc.GitHub):
     def __init__(self):
-        self.writes, self.down = [], None
+        self.writes, self.down, self.edited = [], None, None
         self.items = {
             "repos/a/site/issues/5": self.issue(5, f"old text\n\n{FOOT}", labels=[{"name": "bug"}, {"name": "hold"}]),
             "repos/a/site/issues/6": self.issue(6, "a person's text"),
@@ -54,6 +54,8 @@ class FakeGitHub(fc.GitHub):
     def _api(self, path, content=None, method="POST"):
         if self.down:
             raise self.down
+        if path == "graphql":
+            return {"data": {"node": {"lastEditedAt": self.edited}}}
         if content is not None:
             self.writes.append((method, path, content))
             return {}
@@ -119,7 +121,8 @@ class Changing(Base):
     def test_labels_on_every_issue_and_only_known_ones(self):
         self.ask("edit", "a/site#5", add_labels=["data"], remove_labels=["BUG"])
         self.ask("edit", "a/site#6", add_labels=["Data"])
-        self.assertEqual([content for _, _, content in self.github.writes], [{"labels": ["Data", "hold"]}, {"labels": ["Data"]}])
+        self.assertEqual([content for _, _, content in self.github.writes], [{"labels": ["Data"]}, {}, {"labels": ["Data"]}])
+        self.assertEqual(self.github.writes[1][:2], ("DELETE", "repos/a/site/issues/5/labels/bug"))
         self.ask("edit", add_labels=["nonsense"])
         self.assertIn("nonsense", self.answers()[-1]["why"])
 
@@ -154,6 +157,40 @@ class Changing(Base):
             self.ask(act, **more)
             self.assertEqual(self.answers()[-1]["state"], "refused", (act, more))
         self.assertEqual(self.github.writes, [])
+
+    def test_what_somebody_corrected_by_hand_stays(self):
+        self.ask("edit", body="first change")
+        self.github.items["repos/a/site/issues/5"]["body"], self.github.edited = self.github.writes[0][2]["body"], "2026-12-29T00:00:00Z"
+        self.ask("edit", body="second change")
+        self.assertEqual(self.answers()[-1]["state"], "done")
+        self.github.items["repos/a/site/issues/5"]["body"] = f"corrected by a person\n\n{FOOT}"
+        self.ask("edit", body="third change")
+        self.ask("edit_comment", comment=50, body="other words")
+        self.assertEqual([a["why"] for a in self.answers()[-2:]], ["changed by hand since; write a comment"] * 2)
+        self.assertEqual(len(self.github.writes), 2)
+
+    def test_a_repository_that_was_taken_off_the_list(self):
+        self.ask("close", rounds=0)
+        self.issues.settings = fi.Settings(frozenset({"a/other"}))
+        self.rounds()
+        self.assertEqual((self.github.writes, self.answers()[-1]["state"]), ([], "refused"))
+
+    def test_the_order_of_asking_holds_between_rooms(self):
+        for act, age in (("reopen", 1_000), ("close", 9_000)):
+            self.number += 1
+            self.changes.hear(ROOM, {"sender": BOT, "origin_server_ts": fr.now_ms() - age, "content": {
+                "event_id": "$m", "change_id": f"{self.number:040x}", "place": "a/site#5", "act": act}})
+        self.rounds()
+        self.assertEqual([content["state"] for _, _, content in self.github.writes], ["closed", "open"])
+
+    def test_an_answer_that_is_sent_again_is_the_same_event(self):
+        self.client.fail, paths = True, []
+        real = self.client.request
+        self.client.request = lambda method, path, **more: (paths.append(path), real(method, path, **more))[1]
+        self.ask("close")
+        self.client.fail = False
+        self.soon()
+        self.assertEqual((len(paths), len(set(paths))), (2, 1))
 
     def test_only_the_bot_asks(self):
         self.ask("close", sender="@qq_1:example.org")
@@ -197,6 +234,8 @@ class Changing(Base):
         fc.GitHub(run)._write("PATCH", "repos/a/site/issues/5", {"state": "open"})
         self.assertEqual(run.call_args[0][0], ["gh", "api", "--include", "repos/a/site/issues/5", "--method", "PATCH", "--input", "-"])
         self.assertEqual(json.loads(run.call_args[1]["input"]), {"state": "open"})
+        fc.GitHub(run)._api("repos/a/site/issues/5/labels/bug", {}, "DELETE")
+        self.assertEqual(run.call_args[0][0][3:6], ["repos/a/site/issues/5/labels/bug", "--method", "DELETE"])
 
 
 if __name__ == "__main__":

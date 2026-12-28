@@ -95,8 +95,8 @@ class GitHub:
         """Read something, or write `content`. The headers are read as well, since a refusal names its end there."""
         try:
             # From this folder, since the account in use can depend on the folder.
-            done = self._run(["gh", "api", "--include", path, *(["--method", method, "--input", "-"] if content else [])],
-                             input=json.dumps(content) if content else "", capture_output=True, text=True, timeout=30, cwd=Path(__file__).resolve().parent)
+            done = self._run(["gh", "api", "--include", path, *(["--method", method, "--input", "-"] if content is not None else [])],
+                             input=json.dumps(content) if content is not None else "", capture_output=True, text=True, timeout=30, cwd=Path(__file__).resolve().parent)
         except (OSError, subprocess.SubprocessError) as error:
             raise GhError(type(error).__name__) from None
         head, _, body = (done.stdout or "").replace("\r\n", "\n").partition("\n\n")
