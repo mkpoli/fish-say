@@ -87,8 +87,12 @@ class Opening(Base):
         super().setUp()
         self.github, self.member = FakeGitHub(), "allen"
         self.issues = fi.Issues(self.store, fi.Settings(frozenset({"a/site", "a/ids"})), self.client, bot_id=BOT, github=self.github,
-                                excluded=re.compile("secret project"), name=lambda room, event: self.member, say=self.lines.append, pool=AtOnce())
+                                excluded=re.compile("secret project"), name=lambda room, event: self.member,
+                                writer=lambda room, event: self.writer(event), say=self.lines.append, pool=AtOnce())
         self.listener.issues = self.issues
+
+    def writer(self, event_id):
+        return "@allen:example.org"
 
     def ask(self, event_id="$m", repo="a/ids", title="Card shows the wrong part", body="## Goal\n\n\nFix it.", *, sender=BOT, age=0):
         self.hear({"type": fr.ISSUE_TYPE, "event_id": "$ask", "sender": sender, "origin_server_ts": fr.now_ms() - age,
@@ -216,7 +220,8 @@ class Opening(Base):
         self.issues._finish = mock.Mock(side_effect=KeyboardInterrupt)
         with self.assertRaises(KeyboardInterrupt):
             self.ask()
-        again = fi.Issues(self.store, self.issues.settings, self.client, bot_id=BOT, github=self.github, name=self.issues.name, pool=AtOnce())
+        again = fi.Issues(self.store, self.issues.settings, self.client, bot_id=BOT, github=self.github, name=self.issues.name,
+                          writer=self.issues.writer, pool=AtOnce())
         for _ in range(3):
             again.tick()
         self.assertEqual((len(self.github.made), self.answers()[-1]["number"]), (1, 1))
@@ -371,7 +376,7 @@ class Opening(Base):
         self.work()
         self.assertEqual(len(self.github.made), 1)
         old = self.issues
-        self.issues = fi.Issues(self.store, old.settings, self.client, bot_id=BOT, github=self.github, name=old.name, pool=old.pool,
+        self.issues = fi.Issues(self.store, old.settings, self.client, bot_id=BOT, github=self.github, name=old.name, writer=old.writer, pool=old.pool,
                                 say=lambda line: None)
         self.work()
         self.assertEqual(len(self.github.made), 2)
@@ -387,6 +392,47 @@ class Opening(Base):
         self.assertEqual({row["coordinator"] for row in told()}, {1})
         self.assertIn("2 of 100", told()[0]["notice"])
         self.assertNotIn("secret", told()[0]["notice"])
+
+    def test_one_member_cannot_fill_the_day(self):
+        self.writer = lambda event: "@b:example.org" if "b" in event else "@a:example.org"
+        start = fr.now_ms()
+        with mock.patch.object(fi, "PER_MEMBER", 2):
+            for event in ("$a1", "$a2", "$a3", "$b1"):
+                self.ask(event, title=event[1:])
+            self.assertEqual([title for _, title, _ in self.github.made], ["a1", "a2", "b1"])
+            self.assertEqual([answer["state"] for answer in self.answers()], ["opened", "opened", "failed", "opened"])
+            self.ask("$a4")
+            self.ask("$a5")
+            self.assertIn("this member", self.answers()[-1]["why"])
+            self.ask("$b2", title="b2")
+            self.assertEqual(self.github.made[-1][1], "b2")
+            with mock.patch.object(fr, "now_ms", lambda: start + fi.DAY + 60_000):
+                self.work()
+            self.assertIn("a3", [title for _, title, _ in self.github.made])
+
+    def test_a_writer_that_cannot_be_looked_up_now_is_asked_again(self):
+        def fails(event):
+            raise fi.GhError("chat server: HTTP 502")
+        self.writer = fails
+        self.ask()
+        self.assertEqual((self.github.made, self.answers()), ([], []))
+        del self.writer
+        self.soon()
+        self.work()
+        self.assertEqual(len(self.github.made), 1)
+
+        def missing(event):
+            raise fi.Refused("the member's message is not in this room")
+        self.writer = missing
+        self.ask("$other")
+        self.assertEqual((len(self.github.made), self.answers()[-1]["state"]), (1, "refused"))
+
+    def test_the_writer_is_an_account(self):
+        said = message("$m", "x", sender="@z:example.org")
+        with mock.patch.object(self.issues, "_get", lambda path: said):
+            self.assertEqual(self.issues._writer(ROOM, "$m"), "@z:example.org")
+            said["content"]["com.beeper.per_message_profile"] = {"id": "17", "displayname": "Zoe"}
+            self.assertEqual(self.issues._writer(ROOM, "$m"), "@z:example.org 17")
 
     def test_an_answer_that_was_not_sent_is_sent_later(self):
         self.client.fail = True

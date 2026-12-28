@@ -28,6 +28,7 @@ DAY = 86_400_000
 MAX_AGE = 7 * DAY
 MAX_TITLE, MAX_BODY = 200, 12_000
 PER_HOUR, PER_DAY = 10, 100
+PER_MEMBER = 40  # of the day's room
 TELL_AT = 80
 MAX_TRIES = 5
 FULL = "many issues were opened just now; this one is opened by itself as soon as there is room"
@@ -154,6 +155,7 @@ def make_tables(db: sqlite3.Connection) -> None:
             opened INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 0,
             tell INTEGER NOT NULL DEFAULT 0,
             UNIQUE(event_id, repo));
+        CREATE TABLE IF NOT EXISTS issue_writers(issue INTEGER PRIMARY KEY, person TEXT NOT NULL);
     """)
 
 
@@ -161,14 +163,17 @@ class Issues:
     """The listener's part."""
 
     def __init__(self, store: fr.Store, settings: Settings, client: Any, *, bot_id: str, github: Any = None,
-                 excluded: re.Pattern[str] | None = None, name: Callable[[str, str], str] | None = None, pool: Any = None,
+                 excluded: re.Pattern[str] | None = None, name: Callable[[str, str], str] | None = None,
+                 writer: Callable[[str, str], str] | None = None, pool: Any = None,
                  say: Callable[[str], None] = lambda line: print(line, flush=True)) -> None:
         self.store, self.db, self.settings, self.client, self.bot_id = store, store.db, settings, client, bot_id
         self.github, self.excluded, self.say = github or GitHub(), excluded, say
         self.name = name or self._name
+        self.writer = writer or self._writer
         # GitHub can take half a minute, and the listener must hear replies and votes meanwhile.
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
-        self.job: tuple[int, concurrent.futures.Future[int]] | None = None
+        self.job: tuple[int, concurrent.futures.Future[Any]] | None = None
+        self.looking = False  # whether the job only asks who wrote the message
         make_tables(self.db)
         with self.db:
             # The limits may be others than when these were told to wait, so their time is worked out again.
@@ -200,8 +205,9 @@ class Issues:
 
     def tick(self) -> None:
         if self.job and self.job[1].done():
-            self._finish(*self.job)
+            number, done = self.job
             self.job = None
+            (self._know if self.looking else self._finish)(number, done)
         if not self.job:
             # Who waited for room goes first, in the order of asking.
             row = self.db.execute("SELECT * FROM issues WHERE state IN ('new','opening','late') AND next<=? "
@@ -224,13 +230,24 @@ class Issues:
         if why:
             self._set(row, state="refused", why=why, told=0, next=0)
             return
-        room = self._room_at(row)
+        person = self.db.execute("SELECT person FROM issue_writers WHERE issue=?", (row["id"],)).fetchone()
+        if person is None and not row["tries"]:
+            self.looking = True
+            self.job = row["id"], self.pool.submit(self.writer, row["room_id"], row["event_id"])
+            return
+        if person and row["state"] == "new" and self.db.execute(
+                "SELECT count(*) FROM issues i JOIN issue_writers w ON w.issue=i.id WHERE i.state='late' AND i.tries=0 AND w.person=?",
+                (person[0],)).fetchone()[0] >= PER_MEMBER:
+            self._set(row, state="refused", why="too many issues of this member are waiting; send it again tomorrow", told=0, next=0)
+            return
+        room = self._room_at(row, person[0] if person else "")
         if room:
             # Said once; it is opened by itself when there is room.
             self._set(row, state="late", why=FULL, next=room, told=row["told"] if row["state"] == "late" else 0)
             return
         # Written down before anything is sent: after a stop in the middle, the mark shows whether the issue exists.
         self._set(row, state="opening", tries=row["tries"] + 1)
+        self.looking = False
         self.job = row["id"], self.pool.submit(self._work, dict(row), f"<!-- from-chat {row['mark']} -->")
 
     def _work(self, row: Mapping[str, Any], mark: str) -> int:
@@ -244,6 +261,20 @@ class Issues:
             raise Refused("the text names the member; write 'a member'")
         body = f"{plain_mentions(row['body'])}\n\n{mark}\n"
         return self.github.comment(row["repo"], body) if "#" in row["repo"] else self.github.open(row["repo"], plain_mentions(row["title"]), body)
+
+    def _know(self, number: int, done: concurrent.futures.Future[str]) -> None:
+        """Keep who wrote the message; the issue itself is begun after that."""
+        row = self.db.execute("SELECT * FROM issues WHERE id=?", (number,)).fetchone()
+        try:
+            person = done.result()
+        except Refused as error:
+            self._set(row, state="refused", why=str(error), told=0, next=0)
+        except Exception as error:
+            self.say(f"issue for {row['repo']} waits: {error if isinstance(error, GhError) else type(error).__name__}")
+            self._set(row, next=fr.now_ms() + 60_000)
+        else:
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO issue_writers VALUES(?,?)", (number, person))
 
     def _finish(self, number: int, done: concurrent.futures.Future[int]) -> None:
         row = self.db.execute("SELECT * FROM issues WHERE id=?", (number,)).fetchone()
@@ -290,14 +321,16 @@ class Issues:
             return "too many issues are waiting; send it again tomorrow"
         return ""
 
-    def _room_at(self, row: sqlite3.Row) -> int:
-        """When the next issue may be opened, or 0 for now."""
+    def _room_at(self, row: sqlite3.Row, person: str) -> int:
+        """When the next issue may be opened for this member, or 0 for now."""
         now, at = fr.now_ms(), 0
         for span, limit in ((3_600_000, PER_HOUR), (DAY, PER_DAY)):
             last = self.db.execute("SELECT opened FROM issues WHERE opened>? ORDER BY opened DESC LIMIT 1 OFFSET ?", (now - span, limit - 1)).fetchone()
             if last and not row["tries"]:
                 at = max(at, last[0] + span)
-        return at
+        own = self.db.execute("SELECT opened FROM issues i JOIN issue_writers w ON w.issue=i.id WHERE w.person=? AND opened>? "
+                              "ORDER BY opened DESC LIMIT 1 OFFSET ?", (person, now - DAY, PER_MEMBER - 1)).fetchone()
+        return max(at, own[0] + DAY) if own and not row["tries"] else at
 
     def _set(self, row: sqlite3.Row, **values: Any) -> None:
         with self.db:
@@ -316,12 +349,24 @@ class Issues:
             raise GhError(f"chat server: HTTP {status}")
         return found
 
-    def _name(self, room_id: str, event_id: str) -> str:
-        """The display name of who wrote the message."""
-        room = f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}"
-        said = self._get(f"{room}/event/{urllib.parse.quote(event_id, safe='')}")
+    def _said(self, room_id: str, event_id: str) -> dict[str, Any]:
+        said = self._get(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/event/{urllib.parse.quote(event_id, safe='')}")
         if said is None or not isinstance(said.get("sender"), str):
             raise Refused("the member's message is not in this room")
+        return said
+
+    def _writer(self, room_id: str, event_id: str) -> str:
+        """The account that wrote the message. A bridge that posts for many people under one account names each in a profile."""
+        said = self._said(room_id, event_id)
+        content = said.get("content") if isinstance(said.get("content"), dict) else {}
+        profile = content.get("com.beeper.per_message_profile")
+        person = profile.get("id") or profile.get("displayname") if isinstance(profile, dict) else ""
+        return f"{said['sender']} {person}" if person else said["sender"]
+
+    def _name(self, room_id: str, event_id: str) -> str:
+        """The display name of who wrote the message."""
+        said = self._said(room_id, event_id)
+        room = f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}"
         content = said.get("content") if isinstance(said.get("content"), dict) else {}
         profile = content.get("com.beeper.per_message_profile")
         if isinstance(profile, dict) and profile.get("displayname"):
