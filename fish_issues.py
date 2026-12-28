@@ -91,11 +91,11 @@ class GitHub:
     def __init__(self, run: Callable[..., Any] = subprocess.run) -> None:
         self._run = run
 
-    def _api(self, path: str, content: Mapping[str, str] | None = None) -> Any:
+    def _api(self, path: str, content: Mapping[str, Any] | None = None, method: str = "POST") -> Any:
         """Read something, or write `content`. The headers are read as well, since a refusal names its end there."""
         try:
             # From this folder, since the account in use can depend on the folder.
-            done = self._run(["gh", "api", "--include", path, *(["--method", "POST", "--input", "-"] if content else [])],
+            done = self._run(["gh", "api", "--include", path, *(["--method", method, "--input", "-"] if content else [])],
                              input=json.dumps(content) if content else "", capture_output=True, text=True, timeout=30, cwd=Path(__file__).resolve().parent)
         except (OSError, subprocess.SubprocessError) as error:
             raise GhError(type(error).__name__) from None
