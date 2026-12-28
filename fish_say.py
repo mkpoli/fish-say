@@ -1014,11 +1014,11 @@ def _fetch_room_messages(
             sender = ev.get("sender", "")
             dname = names.get(sender, sender)
             content = ev.get("content") or {}
-            body = _said(content, sender, client.cfg.bot_user_id)
+            body, shown = _said(content, sender, client.cfg.bot_user_id), str(content.get("body") or "")
             filename = str(content.get("filename") or "")
             if sender_q and sender_q not in sender.casefold() and sender_q not in dname.casefold():
                 continue
-            if match_q and match_q not in body.casefold() and match_q not in filename.casefold():
+            if match_q and match_q not in body.casefold() and match_q not in shown.casefold() and match_q not in filename.casefold():
                 continue
             relates = content.get("m.relates_to") or {}
             reply_to = (relates.get("m.in_reply_to") or {}).get("event_id") if isinstance(relates, dict) else None
@@ -1032,6 +1032,7 @@ def _fetch_room_messages(
                     "display_name": dname,
                     "body": body,
                     "reply_to": reply_to,
+                    **({"shown": shown} if shown != body else {}),
                 }
             )
         if hit_cutoff or (since_ms is None and scanned >= limit):

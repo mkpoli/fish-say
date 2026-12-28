@@ -323,6 +323,13 @@ class UnansweredTests(unittest.TestCase):
         other = self.after(2, "魚，天氣怎樣，順便說說今天發生的事情和明天的安排", "@b:example.org", "", "$call")
         self.assertEqual(self.left(other, self.after(3, to="$call")), ["$ask"])
 
+    def test_a_quote_of_the_bot_in_varied_forms_is_addressed_to_it(self):
+        said = row("这个字还没回到表里", event="$bot", ts=self.T - 60_000, reply_to="")
+        asked = row("> 這箇字還沒囘到表裏\n\n能不能把它加進去？", sender="@a:example.org", event="$ask", ts=self.T, reply_to="")
+        found = lambda *rows: [hit.event for hit in ff.unanswered(rows, self.T - 1, self.T + 1, BOT)]
+        self.assertEqual(found(said, asked), [])
+        self.assertEqual(found({**said, "shown": "這箇字還沒囘到表裏"}, asked), ["$ask"])
+
     def test_a_reply_or_quote_from_the_owner_answers_and_from_others_does_not(self):
         def left(*later):
             rows = [row("鱼，這個能不能加上高麗藏的避諱", "@a:example.org", "$ask", self.T, ""), *later]
@@ -646,7 +653,7 @@ class FinderTests(unittest.TestCase):
              "content": {"body": "這箇還沒囘", fish_say.PLAIN_KEY: "这个还没回"}} for number, sender in enumerate((BOT, "@alice:example.org"))]}
         with mock.patch.object(fish_say, "MatrixClient", return_value=client):
             rows = fish_say._messages_since(mock.Mock())(NOW - 1000)
-        self.assertEqual([item["body"] for item in rows], ["这个还没回", "這箇還沒囘"])
+        self.assertEqual([(item["body"], item.get("shown")) for item in rows], [("这个还没回", "這箇還沒囘"), ("這箇還沒囘", None)])
 
 
 class CommandTests(unittest.TestCase):
