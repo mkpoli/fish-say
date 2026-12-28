@@ -209,7 +209,7 @@ class Looking(Base):
         self.write("$ids", sender=IDS)
         self.write("$new", sender="@new:example.org")
         self.write("$silent", sender="@silent:example.org")
-        self.spoke.update({"@new:example.org": fr.now_ms() - 6 * DAY, "@silent:example.org": 0})
+        self.spoke.update({"@new:example.org": fr.now_ms() - 2 * DAY, "@silent:example.org": 0})
         for number, event in enumerate(("$old", "$bot", "$ids", "$elsewhere", "$new", "$silent")):
             self.ask(number, event)
         self.ask(9, age=61_000)

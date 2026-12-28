@@ -21,7 +21,7 @@ import fish_replies as fr
 import fish_unit as fu
 import fish_votes as fv
 
-MEMBER_DAYS = 7
+MEMBER_DAYS = 3
 NEWCOMER_SECONDS = 3600  # until the rooms are searched again for an earlier message
 MEMORY = "1500M"
 MAX_ANSWER = 50_000  # bytes of the answer, since an event may hold 65,536 with everything around it
