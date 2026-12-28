@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -84,7 +85,7 @@ class Changing(Base):
 
     def ask(self, act, place="a/site#5", *, sender=BOT, change_id=None, rounds=4, **more):
         self.number += 1
-        self.hear({"type": fr.CHANGE_TYPE, "event_id": "$ask", "sender": sender, "origin_server_ts": fr.now_ms(),
+        self.hear({"type": fr.CHANGE_TYPE, "event_id": f"$ask{self.number}", "sender": sender, "origin_server_ts": fr.now_ms(),
                    "content": {"event_id": "$m", "change_id": change_id or f"{self.number:040x}", "place": place, "act": act, **more}})
         self.rounds(rounds)
 
@@ -268,6 +269,40 @@ class Changing(Base):
         self.issues.name = name
         self.soon()
         self.assertEqual([answer["state"] for answer in self.answers()], ["done"])
+
+    def test_the_same_event_read_again_is_answered_once(self):
+        event = {"type": fr.CHANGE_TYPE, "event_id": "$one", "sender": BOT, "origin_server_ts": fr.now_ms(),
+                 "content": {"event_id": "$m", "change_id": "a" * 40, "place": "a/site#5", "act": "close"}}
+        for _ in range(3):
+            self.hear(event)
+            self.rounds()
+        self.assertEqual(len(self.answers()), 1)
+        self.hear({**event, "event_id": "$two"})
+        self.rounds()
+        self.assertEqual((len(self.answers()), len(self.github.writes)), (2, 1))
+
+    def test_a_line_break_made_by_hand_counts_as_a_correction(self):
+        self.ask("edit", body="first\nsecond")
+        self.github.items["repos/a/site/issues/5"]["body"] = self.github.writes[0][2]["body"].replace("first\n", "first  \n")
+        self.ask("edit", body="other")
+        self.assertEqual((len(self.github.writes), self.answers()[-1]["state"]), (1, "refused"))
+        self.assertEqual(fc.print_of("a\r\nb\r\n"), fc.print_of("a\nb"))
+
+    def test_a_title_is_read_as_it_will_be_written(self):
+        self.ask("edit", title="ap\x1b[31mart")
+        self.assertEqual((self.github.writes, self.answers()[-1]["state"]), ([], "refused"))
+
+    def test_what_waited_is_checked_by_the_settings_of_today(self):
+        self.ask("edit", body="a quiet name", rounds=0)
+        self.issues.excluded = re.compile("quiet name")
+        self.rounds()
+        self.assertEqual((self.github.writes, self.answers()[-1]["state"]), ([], "refused"))
+
+    def test_many_empty_lines_are_read_quickly(self):
+        start = time.monotonic()
+        with self.assertRaises(fi.Refused):
+            fc.foot({"body": "\n" * 60_000 + "x", "author_association": "OWNER"})
+        self.assertLess(time.monotonic() - start, 1)
 
     def test_only_the_bot_asks(self):
         self.ask("close", sender="@qq_1:example.org")

@@ -1105,6 +1105,8 @@ class Listener:
                     self.looks.give_up(error)
             if once and self.issues:
                 self.issues.finish()
+            if once and self.changes:
+                self.changes.finish()
             if once and self.looks:
                 self.looks.finish()
             if once:
@@ -1238,11 +1240,11 @@ def _issues(store: Store, cfg: Any, client: Any) -> Any:
     return fish_issues.Issues(store, cfg.issues, client, bot_id=cfg.bot_user_id, excluded=cfg.exclude_text_pattern)
 
 
-def _changes(issues: Any, *, once: bool) -> Any:
+def _changes(issues: Any) -> Any:
     """What changes issues for the chat bot, or None when it is off."""
     import fish_changes
 
-    return None if once or issues is None else fish_changes.Changes(issues)
+    return None if issues is None else fish_changes.Changes(issues)
 
 
 def _looks(store: Store, cfg: Any, client: Any, directory: Path, *, once: bool) -> Any:
@@ -1278,7 +1280,7 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
             votes = _votes(store, cfg, client, directory)
             issues = _issues(store, cfg, client)
             Listener(client, store, cfg.replies, Herdr(), votes=votes, allowed=_allowed(votes),
-                     issues=issues, changes=_changes(issues, once=args.once), looks=_looks(store, cfg, client, directory, once=args.once),
+                     issues=issues, changes=_changes(issues), looks=_looks(store, cfg, client, directory, once=args.once),
                      findings=_findings(store, cfg, rooms)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")
