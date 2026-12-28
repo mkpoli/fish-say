@@ -396,7 +396,7 @@ class Opening(Base):
     def test_one_member_cannot_fill_the_day(self):
         self.writer = lambda event: "@b:example.org" if "b" in event else "@a:example.org"
         start = fr.now_ms()
-        with mock.patch.object(fi, "PER_MEMBER", 2):
+        with mock.patch.object(fi, "MEMBER_DAY", 2):
             for event in ("$a1", "$a2", "$a3", "$b1"):
                 self.ask(event, title=event[1:])
             self.assertEqual([title for _, title, _ in self.github.made], ["a1", "a2", "b1"])
@@ -409,6 +409,72 @@ class Opening(Base):
             with mock.patch.object(fr, "now_ms", lambda: start + fi.DAY + 60_000):
                 self.work()
             self.assertIn("a3", [title for _, title, _ in self.github.made])
+
+    def test_one_member_cannot_fill_the_hour(self):
+        self.writer = lambda event: "@b:example.org" if "b" in event else "@a:example.org"
+        start = fr.now_ms()
+        with mock.patch.object(fi, "MEMBER_HOUR", 2):
+            for event in ("$a1", "$a2", "$a3", "$a4", "$b1"):
+                self.ask(event, title=event[1:])
+            self.assertEqual([title for _, title, _ in self.github.made], ["a1", "a2", "b1"])
+            waits = [answer for answer in self.answers() if answer.get("waits")]
+            self.assertEqual([(a["event_id"], a["state"], a["limit"], a["first"]) for a in waits],
+                             [("$a3", "failed", "member-hour", True), ("$a4", "failed", "member-hour", False)])
+            self.assertLess(abs(waits[0]["until"] - start - fi.HOUR), 60_000)
+            self.assertNotIn("@a", str(waits))
+            with mock.patch.object(fr, "now_ms", lambda: start + fi.HOUR + 60_000):
+                self.work()
+                self.work()
+            self.assertEqual([title for _, title, _ in self.github.made], ["a1", "a2", "b1", "a3", "a4"])
+
+    def test_a_limit_is_marked_first_until_an_answer_arrives(self):
+        with mock.patch.object(fi, "MEMBER_HOUR", 1):
+            self.ask("$m0")
+            request, self.client.request = self.client.request, lambda *_, **__: (403, b"{}")
+            self.ask("$m1")
+            self.client.request = request
+            self.ask("$m2")
+            self.ask("$m2")  # asked again: the answer is repeated, the news is not
+            self.soon()
+            self.work()
+        waits = [(answer["event_id"], answer["first"]) for answer in self.answers() if answer.get("waits")]
+        self.assertEqual(waits, [("$m2", True), ("$m2", False), ("$m1", False)])
+        self.assertTrue(all(answer["until"] > fr.now_ms() for answer in self.answers() if answer.get("waits")))
+
+    def test_an_answer_after_a_restart_still_carries_the_time(self):
+        with mock.patch.object(fi, "PER_HOUR", 1):
+            for n in range(3):
+                self.ask(f"$m{n}")
+            with self.store.db:
+                self.store.db.execute("UPDATE issues SET told=0, tell=0, next=0 WHERE state='late'")
+            sent = len(self.answers())
+            self.issues.tick()
+        self.assertGreater(self.answers()[sent]["until"], fr.now_ms())
+
+    def test_a_stop_does_not_lose_the_line_to_the_coordinator(self):
+        with mock.patch.object(fi, "PER_HOUR", 1):
+            self.ask("$m0")
+            with mock.patch.object(self.store, "tell_coordinator", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+                self.ask("$m1")
+            self.work()
+        self.assertEqual(len([row for row in self.store.inbox(everything=True) if row["notice"]]), 1)
+
+    def test_the_coordinator_hears_of_a_limit_once_while_it_runs(self):
+        told = lambda: [row["notice"] for row in self.store.inbox(everything=True) if row["notice"]]
+        self.writer = lambda event: f"@{event[1]}:example.org"
+        start = fr.now_ms()
+        with mock.patch.object(fi, "PER_HOUR", 2):
+            # The two pieces of room come back at different times.
+            for n, (minutes, event) in enumerate(((0, "$a1"), (20, "$a2"), (21, "$a3"), (22, "$b1"), (61, "$c1"), (62, "$a4"), (90, "$a5"))):
+                with mock.patch.object(fr, "now_ms", lambda: start + minutes * 60_000):
+                    self.ask(event)
+                    self.work()
+                self.assertEqual(len(told()), 0 if n < 2 else 1 if n < 6 else 2, event)
+        self.assertIn("2 an hour", told()[0])
+        self.assertNotIn("@", told()[0])
+        first = {answer["event_id"]: answer["first"] for answer in self.answers() if answer.get("waits")}
+        # Each member reads it once in the hour.
+        self.assertEqual(first, {"$a3": True, "$b1": True, "$c1": True, "$a4": False, "$a5": True})
 
     def test_a_writer_that_cannot_be_looked_up_now_is_asked_again(self):
         def fails(event):
