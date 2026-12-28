@@ -116,15 +116,15 @@ _SAY: dict[str, dict[str, str]] = {
 }
 # What a yes waits for, as the room hears it. The first words of the reason tell which one it is.
 _REASONS = (("no independent review", "review"), ("review comments", "comments"), ("the pull request has conflicts", "conflict"),
-            ("a check has failed", "failed"), ("no test has passed", "checks"), ("GitHub is still checking", "checks"),
+            ("a check has failed", "failed"), ("no test has passed", "tests"), ("GitHub is still checking", "checks"),
             ("enough merges", "queue"), ("GitHub", "github"), ("", "other"))
 _WAITS_FOR = {
-    "zh-Hant": {"review": "審查記錄", "comments": "審查意見處理完", "conflict": "解決合併衝突", "failed": "修好沒通過的檢查", "checks": "檢查跑完", "other": "整理好", "github": "GitHub回應", "queue": "前面的先合併完"},
-    "zh-Hans": {"review": "审查记录", "comments": "审查意见处理完", "conflict": "解决合并冲突", "failed": "修好没通过的检查", "checks": "检查跑完", "other": "整理好", "github": "GitHub响应", "queue": "前面的先合并完"},
-    "ja": {"review": "レビューの記録", "comments": "レビュー指摘の対応", "conflict": "コンフリクトの解消", "failed": "失敗したチェックの修正", "checks": "チェックの完了", "other": "準備", "github": "GitHubの応答", "queue": "先のマージ"},
-    "ko": {"review": "리뷰 기록", "comments": "리뷰 의견 처리", "conflict": "충돌 해결", "failed": "실패한 검사 수정", "checks": "검사 완료", "other": "준비 작업", "github": "GitHub 응답", "queue": "앞선 병합"},
-    "vi": {"review": "ghi nhận đánh giá", "comments": "xử lý góp ý đánh giá", "conflict": "giải quyết xung đột", "failed": "sửa kiểm tra bị lỗi", "checks": "kiểm tra chạy xong", "other": "chuẩn bị xong", "github": "GitHub phản hồi", "queue": "các mục trước gộp xong"},
-    "en": {"review": "a review on record", "comments": "review comments to be settled", "conflict": "a merge conflict to be solved", "failed": "a failed check to be fixed", "checks": "its checks to finish", "other": "some preparation", "github": "GitHub to answer", "queue": "earlier merges"},
+    "zh-Hant": {"review": "審查記錄", "comments": "審查意見處理完", "conflict": "解決合併衝突", "failed": "修好沒通過的檢查", "checks": "檢查跑完", "tests": "測試通過", "other": "整理好", "github": "GitHub回應", "queue": "前面的先合併完"},
+    "zh-Hans": {"review": "审查记录", "comments": "审查意见处理完", "conflict": "解决合并冲突", "failed": "修好没通过的检查", "checks": "检查跑完", "tests": "测试通过", "other": "整理好", "github": "GitHub响应", "queue": "前面的先合并完"},
+    "ja": {"review": "レビューの記録", "comments": "レビュー指摘の対応", "conflict": "コンフリクトの解消", "failed": "失敗したチェックの修正", "checks": "チェックの完了", "tests": "テストの通過", "other": "準備", "github": "GitHubの応答", "queue": "先のマージ"},
+    "ko": {"review": "리뷰 기록", "comments": "리뷰 의견 처리", "conflict": "충돌 해결", "failed": "실패한 검사 수정", "checks": "검사 완료", "tests": "테스트 통과", "other": "준비 작업", "github": "GitHub 응답", "queue": "앞선 병합"},
+    "vi": {"review": "ghi nhận đánh giá", "comments": "xử lý góp ý đánh giá", "conflict": "giải quyết xung đột", "failed": "sửa kiểm tra bị lỗi", "checks": "kiểm tra chạy xong", "tests": "kiểm thử đạt", "other": "chuẩn bị xong", "github": "GitHub phản hồi", "queue": "các mục trước gộp xong"},
+    "en": {"review": "a review on record", "comments": "review comments to be settled", "conflict": "a merge conflict to be solved", "failed": "a failed check to be fixed", "checks": "its checks to finish", "tests": "a test run that passes", "other": "some preparation", "github": "GitHub to answer", "queue": "earlier merges"},
 }
 
 

@@ -194,7 +194,7 @@ class Allowing(Base):
     def test_the_member_and_the_tab_hear_what_it_waits_for(self):
         for number, (error, words) in enumerate((
                 (fv.VoteError("no independent review is recorded: add"), "審查記錄"), (fv.VoteError("a check has failed"), "沒通過的檢查"),
-                (fv.VoteError("no test has passed on the pull request"), "檢查跑完"), (fv.VoteError("the pull request has conflicts"), "合併衝突"),
+                (fv.VoteError("no test has passed on the pull request: its test run was skipped"), "測試通過"), (fv.VoteError("the pull request has conflicts"), "合併衝突"),
                 (fv.VoteError("review comments are still unresolved"), "審查意見"), (fv.VoteError("the pull request is not open and ready"), "整理好"))):
             with self.subTest(words):
                 self.pages.error[REPO, 464] = error
