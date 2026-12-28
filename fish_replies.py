@@ -618,8 +618,9 @@ class Settings:
 class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
                  say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
-                 issues: Any = None, allowed: Any = None, looks: Any = None) -> None:
+                 issues: Any = None, allowed: Any = None, looks: Any = None, sweep: Callable[[], None] | None = None) -> None:
         self.client = client
+        self.sweep = sweep
         self.allowed = allowed
         self.issues = issues
         self.looks = looks
@@ -1090,6 +1091,11 @@ class Listener:
                     self.say(f"looks: {error}")
                 except Exception as error:  # Votes and replies go on whatever happens to a page.
                     self.looks.give_up(error)
+            if self.sweep:
+                try:
+                    self.sweep()
+                except OSError as error:
+                    self.say(f"brief: {error}")
             if once and self.issues:
                 self.issues.finish()
             if once and self.looks:
@@ -1235,6 +1241,8 @@ def _looks(store: Store, cfg: Any, client: Any, directory: Path, *, once: bool) 
 
 
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:
+    import fish_brief
+
     if not cfg.bot_user_id:
         sys.exit("listen needs [matrix].bot_user_id")
     directory = state_dir()
@@ -1258,6 +1266,6 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
             votes = _votes(store, cfg, client, directory)
             Listener(client, store, cfg.replies, Herdr(), votes=votes, allowed=_allowed(votes),
                      issues=_issues(store, cfg, client), looks=_looks(store, cfg, client, directory, once=args.once),
-                     findings=_findings(store, cfg, rooms)).run(once=args.once)
+                     findings=_findings(store, cfg, rooms), sweep=lambda: fish_brief.sweep(client, cfg.bot_user_id, directory)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")

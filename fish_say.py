@@ -1254,11 +1254,15 @@ def cmd_brief(args: argparse.Namespace, cfg: Config) -> None:
         asked = above
     if event["sender"] == cfg.bot_user_id:
         sys.exit("this is a post of the bot's account; name the message of the member")
+    marks, person = fish_brief.Marks(folder), fish_issues.writer_of(event)
     try:
         print("\n".join(fish_brief.lines(fish_brief.ask(client, cfg.bot_user_id, rid, asked, folder=folder))))
+        mark = marks.add(rid, person)
     except ValueError as error:
-        print(f"Without her memory: {error}. Read the thread with fish-say find before you write.")
-    print(f"\nPass --brief-seen {fish_brief.Marks(folder).add(rid, fish_issues.writer_of(event))} to send. It holds for this member and room for half an hour.")
+        if not (mark := marks.unanswered(rid, person, str(error))):
+            sys.exit(f"no brief: {error}. Ask once more; if that fails too, you may answer without it")
+        print(f"Without her memory: {error}, for the second time. Read the thread with fish-say find before you write.")
+    print(f"\nPass --brief-seen {mark} to send. It holds for this member and room for half an hour.")
 
 
 def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None = None,

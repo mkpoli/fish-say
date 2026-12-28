@@ -51,18 +51,46 @@ def _alone(folder: Path) -> Iterator[None]:
         yield
 
 
+def _path(own: str, key: str) -> str:
+    return f"/_matrix/client/v3/user/{urllib.parse.quote(own, safe='')}/account_data/{key}"
+
+
+def _empty(client: Any, own: str, folder: Path) -> None:
+    """Take question and answer out of the account. The file says that something may stand there, until both are out."""
+    done = True
+    for key in (ASK_KEY, ANSWER_KEY):
+        try:
+            done = client.api("PUT", _path(own, key), {}, allow_error=True) is not None and done
+        except (OSError, http.client.HTTPException):
+            done = False
+    if done:
+        (folder / "brief.open").unlink(missing_ok=True)
+
+
+def sweep(client: Any, own: str, folder: Path) -> None:
+    """For the listener: empty what a program left that was stopped in the middle. One that still runs holds the lock."""
+    if not (folder / "brief.open").exists():
+        return
+    with open(folder / "brief.lock", "w", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        _empty(client, own, folder)
+
+
 def ask(client: Any, own: str, room_id: str, event_id: str, *, folder: Path, wait: float | None = None,
         sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
     """The bot's answer. ValueError says why there is none."""
-    base = f"/_matrix/client/v3/user/{urllib.parse.quote(own, safe='')}/account_data/"
     number = uuid.uuid4().hex
     with _alone(folder):
+        (folder / "brief.open").touch(mode=0o600)
         try:
-            if client.api("PUT", base + ASK_KEY, {"id": number, "room_id": room_id, "event_id": event_id, "at": fr.now_ms()}, allow_error=True) is None:
+            if client.api("PUT", _path(own, ASK_KEY), {"id": number, "room_id": room_id, "event_id": event_id, "at": fr.now_ms()}, allow_error=True) is None:
                 raise ValueError("the chat server did not take the question")
             end = clock() + (WAIT if wait is None else wait)
             while clock() < end:
-                answer = client.api("GET", base + ANSWER_KEY, allow_error=True)
+                answer = client.api("GET", _path(own, ANSWER_KEY), allow_error=True)
                 if isinstance(answer, dict) and answer.get("id") == number:
                     if answer.get("why"):
                         raise ValueError(fr.clean_line(str(answer["why"]), 200))
@@ -72,9 +100,7 @@ def ask(client: Any, own: str, room_id: str, event_id: str, *, folder: Path, wai
         except (OSError, http.client.HTTPException) as error:
             raise ValueError(f"the chat server cannot be reached ({type(error).__name__})") from None
         finally:
-            for key in (ASK_KEY, ANSWER_KEY):
-                with contextlib.suppress(OSError, http.client.HTTPException):
-                    client.api("PUT", base + key, {}, allow_error=True)
+            _empty(client, own, folder)
 
 
 def _items(answer: Mapping[str, Any], key: str) -> list[Any]:
@@ -96,8 +122,8 @@ def lines(answer: Mapping[str, Any]) -> list[str]:
         quote(f"{_day(item.get('at'))} member: {item.get('member') or ''}"),
         quote(f"{'agent in her name' if item.get('by') == 'agent' else '大肥魚'}: {item.get('answer') or ''}"))]
     # The most needed for an answer first. Each part has its share, and what comes last gives way.
-    parts = (("Open promises to this member", [said(item) for item in dicts("promises")[-5:]]),
-             ("Corrections by this member", [said(item) for item in dicts("corrections")[-5:]]),
+    parts = (("Corrections by this member", [said(item) for item in dicts("corrections")[-5:]]),
+             ("Open promises to this member", [said(item) for item in dicts("promises")[-5:]]),
              ("Last exchanges", pairs),
              ("What 大肥魚 remembers", [quote(f"{item.get('about') or ''}: {item.get('note') or ''}") for item in dicts("notes")[:7]]
               + [quote(f"{item.get('when') or ''} {item.get('room') or ''}: {item.get('summary') or ''}", 300) for item in dicts("earlier")[:3]]),
@@ -114,7 +140,7 @@ def lines(answer: Mapping[str, Any]) -> list[str]:
 
 
 class Marks:
-    """Which briefs were read lately: the member as a hash, the room and the time."""
+    """Which briefs were read lately: the member and the room as a hash, and the time. A question without an answer stands there as well."""
 
     def __init__(self, folder: Path) -> None:
         self.folder, self.path = folder, folder / "briefs.json"
@@ -131,8 +157,18 @@ class Marks:
     def _whom(room_id: str, person: str) -> str:
         return hashlib.sha256(f"{room_id} {person}".encode()).hexdigest()
 
-    def add(self, room_id: str, person: str) -> str:
-        mark = uuid.uuid4().hex[:8]
+    def unanswered(self, room_id: str, person: str, why: str) -> str:
+        """Note that the bot did not answer. The first time gives no mark; the second does, so that no member waits for this check."""
+        whom = self._whom(room_id, person)
+        again = any(mark.startswith("none") and kept[0] == whom for mark, kept in self._read().items())
+        with _alone(self.folder), open(self.folder / "brief.log", "a", encoding="utf-8") as log:
+            os.chmod(log.fileno(), 0o600)
+            log.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {'answer allowed without a brief' if again else 'no brief'}: {why}\n")
+        mark = self.add(room_id, person, "" if again else "none")
+        return mark if again else ""
+
+    def add(self, room_id: str, person: str, start: str = "") -> str:
+        mark = start + uuid.uuid4().hex[:8]
         with _alone(self.folder):
             kept = {**self._read(), mark: [self._whom(room_id, person), fr.now_ms()]}
             new = self.path.with_suffix(".new")
@@ -142,4 +178,4 @@ class Marks:
         return mark
 
     def holds(self, mark: str, room_id: str, person: str) -> bool:
-        return self._read().get(mark, [""])[0] == self._whom(room_id, person)
+        return not mark.startswith("none") and self._read().get(mark, [""])[0] == self._whom(room_id, person)

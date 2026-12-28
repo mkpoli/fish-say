@@ -1,7 +1,9 @@
 """The brief a tab reads before it answers in the bot's name."""
 
+import concurrent.futures
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -63,6 +65,35 @@ class AskTests(unittest.TestCase):
             self.ask(client)
         self.assertLess(self.time, fb.WAIT + 1)
 
+    def test_what_a_stopped_program_left_is_emptied(self):
+        client = Client({"rules": ["a"]})
+        fb.sweep(client, OWN, self.folder)
+        self.assertEqual(client.calls, [])
+        with mock.patch.object(fb, "_empty"):  # stopped before it could empty the account
+            self.ask(client)
+        self.assertEqual(client.data[fb.ANSWER_KEY]["rules"], ["a"])
+        with fb._alone(self.folder):
+            fb.sweep(client, OWN, self.folder)  # another tab is asking
+        self.assertTrue(client.data[fb.ANSWER_KEY])
+        fb.sweep(client, OWN, self.folder)
+        self.assertEqual(client.data, {fb.ASK_KEY: {}, fb.ANSWER_KEY: {}})
+        client.calls.clear()
+        fb.sweep(client, OWN, self.folder)
+        self.assertEqual(client.calls, [])
+
+    def test_several_tabs_each_get_their_own_answer(self):
+        class Bot(Client):
+            def api(self, method, path, body=None, *, allow_error=False):
+                found = super().api(method, path, body, allow_error=allow_error)
+                asked = self.data.get(fb.ASK_KEY)
+                if method == "PUT" and path.endswith(fb.ASK_KEY) and asked:
+                    self.data[fb.ANSWER_KEY] = {"id": asked["id"], "rules": [asked["event_id"]]}
+                return found
+        client = Bot()
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            found = list(pool.map(lambda n: fb.ask(client, OWN, ROOM, f"$m{n}", folder=self.folder)["rules"], range(24)))
+        self.assertEqual(found, [[f"$m{n}"] for n in range(24)])
+
     def test_a_reason_and_a_silent_server(self):
         with self.assertRaisesRegex(ValueError, "not in this room"):
             self.ask(Client({"why": "not in this room"}))
@@ -121,7 +152,7 @@ class SendTests(unittest.TestCase):
             return {"end": None}
         with (mock.patch.object(fish_say.MatrixClient, "resolve_room", return_value=ROOM), mock.patch.object(fish_say.MatrixClient, "api", api),
               mock.patch.object(fish_say.MatrixClient, "room_members", return_value={}), mock.patch.object(sys, "stdin", io.StringIO()),
-              mock.patch.object(fr, "state_dir", return_value=self.folder), mock.patch.object(fb, "WAIT", 0.0), contextlib.redirect_stdout(io.StringIO()) as out):
+              mock.patch.object(fr, "state_dir", return_value=self.folder), mock.patch.object(fb, "WAIT", 0.2), contextlib.redirect_stdout(io.StringIO()) as out):
             config = self.folder / "config.toml"
             config.write_text(f'[matrix]\nhomeserver = "https://matrix.example.org"\ntoken = "x"\nbot_user_id = "{OWN}"\n[model_emoji]\nenabled = false\n'
                               f'[brief]\nrequired = {str(required).lower()}\n')
@@ -165,7 +196,16 @@ class SendTests(unittest.TestCase):
 
     def test_a_silent_bot_does_not_stop_the_answer(self):
         self.answer = Client()
+        told = self.run_it("brief", "zh", "--reply-to", "$ask")
+        self.assertIn("Ask once more", told)
+        self.assertNotIn("--brief-seen", told)
+        kept = json.loads((self.folder / "briefs.json").read_text())
+        self.send("$ask", "--brief-seen", next(iter(kept)))
+        self.assertEqual(self.sent, [])
+        self.assertIn("Ask once more", self.run_it("brief", "zh", "--reply-to", "$other"))
         told, mark = self.brief("$ask")
+        self.assertIn("allowed without a brief", (self.folder / "brief.log").read_text())
+        self.assertNotIn("@a", (self.folder / "brief.log").read_text())
         self.assertIn("Without her memory", told)
         self.send("$ask", "--brief-seen", mark)
         self.assertEqual(len(self.sent), 1)
