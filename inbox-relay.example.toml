@@ -1,0 +1,9 @@
+# ~/.config/inbox-relay/config.toml
+homeserver = "https://matrix.example.org"
+room = "!room:example.org"
+sender = "@inbox:example.org"          # only this account's messages are items
+token_file = "~/.config/matrix/inbox-token"
+hub = "https://hub.example.org/notify"  # takes {source, ttl, items}
+hub_token_file = "~/.config/message-hub/token"
+tab = "inbox-keeper"                    # herdr tab label, agent name, pane or session ID
+coordinator = "coordinator"             # gets the items when that tab is closed or busy, and those that nobody opens or finishes
