@@ -78,6 +78,40 @@ class PrivateWishTests(unittest.TestCase):
         self.assertEqual([(item["coordinator"], item["notice"].startswith("Private wish")) for item in told], [(1, True)])
         self.assertEqual(sorted(item["state"] for item in finder.list.rows() if item["cause"].startswith(ff.PRIVATE)), ["new", "told"])
 
+    def test_no_other_entry_keeps_the_words(self):
+        words = "Please remove my work credited to Alice Example; the page is broken"
+        asked = row(words, sender="@a:example.org", event=ASKED, reply_to="")
+        together = self.finder()
+        together.keep(ff.chat_hits([asked, row(self.LINE)], [], together.settings, BOT))
+        apart = self.finder()
+        apart.keep(ff.chat_hits([asked], [], apart.settings, BOT))
+        self.assertIn("Alice", apart.list.sightings(1)[0]["text"])
+        apart.keep(ff.chat_hits([asked, row(self.LINE)], [], apart.settings, BOT))
+        for finder in (together, apart):
+            kept = [dict(item) for found in finder.list.rows(True) for item in finder.list.sightings(found["id"])]
+            self.assertTrue(kept)
+            self.assertEqual({(item["text"], item["room"]) for item in kept}, {("", "")})
+
+    def test_a_wish_in_the_thread_of_a_vote_is_kept(self):
+        finder = self.finder()
+        with finder.store.db:
+            finder.store.db.execute("CREATE TABLE asks(event_id TEXT)")
+            finder.store.db.execute("CREATE TABLE ask_posts(event_id TEXT)")
+            finder.store.db.execute("INSERT INTO ask_posts VALUES('$vote')")
+            finder.store.db.execute("INSERT INTO links VALUES(?,'$vote',?,0,0)", (ASKED, NOW))
+        finder.keep(ff.chat_hits([row("這一輪的時間到了，請您再叫本鯨一次。"), row(self.LINE, event="$e2")], [], finder.settings, BOT))
+        self.assertEqual([item["cause"].startswith(ff.PRIVATE) for item in finder.list.rows()], [True])
+
+    def test_an_open_wish_keeps_its_link_however_old(self):
+        finder = self.finder()
+        old = NOW - (fr.KEEP_DAYS + 5) * 24 * ff.HOUR
+        finder.keep(ff.chat_hits([row(self.LINE, ts=old)], [], finder.settings, BOT))
+        finder.list.prune()
+        self.assertEqual(len(finder.list.sightings(1)), 1)
+        finder.list.move(1, "ignored")
+        finder.list.prune()
+        self.assertEqual(finder.list.sightings(1), [])
+
     def test_every_language_of_the_bot_and_no_one_else(self):
         for line in ("您的這個願望已經轉給管理網站的人了，之後會給您答覆 🐳", "このご希望はサイトを運営している人に伝えました。あとでお返事しますね 🐳",
                      "이 요청은 사이트를 운영하는 사람에게 전했어요. 나중에 답을 드릴게요 🐳", "Mong muốn này đã được chuyển tới người điều hành trang, sẽ có trả lời sau 🐳",

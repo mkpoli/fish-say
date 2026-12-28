@@ -438,7 +438,7 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
             wish = row.get("reply_to") or row["event_id"]
             key = hashlib.sha256(str(wish).encode()).hexdigest()[:8]
             hits.append(Hit(f"{PRIVATE}{key}", "A private wish about somebody's own work or name", "",
-                            **{**place, "event": wish, "asked": wish, "text": "", "words": False}))
+                            **{**place, "event": wish, "asked": wish, "room": "", "text": "", "words": False}))
             continue
         if writes is not None and _RAN_OUT_RE.search(body):
             saved = any(0 <= row["ts_ms"] - ts < 300_000 for ts in writes)
@@ -456,7 +456,9 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
         elif _NO_TOOL_RE.search(body):
             hits.append(Hit(f"no-tool:{repo}", f"The bot has no way to change something in {repo or 'its project'}",
                             settings.bot_repo, need=2, **place))
-    return hits
+    # The same message may also read as a report. That entry would hold its words, so there is none.
+    private = {hit.event for hit in hits if hit.cause.startswith(PRIVATE)}
+    return [hit for hit in hits if hit.cause.startswith(PRIVATE) or not {hit.event, hit.asked} & private]
 
 
 # --- the list ------------------------------------------------------------------------------------
@@ -486,6 +488,9 @@ class Findings:
                 fresh = self.db.execute("INSERT OR IGNORE INTO sightings VALUES(?,?,?,?,?,?,?,?,?)", (
                     row["id"], mark, hit.ts, fr.clean_line(hit.room), hit.room_id, hit.event, hit.asked,
                     fr.clean_text(hit.text, TEXT), "" if hit.words else "real")).rowcount
+                if hit.cause.startswith(PRIVATE):
+                    # An earlier look may have listed the message before the bot answered it.
+                    self.db.execute("UPDATE sightings SET text='', room='' WHERE event=? OR asked=?", (hit.event, hit.event))
                 if fresh and row["state"] in ("live", "done") and hit.ts > row["live_ts"]:
                     self.db.execute("UPDATE findings SET state='new', back=back+1, again=0 WHERE id=?", (row["id"],))
 
@@ -540,8 +545,8 @@ class Findings:
     def prune(self) -> None:
         before = fr.now_ms() - fr.KEEP_DAYS * 24 * HOUR
         with self.db:
-            self.db.execute("DELETE FROM sightings WHERE ts<? AND finding IN (SELECT id FROM findings WHERE state NOT IN ('filed','live'))",
-                            (before,))
+            self.db.execute("DELETE FROM sightings WHERE ts<? AND finding IN (SELECT id FROM findings WHERE state NOT IN ('filed','live') "
+                            "AND NOT (cause LIKE ? AND state IN ('new','told')))", (before, f"{PRIVATE}%"))
 
 
 class Finder:
@@ -645,7 +650,8 @@ class Finder:
         # A look that was cut short, or a scan by hand, may have listed a request under another time.
         listed = {row[0] for row in self.store.db.execute(
             "SELECT s.event FROM sightings s JOIN findings f ON f.id=s.finding WHERE f.cause LIKE 'unanswered:%'")}
-        self.list.add(hit for hit in hits if not {hit.event, hit.asked} & votes
+        # A private wish may stand in the thread of a vote, and nobody else would pass it on.
+        self.list.add(hit for hit in hits if (hit.cause.startswith(PRIVATE) or not {hit.event, hit.asked} & votes)
                       and not (hit.cause.startswith("unanswered:") and hit.event in listed))
 
     def tell(self) -> None:
