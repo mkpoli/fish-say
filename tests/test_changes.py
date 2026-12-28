@@ -259,6 +259,16 @@ class Changing(Base):
         self.issues._taken()
         self.assertEqual(self.issues.closed_until, until)
 
+    def test_a_silent_chat_server_is_no_failure_of_github(self):
+        name, self.issues.name = self.issues.name, mock.Mock(side_effect=fi.ChatDown("chat server: HTTP 503"))
+        self.ask("edit", body="new words")
+        for _ in range(8):
+            self.soon()
+        self.assertEqual((self.answers(), self.github.writes), ([], []))
+        self.issues.name = name
+        self.soon()
+        self.assertEqual([answer["state"] for answer in self.answers()], ["done"])
+
     def test_only_the_bot_asks(self):
         self.ask("close", sender="@qq_1:example.org")
         self.ask("close", change_id="no")

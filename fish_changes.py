@@ -284,6 +284,10 @@ class Changes:
             url = done.result()
         except fi.Refused as error:
             self._set(row, state="refused", why=str(error), waits=0, told=0, tell=0)
+        except fi.ChatDown as error:
+            # The name of the member could not be looked up, so this was no try.
+            self.say(f"change of {row['place']} waits: {error}")
+            self._set(row, next=fr.now_ms() + fi.MINUTE)
         except fi.Limited as limit:
             self.issues._close(limit.wait)
             self._set(row, next=self.issues.closed_until, **self._late(row))

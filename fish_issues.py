@@ -265,8 +265,8 @@ class Issues:
     def tick(self) -> None:
         if self.job and self.job[1].done():
             number, done = self.job
-            self.job = None
             self._finish(number, done)
+            self.job = None  # Only now, so that a result the store did not take is taken in the next round.
         if fr.now_ms() < self.closed_until:
             with self.db:
                 self.db.execute("UPDATE issues SET state='late', why=?, told=0, tell=0 WHERE state='new' AND asked<=?", (FULL, fr.now_ms() - QUIET))
