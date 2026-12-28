@@ -33,7 +33,7 @@ class AtOnce:
 class Jobs(Base):
     def setUp(self):
         super().setUp()
-        self.states, self.asked_github = {}, []
+        self.states, self.titles, self.asked_github = {}, {}, []
         self.fresh()
 
     def fresh(self, **more):
@@ -44,7 +44,7 @@ class Jobs(Base):
         self.asked_github.append(ref)
         if ref not in self.states:
             raise OSError("down")
-        return self.states[ref]
+        return self.states[ref], self.titles.get(ref, "")
 
     def write(self, job="a/site#5", line="The table is made. Next: the page.", *, origin=OWNER, **more):
         fp.write(self.store.db, job, line, origin=origin, repos=REPOS, **more)
@@ -322,6 +322,16 @@ class Board(Jobs):
         self.progress.repos = frozenset({"a/ids"})
         self.rounds()
         self.assertNotIn("a/site#8", [job["id"] for job in self.boards()[-1]["jobs"]])
+
+    def test_a_job_without_a_title_takes_that_of_its_issue(self):
+        self.write("a/site#5")
+        self.write("a/site#6", title="白文表")
+        self.write("a/site#7")
+        self.states = dict.fromkeys(("a/site#5", "a/site#6", "a/site#7"), "open")
+        self.titles = {"a/site#5": "Table of names", "a/site#6": "Baiwen", "a/site#7": "See /home/someone/x"}
+        self.rounds()
+        self.assertEqual({job["id"]: job["title"] for job in self.boards()[-1]["jobs"]},
+                         {"a/site#5": "Table of names", "a/site#6": "白文表", "a/site#7": "a/site#7"})
 
     def test_a_title_that_may_not_be_read_out_is_left_out(self):
         fi.make_tables(self.store.db)
