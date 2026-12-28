@@ -47,8 +47,9 @@ def folder_path(value: Any) -> Path:
 
 
 def unit_line(name: str, what: str, folder: Path, program: Sequence[str], *, seconds: int, memory: str, tasks: int, reads: Sequence[Path] = (),
-              writes: Sequence[Path] = (), network: bool = False) -> list[str]:
-    """The whole call: a unit without home folder, keys or sockets of the session that may write into the named folders only."""
+              writes: Sequence[Path] = (), network: bool = False, awaited: bool = False) -> list[str]:
+    """The whole call: a unit without home folder, keys or sockets of the session that may write into the named folders only.
+    Work that a member waits for, `awaited`, stays out of the slice of long jobs, which gets little of a busy processor."""
     names = Path("/etc/resolv.conf").resolve()
     if network and names.is_relative_to("/mnt"):
         # Under WSL the address of the name server is kept there.
@@ -57,10 +58,10 @@ def unit_line(name: str, what: str, folder: Path, program: Sequence[str], *, sec
         **({} if network else {"PrivateNetwork": "yes"}), "RestrictAddressFamilies": "AF_INET AF_INET6 AF_UNIX AF_NETLINK" if network else "AF_NETLINK",
         "NoNewPrivileges": "yes", "ProtectSystem": "strict", "ProtectHome": "tmpfs", "PrivateTmp": "yes",
         "TemporaryFileSystem": "/mnt:ro", "InaccessiblePaths": "-/run/docker.sock -/run/dbus -/run/WSL -/run/tailscale -/run/podman -/run/containerd", "MemoryMax": memory, "MemorySwapMax": "0", "TasksMax": str(tasks),
-        "RuntimeMaxSec": str(seconds), "TimeoutStopSec": "2", "WorkingDirectory": str(folder),
+        "RuntimeMaxSec": str(seconds), "TimeoutStopSec": "2", **({"CPUQuota": "400%"} if awaited else {}), "WorkingDirectory": str(folder),
     }
     return ["systemd-run", "--user", "--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no", f"--unit={name}", f"--description={what}",
-            "--slice=batch.slice", *(f"--property={key}={value}" for key, value in limits.items()),
+            f"--slice={'app' if awaited else 'batch'}.slice", *(f"--property={key}={value}" for key, value in limits.items()),
             *(f"--property=BindPaths={path}" for path in (folder, *writes)), *(f"--property=BindReadOnlyPaths={path}" for path in reads), "--",
             "/usr/bin/env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin", f"HOME={folder}", "LANG=C.UTF-8", *program]
 

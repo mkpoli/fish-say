@@ -166,6 +166,12 @@ class Looking(Base):
             self.assertLess(len(json.dumps(done, ensure_ascii=False).encode()), 55_000)
         self.assertEqual(self.whys(), [])
 
+    def test_a_reading_that_a_member_waits_for_is_not_among_the_long_jobs(self):
+        folder = Path("/tmp/x")
+        awaited, long = (fu.unit_line("u", "w", folder, ["true"], seconds=9, memory="1M", tasks=9, awaited=one) for one in (True, False))
+        self.assertTrue({"--slice=app.slice", "--property=CPUQuota=400%", "--property=MemoryMax=1M"} <= set(awaited))
+        self.assertIn("--slice=batch.slice", long)
+
     def test_a_link_is_whole_or_left_out(self):
         self.ask()
         long = "https://han.mkpo.li/?q=" + "%E5%AD%97" * 50
