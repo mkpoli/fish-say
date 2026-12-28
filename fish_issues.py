@@ -135,7 +135,7 @@ class GitHub:
             raise GhError("unreadable answer") from None
 
     def comment(self, place: str, body: str) -> int:
-        """Write a comment on an issue and give its ID."""
+        """Write a comment on an issue or a pull request, open or closed, and give its ID."""
         repo, _, on = place.partition("#")
         try:
             issue = self._api(f"repos/{repo}/issues/{on}")
@@ -143,10 +143,10 @@ class GitHub:
             if "HTTP 404" in str(error) or "HTTP 410" in str(error):
                 raise Refused(f"there is no issue {place}") from None
             raise
-        if not isinstance(issue, dict) or "pull_request" in issue or issue.get("locked") or issue.get("state") == "closed":
-            raise Refused(f"{place} is closed, locked or a pull request")
+        if not isinstance(issue, dict) or issue.get("locked"):
+            raise Refused(f"{place} is locked")
         # GitHub answers for an issue that was moved with the one in its new repository, which may not be on the list.
-        if str(issue.get("html_url")).casefold() != f"https://github.com/{repo}/issues/{on}".casefold():
+        if str(issue.get("html_url")).casefold() != f"https://github.com/{repo}/{'pull' if 'pull_request' in issue else 'issues'}/{on}".casefold():
             raise Refused(f"{place} was moved to another repository")
         return self._post(f"repos/{repo}/issues/{on}/comments", {"body": body}, "id")
 
@@ -302,7 +302,7 @@ class Issues:
             return
         # Written down before anything is sent: after a stop in the middle, the mark shows whether the issue exists.
         self._set(row, state="opening", why="", tries=row["tries"] + 1)
-        self.job = row["id"], self.pool.submit(self._work, dict(row), f"<!-- from-chat {row['mark']} -->")
+        self.job = row["id"], self.pool.submit(self._work, dict(row), f"{fr.CHAT_MARK} {row['mark']} -->")
 
     def _work(self, row: Mapping[str, Any], mark: str) -> int:
         """In the other thread: no access to the store. The number of the issue or comment."""
