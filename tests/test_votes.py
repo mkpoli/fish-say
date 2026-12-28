@@ -38,6 +38,7 @@ class VoteClient(FakeClient):
         self.closed = False
         self.lost = False
         self.deleted = set()
+        self.said = {}
         self.down = False
 
     def request(self, method, path, *, data=None, content_type=None, timeout=20.0):
@@ -56,7 +57,7 @@ class VoteClient(FakeClient):
             wrote = {**self.wrote, **{event["event_id"]: event["sender"] for event in self.earlier}}
             return 200, json.dumps({
                 "sender": wrote.get(plain.rsplit("/", 1)[1]),
-                "content": {} if plain.rsplit("/", 1)[1] in self.deleted else {"body": "x"}}).encode()
+                "content": {} if plain.rsplit("/", 1)[1] in self.deleted else self.said.get(plain.rsplit("/", 1)[1], {"body": "x"})}).encode()
         if method == "GET" and "/messages?dir=b" in plain and self.down:
             raise TimeoutError
         if method == "GET" and "/messages?dir=b" in plain and self.closed:
@@ -1060,6 +1061,90 @@ class Course(Base):
         self.assertEqual(self.approve(), "open")
         self.github.error = None
         self.assertEqual(self.tick(), "approved")
+
+    def edits(self):
+        return [(path, content) for path, content in self.client.sent if "m.new_content" in content]
+
+    def test_a_question_ends_with_its_pull_request(self):
+        for now, state, line in (("MERGED", "merged", "✅ 已合併"), ("CLOSED", "closed", "已關閉，沒有合併")):
+            for before in ("open", "approved", "coordinator"):
+                with self.subTest(now, before=before):
+                    self.setUp()
+                    if before != "open":
+                        self.votes.move(self.q, before, "settled by the coordinator")
+                    self.hear(message("$words", "字有點小？", to="$q", sender=SECOND))
+                    said, told, votes = len(self.client.sent), self.notices(), [tuple(vote) for vote in self.votes.votes(self.q)]
+                    self.client.wrote["$q"], self.github.now = BOT, now
+                    self.client.said["$q"] = {"msgtype": "m.text", "body": "> <@a:b> 前面\n\n新的頁面", "formatted_body": "<mx-reply>前面</mx-reply><b>新的頁面</b>",
+                                              "m.mentions": {"user_ids": [MEMBER]}, "m.relates_to": {"m.in_reply_to": {"event_id": "$x"}}}
+                    self.assertEqual(self.tick(6), state)
+                    self.assertEqual(self.tick(3000), state)
+                    self.assertEqual((self.notices(), [tuple(vote) for vote in self.votes.votes(self.q)]), (told, votes))
+                    self.assertEqual(len(self.client.sent), said + 1)
+                    path, content = self.edits()[0]
+                    self.assertTrue(path.endswith(f"/over-{self.q}-{state}"))
+                    self.assertEqual(content["m.new_content"]["body"], f"新的頁面\n\n{line}")
+                    self.assertEqual(content["m.new_content"]["formatted_body"], f"<b>新的頁面</b><br><br>{line}")
+                    self.assertEqual((content["m.mentions"], content[fv.QUIET_EDIT_KEY], content[fr.RELAY_KEY]), ({}, True, True))
+                    self.assertEqual(content["m.relates_to"], {"rel_type": "m.replace", "event_id": "$q"})
+
+    def test_every_language_has_its_last_line(self):
+        for lines in fv._OVER.values():
+            self.assertEqual(set(lines), set(fv._REMIND))
+
+    def test_a_merge_is_seen_before_a_reminder_or_a_notice(self):
+        for what in ("reminder", "coordinator", "blocked"):
+            with self.subTest(what):
+                self.setUp()
+                self.github.now = "MERGED"
+                if what == "coordinator":
+                    self.votes.db.execute("UPDATE asks SET reminded=?", (self.now,))
+                if what == "blocked":
+                    self.hear(reaction("$a", "👍"))
+                    self.github.error = fv.VoteError("merged already")
+                self.now += 31 * MINUTE if what == "blocked" else 25 * fv.HOUR
+                self.votes._started = 0
+                self.votes._polled[self.q] = fv.time.monotonic()
+                self.votes.tick()
+                self.assertEqual((self.votes.ask(self.q)["state"], self.notices(), self.client.sent), ("merged", [], []))
+
+    def test_a_silent_github_ends_nothing(self):
+        with mock.patch.object(self.github, "state", side_effect=fv.NotYet("no answer")):
+            self.hear(reaction("$a", "👍"))
+            self.assertEqual(self.tick(31), "approved")
+
+    def test_the_last_line_is_tried_again_and_not_for_ever(self):
+        self.client.wrote["$q"], self.client.said["$q"], self.github.now = BOT, {"msgtype": "m.text", "body": "新的頁面"}, "MERGED"
+        self.client.fail = True
+        self.assertEqual(self.tick(6), "merged")
+        self.client.fail = False
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.edits()), 1)
+        self.votes._unmarked[self.q] = fv.time.monotonic() - 3601
+        self.client.fail = True
+        self.tick()
+        self.assertEqual(self.votes._unmarked, {})
+
+    def test_the_last_line_comes_after_a_restart_too(self):
+        self.client.wrote["$q"], self.client.said["$q"], self.github.now = BOT, {"msgtype": "m.text", "body": "新的頁面"}, "MERGED"
+        self.client.fail = True
+        self.tick(6)
+        self.client.fail = False
+        self.make()
+        self.tick()
+        self.assertEqual(len(self.edits()), 1)
+        self.now += 2 * fv.HOUR
+        self.make()
+        self.tick()
+        self.assertEqual(len(self.edits()), 1)
+
+    def test_a_closed_question_may_be_asked_again(self):
+        self.github.now = "CLOSED"
+        self.assertEqual(self.tick(6), "closed")
+        self.github.now, self.github.same = "OPEN", True
+        again = self.question("$again")
+        self.assertEqual((self.votes.ask(self.q)["state"], self.votes.ask(again)["state"]), ("replaced", "open"))
 
     def test_one_reminder_then_the_coordinator(self):
         self.tick(25 * 60)
