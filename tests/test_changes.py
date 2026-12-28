@@ -3,6 +3,7 @@
 import concurrent.futures
 import json
 import re
+import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -30,7 +31,7 @@ class AtOnce:
 
 class FakeGitHub(fc.GitHub):
     def __init__(self):
-        self.writes, self.down, self.edited = [], None, None
+        self.writes, self.down, self.edited, self.renamed, self.trouble = [], None, None, 0, {}
         self.items = {
             "repos/a/site/issues/5": self.issue(5, f"old text\n\n{FOOT}", labels=[{"name": "bug"}, {"name": "hold"}]),
             "repos/a/site/issues/6": self.issue(6, "a person's text"),
@@ -45,7 +46,7 @@ class FakeGitHub(fc.GitHub):
 
     @staticmethod
     def issue(number, body, labels=()):
-        return {"html_url": f"https://github.com/a/site/issues/{number}", "body": body, "author_association": "OWNER", "labels": list(labels)}
+        return {"html_url": f"https://github.com/a/site/issues/{number}", "title": f"title {number}", "body": body, "author_association": "OWNER", "labels": list(labels)}
 
     @staticmethod
     def comment(number, body):
@@ -55,8 +56,14 @@ class FakeGitHub(fc.GitHub):
         if self.down:
             raise self.down
         if path == "graphql":
-            return {"data": {"node": {"lastEditedAt": self.edited}}}
+            return {"data": {"node": {"lastEditedAt": self.edited, "timelineItems": {"totalCount": self.renamed}}}}
         if content is not None:
+            if path in self.trouble:
+                raise self.trouble.pop(path)
+            if method == "PATCH":
+                self.items[path] = {**self.items[path], **content}
+                self.edited = "now" if "body" in content else self.edited
+                self.renamed += "title" in content
             self.writes.append((method, path, content))
             return {}
         if path not in self.items:
@@ -160,7 +167,6 @@ class Changing(Base):
 
     def test_what_somebody_corrected_by_hand_stays(self):
         self.ask("edit", body="first change")
-        self.github.items["repos/a/site/issues/5"]["body"], self.github.edited = self.github.writes[0][2]["body"], "2026-12-29T00:00:00Z"
         self.ask("edit", body="second change")
         self.assertEqual(self.answers()[-1]["state"], "done")
         self.github.items["repos/a/site/issues/5"]["body"] = f"corrected by a person\n\n{FOOT}"
@@ -168,6 +174,47 @@ class Changing(Base):
         self.ask("edit_comment", comment=50, body="other words")
         self.assertEqual([a["why"] for a in self.answers()[-2:]], ["changed by hand since; write a comment"] * 2)
         self.assertEqual(len(self.github.writes), 2)
+
+    def test_a_text_put_back_by_hand_to_an_older_one_stays(self):
+        self.ask("edit", body="one")
+        self.ask("edit", body="two")
+        self.github.items["repos/a/site/issues/5"]["body"] = self.github.writes[0][2]["body"]
+        self.ask("edit", body="three")
+        self.assertEqual((len(self.github.writes), self.answers()[-1]["state"]), (2, "refused"))
+
+    def test_a_title_changed_by_hand_stays(self):
+        self.ask("edit", title="ours")
+        self.ask("edit", title="ours again")
+        self.github.items["repos/a/site/issues/5"]["title"] = "of a person"
+        self.ask("edit", title="ours once more")
+        self.assertEqual([a["state"] for a in self.answers()], ["done", "done", "refused"])
+
+    def test_a_trouble_after_the_text_was_written(self):
+        labels = "repos/a/site/issues/5/labels"
+        for error, state in ((fi.GhError("HTTP 502"), "done"), (fi.GhError("gh: Validation Failed (HTTP 422)"), "refused")):
+            self.github.trouble[labels] = error
+            self.ask("edit", body=f"text before {error}", add_labels=["data"])
+            self.soon()
+            self.assertEqual(self.answers()[-1]["state"], state)
+        self.ask("edit", body="the next one")
+        self.assertEqual(self.answers()[-1]["state"], "done")
+
+    def test_a_stop_right_after_the_writing(self):
+        with mock.patch.object(self.changes, "_finish", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.ask("edit", body="written once")
+        self.fresh()
+        self.rounds()
+        self.assertEqual([a["state"] for a in self.answers()], ["done"])
+
+    def test_a_store_that_is_locked_for_a_moment_loses_no_result(self):
+        real = self.changes._finish
+        with mock.patch.object(self.changes, "_finish", side_effect=[sqlite3.OperationalError("locked"), None]) as finish:
+            finish.side_effect = lambda *args, first=[True]: real(*args) if not first or not first.pop() else (_ for _ in ()).throw(sqlite3.OperationalError("locked"))
+            self.ask("edit", body="written once", rounds=1)
+            with self.assertRaises(sqlite3.OperationalError):
+                self.changes.tick()
+            self.rounds()
+        self.assertEqual((len(self.github.writes), [a["state"] for a in self.answers()]), (1, ["done"]))
 
     def test_a_repository_that_was_taken_off_the_list(self):
         self.ask("close", rounds=0)
