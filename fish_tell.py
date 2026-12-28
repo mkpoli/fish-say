@@ -27,7 +27,7 @@ PAUSES = (1, 5, 15, 60)  # minutes after each failure, and then the last one aga
 KEEP = 30 * 86_400_000
 OPEN = 14 * 86_400  # seconds the hub keeps a matter together
 MAX_BODY = 1900  # the hub cuts at 2000
-MAX_ITEMS = 200
+LINK_RE = re.compile(r"https://([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)((?:/[^\s\\]*)?)")
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{3,63}")
 
 
@@ -96,13 +96,10 @@ def message(item: Mapping[str, Any], settings: Settings, hour: int) -> dict[str,
     left += more if isinstance(more, int) and not isinstance(more, bool) and 0 < more < 100_000 else 0
     links = []
     for link in (item.get("links") if isinstance(item.get("links"), list) else [])[:4]:
-        try:
-            parts = urllib.parse.urlsplit(link) if isinstance(link, str) and len(link) <= 500 else None
-            host = (parts.hostname or "") if parts and parts.scheme == "https" and parts.username is None else ""
-        except ValueError:
-            continue
-        if any(host == own or host.endswith("." + own) for own in settings.link_hosts):
-            links.append({"label": host + parts.path[-24:] if len(parts.path) > 1 else host, "url": link})
+        found = LINK_RE.fullmatch(link) if isinstance(link, str) and len(link) <= 500 else None
+        host = found[1].lower() if found else ""
+        if found and any(host == own or host.endswith("." + own) for own in settings.link_hosts):
+            links.append({"label": host + found[2][-24:] if len(found[2]) > 1 else host, "url": link})
     start, end = settings.quiet
     return {
         "key": item["id"], "title": f"大肥魚：{line('who') or '成員'}在{line('room') or '聊天室'}", "body": body + (f"\n另有{left}條" if left else ""),
@@ -144,20 +141,23 @@ class Tell:
             return
         self.at, self.items, now = at, {}, fr.now_ms()
         with self.db:
-            for item in content["items"][:MAX_ITEMS]:
+            for item in content["items"]:
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not ID_RE.fullmatch(item["id"]):
                     continue
                 version = item.get("version")
                 if not isinstance(version, int) or isinstance(version, bool) or not 0 < version < 1 << 31:
                     continue
-                self.items[item["id"]] = item
+                if version > self.items.get(item["id"], {"version": 0})["version"]:
+                    self.items[item["id"]] = item
                 self.db.execute("INSERT INTO tells(id,version,at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version, state='new', tries=0, "
                                 "next=0, at=excluded.at WHERE excluded.version>version", (item["id"], version, now))
-            self.db.execute("DELETE FROM tells WHERE at<?", (now - KEEP,))
+            for row in self.db.execute("SELECT id FROM tells WHERE at<?", (now - KEEP,)).fetchall():
+                if row["id"] not in self.items:
+                    self.db.execute("DELETE FROM tells WHERE id=?", (row["id"],))
 
     def _due(self, now: int) -> list[sqlite3.Row]:
         rows = self.db.execute("SELECT * FROM tells WHERE sent<version AND next<=? ORDER BY next, at", (now,)).fetchall()
-        return [row for row in rows if row["id"] in self.items]
+        return [row for row in rows if self.items.get(row["id"], {}).get("version") == row["version"]]
 
     def tick(self) -> None:
         now = fr.now_ms()

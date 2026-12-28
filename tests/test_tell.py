@@ -137,6 +137,23 @@ class Telling(Base):
         self.rounds()
         self.assertEqual((len(self.requests), self.told()), (1, {"abcd": (2, "sent")}))
 
+    def test_the_newest_of_two_versions_in_one_list(self):
+        self.give(item(version=2, what="new"), item(what="old"))
+        self.assertEqual([request["items"][0]["body"] for request in self.requests], ["new"])
+
+    def test_a_long_outage_and_a_long_list_lose_nothing(self):
+        self.down = OSError("HTTP 502")
+        many = [item(id=f"item{number}") for number in range(250)]
+        self.give(*many)
+        with self.store.db:
+            self.store.db.execute("UPDATE tells SET at=1, next=0")
+        self.down = None
+        self.give(*many)
+        self.rounds(600)
+        self.later()  # For the one that was on its way when the hub came back.
+        self.assertEqual(set(self.told().values()), {(1, "sent")})
+        self.assertEqual(len(self.told()), 250)
+
     def test_what_is_no_list_does_no_harm(self):
         for content in (None, [], {}, {"at": 1, "items": {}}, {"at": "1", "items": []}, {"at": 1, "items": [None, {}, item(id="../x"), item(version="1"), item(version=True)]}):
             self.tell.hear(content)
@@ -159,9 +176,9 @@ class Message(unittest.TestCase):
         self.assertEqual((made["priority"], made["url"].split("/")[2]), ("normal", "matrix.to"))
 
     def test_only_known_hosts_are_linked(self):
-        links = ["https://rare.example.org/a", "https://evil.test/", "http://github.com/a", "https://github.com@evil.test/", "https://notexample.org/", "https://[x", 5]
+        links = ["https://rare.example.org/a", "https://evil.test/", "http://github.com/a", "https://github.com@evil.test/", "https://notexample.org/", "https://[x", 5, "https://evil.test\\.github.com/a", "https://evil.test#.github.com"]
         found = [ft.message(item(links=[link]), SETTINGS, 12).get("links") for link in links]
-        self.assertEqual([bool(links) for links in found], [True] + [False] * 6)
+        self.assertEqual([bool(links) for links in found], [True] + [False] * 8)
 
     def test_control_characters_and_line_breaks_in_a_name(self):
         made = ft.message(item(who="Rea\x1b[31mder\nX", what="one\u202etwo"), SETTINGS, 3)
