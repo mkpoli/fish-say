@@ -89,8 +89,12 @@ class PrivateWishTests(unittest.TestCase):
         apart.keep(ff.chat_hits([asked, row(self.LINE)], [], apart.settings, BOT))
         for finder in (together, apart):
             kept = [dict(item) for found in finder.list.rows(True) for item in finder.list.sightings(found["id"])]
-            self.assertTrue(kept)
-            self.assertEqual({(item["text"], item["room"]) for item in kept}, {("", "")})
+            self.assertEqual([(item["text"], item["room"], item["event"]) for item in kept], [("", "", ASKED)])
+            raw = [tuple(item) for item in finder.store.db.execute("SELECT text, room FROM sightings")]
+            self.assertEqual(set(raw), {("", "")})
+            finder.keep([ff.Hit("unanswered:x", "Requests", "requests", NOW, words, event=ASKED, asked=ASKED, room="#zh", words=True)])
+            self.assertEqual(len(finder.store.db.execute("SELECT 1 FROM sightings").fetchall()), len(raw))
+            self.assertTrue(all(item["cause"].startswith(ff.PRIVATE) for item in finder.list.due()))
 
     def test_a_wish_in_the_thread_of_a_vote_is_kept(self):
         finder = self.finder()

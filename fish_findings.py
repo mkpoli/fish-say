@@ -456,9 +456,7 @@ def chat_hits(rows: list[Mapping[str, Any]], writes: list[int] | None, settings:
         elif _NO_TOOL_RE.search(body):
             hits.append(Hit(f"no-tool:{repo}", f"The bot has no way to change something in {repo or 'its project'}",
                             settings.bot_repo, need=2, **place))
-    # The same message may also read as a report. That entry would hold its words, so there is none.
-    private = {hit.event for hit in hits if hit.cause.startswith(PRIVATE)}
-    return [hit for hit in hits if hit.cause.startswith(PRIVATE) or not {hit.event, hit.asked} & private]
+    return hits
 
 
 # --- the list ------------------------------------------------------------------------------------
@@ -479,7 +477,12 @@ class Findings:
 
     def add(self, hits: Iterable[Hit]) -> None:
         with self.db:
-            for hit in hits:
+            for hit in sorted(hits, key=lambda hit: not hit.cause.startswith(PRIVATE)):
+                if not hit.cause.startswith(PRIVATE) and self.db.execute(
+                        "SELECT 1 FROM sightings s JOIN findings f ON f.id=s.finding WHERE f.cause LIKE ? AND s.event IN (?,?) AND s.event<>''",
+                        (f"{PRIVATE}%", hit.event, hit.asked)).fetchone():
+                    # The same message may also read as a report or as unanswered. That entry would hold its words, so there is none.
+                    continue
                 state = {LIMIT: "limit", OUTSIDE: "outside"}.get(hit.kind, "new")
                 self.db.execute("INSERT OR IGNORE INTO findings(cause, title, repo, kind, need, state) VALUES(?,?,?,?,?,?)",
                                 (hit.cause, hit.title, hit.repo, hit.kind, hit.need, state))
@@ -490,7 +493,8 @@ class Findings:
                     fr.clean_text(hit.text, TEXT), "" if hit.words else "real")).rowcount
                 if hit.cause.startswith(PRIVATE):
                     # An earlier look may have listed the message before the bot answered it.
-                    self.db.execute("UPDATE sightings SET text='', room='' WHERE event=? OR asked=?", (hit.event, hit.event))
+                    self.db.execute("UPDATE sightings SET text='', room='', verdict='not' WHERE finding<>? AND (event=? OR asked=?)",
+                                    (row["id"], hit.event, hit.event))
                 if fresh and row["state"] in ("live", "done") and hit.ts > row["live_ts"]:
                     self.db.execute("UPDATE findings SET state='new', back=back+1, again=0 WHERE id=?", (row["id"],))
 
@@ -782,7 +786,7 @@ def cmd_findings(args: Any, cfg: Any, rooms: Callable[[int], list[Mapping[str, A
     row = found.get(args.finding)
     if row is None:
         sys.exit(f"no failure {args.finding}")
-    if row["cause"].startswith(PRIVATE) and (args.issue or args.live or args.done):
+    if row["cause"].startswith(PRIVATE) and (args.issue or args.live or args.done or args.limit):
         sys.exit("a private wish gets no issue. Once the member has the answer: --ignore ANSWERED")
     if args.issue:
         if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+", args.issue):
