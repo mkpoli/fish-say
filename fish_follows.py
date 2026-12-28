@@ -30,7 +30,8 @@ _SORRY_RE = re.compile(r"抱歉|對不起|对不起|不好意思|拍謝|すみ�
 _CHANGE_RE = re.compile(r"上線|上线|合併|合并|併入|并入|更正|修正|訂正|改好|修好|改成|改為|改为|發出|发出|寄出|送出|發佈|發布|发布|公開|公开|更新|反映|マージ|直しました|直りました|送りました|送信"
                         r"|공개|반영|병합|수정|정정|고쳤|보냈|올렸|올라갔|đã (?:lên|sửa|gộp|gửi|đăng|cập nhật)"
                         r"|\b(?:live|online|merged|corrected|fixed|sent|published|deployed|released|updated)\b", re.IGNORECASE)
-_LINK_RE = re.compile(r"https?://[^\s\"'“”‘’「」『』<>\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+")
+# Other scripts belong to a link right behind a slash or an equals sign; elsewhere the text goes on.
+_LINK_RE = re.compile(r"https?://(?:[^\s\"'“”‘’「」『』<>\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]|(?<=[/=])[\u3041-\u9fff\uac00-\ud7af]+)+")
 _NUMBER_RE = re.compile(r"(?:(?<![a-zA-Z0-9])[-+])?\d+(?:[.,]\d+)*")
 _QUOTED_RE = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|\"[^\"\n]*\"|《[^》]*》")
 _NAME_RE = re.compile(r"@[a-z0-9._=/+-]+:[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?|@[^\s，,、：:]{1,40}?(?:老師|老师|さん|님)|@[^\s，,、：:]{1,40}")
@@ -46,7 +47,7 @@ def language(text: str) -> str:
     own = _QUOTED_RE.sub(" ", _NAME_RE.sub(" ", _LINK_RE.sub(" ", text)))
     text = own if re.search(r"[^\W\d_]{2}", own) else text
     found = fish_allow.language_of(text)
-    if found == "ja" and re.search(r"[這这的了裏裡在]", text) and 5 * len(re.findall(r"[\u3041-\u30fa]", text)) < len(re.findall(r"[\u3400-\u9fff]", text)):
+    if found == "ja" and re.search(r"[這这的了裏裡]", text) and 5 * len(re.findall(r"[\u3041-\u30fa]", text)) < len(re.findall(r"[\u3400-\u9fff]", text)):
         # A Chinese sentence may name a few kana.
         found = fish_allow.language_of(re.sub(r"[\u3041-\u30fa]", "", text))
     if found in ("zh-Hant", "zh-Hans"):
@@ -61,7 +62,7 @@ def _plain(text: str) -> str:
 
 def _said_already(body: str, answer: str) -> bool:
     """Whether the answer holds the same words in the same order, whatever the signs between them."""
-    own, known = (" ".join(re.findall(f"[{_CJK}]|[^\\W\\d_{_CJK}]+|{_NUMBER_RE.pattern}", _plain(text))) for text in (body, answer))
+    own, known = (" ".join(re.findall(f"[{_CJK}]|[^\\W\\d_{_CJK}]+(?:[-_][^\\W\\d_{_CJK}]+)*|{_NUMBER_RE.pattern}", _plain(text))) for text in (body, answer))
     return not own or f" {own} " in f" {known} "
 
 
@@ -91,7 +92,7 @@ def follow(body: str, kind: str, answers: Sequence[str], *, attached: bool = Fal
     known, known_facts = map(set.union, *map(_parts, answers))
     # A correction may lie in one sign or in a word left out, so there only the same words in a row are a repetition.
     old = len(words - known) < max(1, NEW_PART * len(words)) if kind == "adds" else all(
-        any(_said_already(sentence, answer) for answer in answers) for sentence in re.split(r"[。！？!?\n]|\.(?:\s|$)", body))
+        any(_said_already(sentence, answer) for answer in answers) for sentence in re.split(r"[。！？；;!?\n]|\.(?:\s|$)", body))
     if old and not attached and not facts - known_facts:
         raise ValueError("it only repeats what the chat bot has said. Send the new part alone, or nothing")
     if kind == "corrects" and _SORRY_RE.search(body) and any(map(_SORRY_RE.search, answers)):
