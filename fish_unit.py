@@ -126,7 +126,7 @@ class Work:
                 state TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '{{}}', person TEXT NOT NULL DEFAULT '', begun INTEGER NOT NULL DEFAULT 0,
                 ended INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 1, tell INTEGER NOT NULL DEFAULT 0);
         """)
-        cut = self.db.execute(f"SELECT * FROM {self.kind} WHERE state NOT IN ('done','failed') AND (state<>'waiting' OR asked<?)", (fr.now_ms() - WAIT_AGE,)).fetchall()
+        cut = self.db.execute(f"SELECT * FROM {self.kind} WHERE state NOT IN ('done','failed') AND (state<>'waiting' OR asked<=?)", (fr.now_ms() - (0 if once else WAIT_AGE),)).fetchall()
         if cut:
             self.stop()
         for row in cut:
@@ -157,16 +157,16 @@ class Work:
             self._fail(number, "invalid")
         elif self.once:
             self._fail(number, "tool")
-        elif self.now:
+        else:
             # The bot hears that its request has arrived, and how many are before it.
             self._set(number, told=0, tell=1)
-        else:
-            self._next()
+            if not self.now:
+                self._next()
 
     def _next(self) -> None:
         row = self.db.execute(f"SELECT * FROM {self.kind} WHERE state='waiting' ORDER BY asked, rowid LIMIT 1").fetchone()
         if row:
-            self._set(row["id"], state="asked")
+            self._set(row["id"], state="asked", told=1, tell=0)
             self.now = row["id"]
             self.job = self.pool.submit(self._writer, row["room_id"], row["event_id"], row["asked"])
 

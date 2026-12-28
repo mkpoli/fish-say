@@ -254,6 +254,22 @@ class Looking(Base):
         self.assertEqual([answer["look_id"][-1] for answer in self.answers() if answer["state"] == "done"], ["1", "2", "3"])
         self.assertEqual([answer.get("ahead") for answer in self.answers() if answer["look_id"][-1] == "3"], [2, None, None])
 
+    def test_a_request_right_after_a_restart_hears_that_it_waits(self):
+        self.ask()
+        self.ask(2)
+        self.fresh()
+        self.ask(3)
+        self.rounds(6)
+        self.assertEqual([answer.get("ahead") for answer in self.answers() if answer["look_id"][-1] == "3"], [1])
+
+    def test_a_single_pass_leaves_nobody_waiting(self):
+        self.ask()
+        self.ask(2)
+        self.fresh(once=True)
+        self.looks.tick()
+        self.looks.finish()
+        self.assertEqual(self.whys(), ["tool", "tool"])
+
     def test_who_waits_goes_on_after_a_restart_and_after_a_failure(self):
         self.ask()
         self.ask(2)
