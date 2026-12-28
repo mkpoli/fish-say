@@ -167,6 +167,15 @@ class GitHub(fv.GitHub):
     def head(self, repo: str, number: int) -> str:
         return str(self._json("pr", "view", str(number), "-R", repo, "--json", "headRefOid")["headRefOid"])
 
+    def replaced(self, repo: str, number: int) -> int:
+        """When its commits were last replaced by others, possibly older ones, in milliseconds."""
+        owner, name = repo.split("/")
+        found = self._json("api", "graphql", "-f", "query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+                           "pullRequest(number:$number){timelineItems(last:1,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){nodes{"
+                           "... on HeadRefForcePushedEvent{createdAt}}}}}}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}")
+        nodes = found["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"]
+        return int(fv.datetime.datetime.fromisoformat(nodes[-1]["createdAt"].replace("Z", "+00:00")).timestamp() * 1000) if nodes else 0
+
     def written(self, repo: str, commit: str) -> int:
         """When a commit was made, or first seen by GitHub if that was later, in milliseconds."""
         made = self._json("api", f"repos/{repo}/commits/{commit}")["commit"]["committer"]["date"]
@@ -187,20 +196,12 @@ class GitHub(fv.GitHub):
 class Allowed:
     """The record of such messages. States: `waiting`, `merged`, `handed` (its tab merges it), `coordinator`
     (the owner or the coordinator decides), `changed` (said about another version), `removed`, `no` (an objection),
-    `over` (not ready in time), `which` (the number fits several) and `closed` (none is open). `say` is what the room is
+    `over` (not ready in time), `which` (the number fits several) and `closed` (none is open), `again` (to be said once more). `say` is what the room is
     still to be told, `told` what it was told."""
 
     def __init__(self, votes: fv.Votes, github: GitHub, herdr: fr.Herdr) -> None:
         self.votes, self.db, self.settings, self.github, self.herdr = votes, votes.db, votes.settings, github, herdr
         self._next: dict[int, float] = {}
-        fr.make_tables(self.db, """
-            CREATE TABLE IF NOT EXISTS allowed(
-                id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, room_id TEXT NOT NULL, repo TEXT NOT NULL,
-                number INTEGER NOT NULL, account TEXT NOT NULL, lang TEXT NOT NULL, ts INTEGER NOT NULL,
-                head TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
-                result TEXT NOT NULL DEFAULT '', told TEXT NOT NULL DEFAULT '', decided INTEGER NOT NULL DEFAULT 0,
-                say TEXT NOT NULL DEFAULT '', UNIQUE(event_id, repo, number));
-        """)
 
     # -- hearing
 
@@ -212,9 +213,12 @@ class Allowed:
         return self.db.execute("SELECT 1 FROM asks WHERE repo=? AND number=? AND state IN ('asking','open','approved','coordinator')",
                                (repo, number)).fetchone() is not None
 
-    def hear(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str]) -> str:
+    def hear(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str], *,
+             refusal_only: bool = False) -> str:
         """`vote` when the message is taken here, so that nobody else needs to answer it. While voting is stopped only what
         speaks against a merge is heard."""
+        refusal_only = refusal_only or self.votes.stopped()
+        self._about = False
         kind, sender, content = event.get("type"), event["sender"], event["content"]
         if not self.settings.accounts:
             return ""
@@ -249,25 +253,30 @@ class Allowed:
         if not named and (not value or value not in ("yes", "no") or len(words) > SHORT):
             return ""
         try:
-            return self._heard(room_id, event_id, sender, ts, content, relates, edited, words, "" if named else value, name_of)
+            return self._heard(room_id, event_id, sender, ts, content, relates, event["event_id"] if edited else "", words,
+                               "" if named else value, name_of, refusal_only)
         except fv.NotYet as error:
             self.votes.say(f"a message about a pull request could not be looked up: {error}")
             if value == "no" and not named:
                 # Nobody knows which one it is against.
                 self.gap()
-            if not named or fv.read_named(words, self._known(), self.votes.names)[1] != "yes" or self.votes.stopped():
+            if refusal_only or not (self._about or (named and fv.read_named(words, self._known(), self.votes.names)[1] == "yes")):
                 return ""
-            self._answer(room_id, event_id, sender, language_of(words), "again")
+            self._again(room_id, event_id, sender, language_of(words), ts, event["event_id"] if edited else "")
             return "vote"
 
     def _known(self) -> frozenset[str]:
         """The repositories a message may name; without GitHub, those known before."""
+        kept = frozenset(self.votes.store.setting("allow_repos").split())
         with contextlib.suppress(fv.NotYet):
-            return self.github.ours(self.settings)
-        return self.github._ours[1] | self.settings.repos | frozenset(self.settings.by_hand)
+            ours = self.github.ours(self.settings)
+            if ours != kept:
+                self.votes.store.set(allow_repos=" ".join(sorted(ours)))
+            return ours
+        return kept | self.settings.repos | frozenset(self.settings.by_hand)
 
     def _heard(self, room_id: str, event_id: str, sender: str, ts: int, content: Mapping[str, Any], relates: Mapping[str, Any],
-               edited: bool, words: str, value: str, name_of: Callable[[str, str, Any], str]) -> str:
+               edited: str, words: str, value: str, name_of: Callable[[str, str, Any], str], refusal_only: bool) -> str:
         """`value` is the answer when the words name no number: then it is for the post they stand under."""
         if value:
             if edited:
@@ -289,15 +298,16 @@ class Allowed:
                 named = self._post(room_id, target, value == "no" or self._plainly(words))
         else:
             named, value = fv.read_named(words, self._known(), self.votes.names)
-        if not named or value not in ("yes", "no") or len(named) > MOST_NAMED or (value == "yes" and self.votes.stopped()):
+        if not named or value not in ("yes", "no") or len(named) > MOST_NAMED or (value == "yes" and refusal_only):
             return ""
         name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
         if not self.votes._human(sender, name):
             return ""
         if value == "no":
             # It holds every pull request it may be about, open or not. The chat bot still answers the words.
-            self._against(named, room_id, event_id, sender, language_of(words), ts)
+            self._against(named, room_id, event_id, sender, language_of(words), ts, edited)
             return ""
+        self._about = True
         if not self._in_public(room_id):
             return ""
         lang, waiting = language_of(words), self.github.open(self.settings)
@@ -313,7 +323,7 @@ class Allowed:
             self._newcomer(room_id, event_id, sender, lang)
             return "vote"
         if fr.now_ms() - ts > LATE_MS:
-            self._answer(room_id, event_id, sender, lang, "again")
+            self._again(room_id, event_id, sender, lang, ts, edited)
             return "vote"
         rows = []
         for (repo, number), pulls in fits.items():
@@ -324,8 +334,9 @@ class Allowed:
                 rows.append(("", number, *(("which", " / ".join(names[:6]), "which") if pulls else ("closed", f"{repo.split('/')[-1]}#{number}", "closed")), ""))
         with self.db:
             for repo, number, state, result, say, head in rows:
-                self.db.execute("INSERT OR IGNORE INTO allowed(event_id, room_id, repo, number, account, lang, ts, state, result, say, head) "
-                                "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (event_id, room_id, repo, number, sender, lang, ts, state, result, say, head))
+                self.db.execute("INSERT OR IGNORE INTO allowed(event_id, room_id, repo, number, account, lang, ts, state, result, say, head, wording) "
+                                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (event_id, room_id, repo, number, sender, lang, ts, state, result, say, head, edited))
         for repo, number, state, *_ in rows:
             if state == "waiting":
                 self.votes.log("allowed", 0, repo=repo, number=number, account=sender, message=event_id)
@@ -346,19 +357,19 @@ class Allowed:
         text = fr.split_quote(body)[1]
         if not plainly and not _QUESTION.search(re.sub(r"https?://\S+", "", text)):
             return set()
-        ours = {name: repo.casefold() for repo in self.github.ours(self.settings) for name in (repo.casefold(), repo.casefold().split("/")[1])}
+        ours = {name: repo.casefold() for repo in self._known() for name in (repo.casefold(), repo.casefold().split("/")[1])}
         named = {(ours.get((match[1] or match[4] or "").casefold(), (match[1] or match[4] or "").casefold()), int(match[2] or match[5]))
                  for match in fv._NAMED.finditer(unicodedata.normalize("NFKC", text))}
         # `#464` beside the link to site/pull/464 is the same one.
         named = {(repo, number) for repo, number in named if repo or not any(other and number == same for other, same in named)}
         return named if len(named) == 1 else set()
 
-    def _against(self, named: set[tuple[str, int]], room_id: str, event_id: str, sender: str, lang: str, ts: int) -> None:
+    def _against(self, named: set[tuple[str, int]], room_id: str, event_id: str, sender: str, lang: str, ts: int, wording: str) -> None:
         """Keep a refusal as it was said, with the repository only when the message names it."""
         for repo, number in sorted(named):
             with self.db:
-                self.db.execute("INSERT OR IGNORE INTO allowed(event_id, room_id, repo, number, account, lang, ts, state) VALUES(?,?,?,?,?,?,?,'no')",
-                                (event_id, room_id, repo, number, sender, lang, ts))
+                self.db.execute("INSERT OR IGNORE INTO allowed(event_id, room_id, repo, number, account, lang, ts, state, wording) "
+                                "VALUES(?,?,?,?,?,?,?,'no',?)", (event_id, room_id, repo, number, sender, lang, ts, wording))
             self.votes.log("spoken against", 0, repo=repo, number=number, account=sender, message=event_id)
             self._stop_order([row for row in self.db.execute("SELECT * FROM allowed WHERE number=? AND state='handed'", (number,)).fetchall()
                               if self._means(repo, row["repo"])], "coordinator", "has an objection now")
@@ -368,12 +379,13 @@ class Allowed:
         return said in ("", repo.casefold(), repo.casefold().split("/")[1])
 
     def _take_back(self, target: str, sender: str, *, reworded: bool = False) -> None:
-        """A yes that was deleted or reworded counts no more. Only its writer takes an objection back."""
-        rows = [row for row in self.db.execute("SELECT * FROM allowed WHERE event_id=?", (target,)).fetchall()
+        """A yes that was deleted or reworded counts no more. Only its writer takes an objection back,
+        and by the message itself: a deleted edit brings back wording that may be one too."""
+        rows = [row for row in self.db.execute("SELECT * FROM allowed WHERE event_id=? OR (wording=? AND state<>'no')", (target, target)).fetchall()
                 if row["account"] == sender or (not reworded and row["state"] != "no")]
         self._stop_order([row for row in rows if row["state"] == "handed"], "removed", "is no longer allowed, the member took it back")
         with self.db:
-            self.db.executemany("UPDATE allowed SET state='removed', say='', decided=? WHERE id=? AND state IN ('waiting','no','which','closed')",
+            self.db.executemany("UPDATE allowed SET state='removed', say='', decided=? WHERE id=? AND state IN ('waiting','no','which','closed','again')",
                                 [(fr.now_ms(), row["id"]) for row in rows])
             if reworded:
                 self.db.executemany("DELETE FROM allowed WHERE id=? AND state='removed'", [(row["id"],) for row in rows])
@@ -413,7 +425,7 @@ class Allowed:
         rows = self.db.execute("SELECT * FROM allowed WHERE number=? ORDER BY id", (number,)).fetchall()
         # A later yes by the same person takes their own refusal back.
         if any(row["state"] == "no" and self._means(row["repo"], repo) and not any(
-                other["id"] > row["id"] and other["repo"] == repo and other["state"] not in ("no", "removed")
+                (other["ts"], other["id"]) > (row["ts"], row["id"]) and other["repo"] == repo and other["state"] not in ("no", "removed", "again")
                 and self.settings.person(other["account"]) == self.settings.person(row["account"]) for other in rows) for row in rows):
             return True
         last = self.db.execute("SELECT * FROM asks WHERE repo=? AND number=? AND state<>'asking' ORDER BY id DESC LIMIT 1", (repo, number)).fetchone()
@@ -455,7 +467,7 @@ class Allowed:
             same = pull.head == row["head"] or (pull.base == row["base"] and self.github.same_change(repo, pull.base, row["head"], pull.head))
         else:
             # The commit that stood there when the yes was heard, unless it came between the yes and the hearing.
-            same = self.github.written(repo, row["head"]) <= row["ts"] + SAME_MOMENT_MS and (
+            same = max(self.github.written(repo, row["head"]), self.github.replaced(repo, number)) <= row["ts"] + SAME_MOMENT_MS and (
                 pull.head == row["head"] or self.github.same_change(repo, pull.base, row["head"], pull.head))
             with self.db:
                 self.db.execute("UPDATE allowed SET base=? WHERE id=?", (pull.base if same else "", row["id"]))
@@ -515,9 +527,10 @@ class Allowed:
                 continue
             words, joint = _SAY[rows[0]["lang"]], "、" if rows[0]["lang"] in ("zh-Hant", "zh-Hans", "ja") else ", "
             lines = [words["which"].format(row["result"], row["result"].split(" / ")[0]) for row in rows if row["say"] == "which"]
-            for say in dict.fromkeys(row["say"] for row in rows if row["say"] != "which"):
+            for say in dict.fromkeys(row["say"] for row in rows if row["say"] not in ("which", "again")):
                 lines.append(words[say].format(joint.join(row["result"] if say == "closed" else f"{row['repo'].split('/')[1]}#{row['number']}"
                                                           for row in rows if row["say"] == say)))
+            lines += [words["again"]] * any(row["say"] == "again" for row in rows)
             if self.votes._send(rows[0]["room_id"], "\n".join(lines), event_id, rows[0]["account"]):
                 with self.db:
                     self.db.executemany("UPDATE allowed SET told=trim(told||' '||say), say='' WHERE id=? AND say=?",
@@ -525,8 +538,11 @@ class Allowed:
             else:
                 self._next[-rows[0]["id"]] = time.monotonic() + SOON_SECONDS
 
-    def _answer(self, room_id: str, event_id: str, sender: str, lang: str, say: str) -> None:
-        self.votes._send(room_id, _SAY[lang][say], event_id, sender)
+    def _again(self, room_id: str, event_id: str, sender: str, lang: str, ts: int, wording: str) -> None:
+        """Ask for a yes once more. It is kept, so that the request is posted even when the room cannot be reached now."""
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO allowed(event_id, room_id, repo, number, account, lang, ts, state, say, wording) "
+                            "VALUES(?,?,'',0,?,?,?,'again','again',?)", (event_id, room_id, sender, lang, ts, wording))
 
     def _newcomer(self, room_id: str, event_id: str, sender: str, lang: str) -> None:
         """Say once why the yes of a new member does not count yet."""

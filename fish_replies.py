@@ -735,8 +735,11 @@ class Listener:
         said = spoken(event)
         # Of a line that is to be left alone only a refusal is still taken, since a merge must not pass over it.
         counted = bool(self.votes) and (rest is None or self.votes.refuses(rest)) and self.votes.hear(room_id, said, self._name) == "vote"
-        if self.allowed and rest is None and self.allowed.hear(room_id, said, self._name) == "vote":
-            counted = True
+        if self.allowed and rest is None:
+            counted = self.allowed.hear(room_id, said, self._name) == "vote" or counted
+        elif self.allowed:
+            words = left_out(split_quote(str(said["content"].get("body") or ""))[1])
+            self.allowed.hear(room_id, {**said, "content": {**said["content"], "body": words or ""}}, self._name, refusal_only=True)
         if counted:
             ts = event.get("origin_server_ts")
             if (event.get("type") == "m.room.message" and "m.new_content" not in content and self.settings.receipts

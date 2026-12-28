@@ -20,7 +20,7 @@ class Pages(fa.GitHub):
     def __init__(self):
         super().__init__(lambda *_, **__: None)
         self.pulls = [(REPO, 464), (REPO, 471), (TOOL, 12), (OTHER, 12), (ORDERED, 5), (REPO, 7)]
-        self.merges, self.error, self.head_, self.at, self.same, self.down, self.now = [], {}, HEAD, 0, False, False, ""
+        self.merges, self.error, self.head_, self.at, self.same, self.down, self.now, self.forced = [], {}, HEAD, 0, False, False, "", 0
 
     def ours(self, settings):
         return frozenset({REPO, TOOL, OTHER, ORDERED})
@@ -40,6 +40,9 @@ class Pages(fa.GitHub):
         if self.down:
             raise fv.NotYet("down")
         return self.now or self.head_
+
+    def replaced(self, repo, number):
+        return self.forced
 
     def written(self, repo, commit):
         return self.at
@@ -390,6 +393,55 @@ class Allowing(Base):
     def test_a_quoted_refusal_holds_nothing(self):
         self.said(message("$a", "「#464 不要」", sender=SECOND), message("$b", "#464 可以"))
         self.assertEqual(self.merged(), [(REPO, 464)])
+
+    def test_commits_replaced_after_the_yes(self):
+        self.pages.forced = self.now + 60_000
+        self.said(message("$a", "#464 可以"))
+        self.assertEqual(self.merged(), [])
+
+    def test_a_newer_refusal_read_first(self):
+        yes, no = message("$a", "#464 可以"), message("$b", "#464 不要")
+        yes["origin_server_ts"], no["origin_server_ts"] = self.now - 2000, self.now - 1000
+        self.listener.handle(ROOM, no)
+        self.listener.handle(ROOM, yes)
+        self.look()
+        self.assertEqual(self.merged(), [])
+
+    def test_a_refusal_while_the_list_of_repositories_is_out_of_reach(self):
+        self.said(message("$x", "#999 可以"))
+        ours, self.pages.ours = self.pages.ours, lambda settings: (_ for _ in ()).throw(fv.NotYet("down"))
+        self.said(message("$a", "tool#12 不要", sender=SECOND))
+        self.pages.ours = ours
+        self.said(message("$b", "tool#12 可以"))
+        self.assertEqual(self.merged(), [])
+
+    def test_a_deleted_edit(self):
+        self.pages.error[REPO, 464] = fv.NotYet("checking")
+        change = edit("$a", "#464 可以")
+        self.said(message("$a", "看看"), change, removal(change["event_id"]))
+        self.pages.error.clear()
+        self.look()
+        self.assertEqual(self.merged(), [])
+
+    def test_a_refusal_with_a_note_to_leave_it_alone(self):
+        self.said(message("$a", "#464 不要（魚不用看）", sender=SECOND), message("$c", "#471 可以（魚不用看）"), message("$b", "#464 可以"))
+        self.assertEqual(self.merged(), [])
+
+    def test_a_refusal_from_before_the_question(self):
+        self.store.db.execute("INSERT INTO allowed(event_id,room_id,repo,number,account,lang,ts,state) VALUES('$o',?,'',7,?,'en',1,'no')", (ROOM, SECOND))
+        self.hear(message("$a", "可以", to="$q"))
+        self.assertEqual(self.verdict(), "no")
+        self.hear(message("$b", "可以", to="$q", sender=SECOND))
+        self.assertEqual(self.verdict(), "yes", "the same person changed their mind")
+
+    def test_a_yes_under_a_post_that_cannot_be_looked_up(self):
+        self.post("$p", "#464 可以上線嗎？")
+        self.pages.down = True
+        send, self.votes._send = self.votes._send, lambda *_, **__: ""
+        self.said(message("$a", "可以", to="$p"))
+        self.votes._send = send
+        self.assertIn("再說一次", "".join(self.said()))
+        self.assertEqual(self.said(), [])
 
     def test_languages(self):
         for text, language in (("可以", "zh-Hant"), ("合并", "zh-Hans"), ("はい", "ja"), ("좋아요", "ko"), ("được", "vi"), ("ok", "en"), ("👍", "zh-Hant")):

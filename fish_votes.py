@@ -524,6 +524,12 @@ class Votes:
                 name TEXT NOT NULL, value TEXT NOT NULL, text TEXT NOT NULL, counted INTEGER NOT NULL,
                 PRIMARY KEY(event_id, ask));
             CREATE TABLE IF NOT EXISTS known_since(account TEXT PRIMARY KEY, day INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS allowed(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, room_id TEXT NOT NULL, repo TEXT NOT NULL,
+                number INTEGER NOT NULL, account TEXT NOT NULL, lang TEXT NOT NULL, ts INTEGER NOT NULL,
+                head TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, wording TEXT NOT NULL DEFAULT '',
+                result TEXT NOT NULL DEFAULT '', told TEXT NOT NULL DEFAULT '', decided INTEGER NOT NULL DEFAULT 0,
+                say TEXT NOT NULL DEFAULT '', UNIQUE(event_id, repo, number));
         """)
         self._widen_votes()
 
@@ -1332,6 +1338,14 @@ class Votes:
                 raise VoteError("the listener is not reading the rooms, so a late objection could be missing")
             time.sleep(1)
 
+    def refused_unasked(self, ask: sqlite3.Row) -> list[int]:
+        """Refusals of this pull request that answer no question, by people who gave no answer to this one."""
+        if ask["result"] == "settled by the coordinator":
+            return []
+        repo, standing = ask["repo"].casefold(), self.standing(ask["id"])
+        return [row["id"] for row in self.db.execute("SELECT * FROM allowed WHERE number=? AND state='no'", (ask["number"],)).fetchall()
+                if row["repo"] in ("", repo, repo.split("/")[1]) and not standing.get(self.settings.person(row["account"]), ("",))[0]]
+
     def tally(self, ask: sqlite3.Row) -> tuple[str, str, int]:
         """(`yes`, `no` or `open`, why, when the first counted yes came)."""
         standing = self.standing(ask["id"])
@@ -1340,8 +1354,9 @@ class Votes:
             decided = max(owners, key=lambda entry: entry[1])
             return decided[0], "the owner decided", 0
         against = [entry for entry in standing.values() if entry[0] == "no"]
-        if against:
-            return "no", f"{len(against)} open objection{'s' if len(against) > 1 else ''}", 0
+        count = len(against) + len(self.refused_unasked(ask))
+        if count:
+            return "no", f"{count} open objection{'s' if count > 1 else ''}", 0
         counted: list[tuple[str, int, set[str], set[str]]] = []
         for entry in sorted(standing.values(), key=lambda entry: entry[1]):
             if entry[0] != "yes" or not any(self.settled_member(account) for account in entry[2]):
@@ -1403,7 +1418,8 @@ class Votes:
                 self._tell(ask, "was declined by the owner. Do not merge it.")
             return
         if verdict == "no":
-            mark = ",".join(f"{v['event_id']}:{v['ts']}" for v in self.votes(number) if v["event_id"] in self.objections(number))
+            mark = ",".join([*(f"{v['event_id']}:{v['ts']}" for v in self.votes(number) if v["event_id"] in self.objections(number)),
+                             *map(str, self.refused_unasked(ask))])
             if mark != ask["told"]:
                 with self.db:
                     self.db.execute("UPDATE asks SET told=? WHERE id=?", (mark, number))
