@@ -97,8 +97,11 @@ site_hosts = ["example.org"]
 repos = ["owner/site", "owner/other-site"]
 
 [pages]
-# The program that draws a text for the chat bot, the folder it lives in with its packages, and a folder with one export
-# for each style (sans, serif, woodblock, fangsong, regular, pen-writing). Without this table nothing is drawn.
+# The program that draws a text for the chat bot and the folder it lives in with its packages. Without this table nothing is drawn.
 command = "/opt/han-compose/js/bin/han-compose-text.js"
 code = "/opt/han-compose"
-exports = "/opt/han-compose-exports"
+
+[pages.exports]
+# The export of each style that is offered: sans, serif, woodblock, fangsong, regular, pen-writing.
+regular = "/opt/han-compose-exports/regular"
+serif = "/opt/han-compose-exports/serif"

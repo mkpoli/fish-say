@@ -64,7 +64,7 @@ class Drawing(Base):
         self.home = Path(folder.name)
         for style in ("regular", "serif"):
             (self.home / "exports" / style).mkdir(parents=True)
-        self.settings = fp.Settings(self.home / "code" / "draw.js", self.home / "code", self.home / "exports")
+        self.settings = fp.Settings(self.home / "code" / "draw.js", self.home / "code", {style: self.home / "exports" / style for style in ("regular", "serif", "woodblock")})
         self.programs, self.stopped, self.uploads, self.said = [], [], [], {}
         ask = self.client.request
 
@@ -146,7 +146,7 @@ class Drawing(Base):
 
     def test_wrong_fields_are_invalid(self):
         wrong = [{"text": ""}, {"text": "字" * 601}, {"text": "a\u202eb"}, {"text": "a\u2028b"}, {"text": "a\tb"}, {"title": "a\nb"}, {"title": "題" * 41}, {"style": "sans"},
-                 {"style": "../x"}, {"wrap": True}, {"wrap": 3}, {"vertical": 1}, {"size": 900}, {"text": 5}]
+                 {"style": "../x"}, {"wrap": True}, {"wrap": 3}, {"vertical": 1}, {"size": 900}, {"text": 5}, {"style": "woodblock"}]
         for number, fields in enumerate(wrong):
             self.ask(number, **fields)
         self.assertEqual((self.whys(), self.programs), (["invalid"] * len(wrong), []))
@@ -262,9 +262,10 @@ class Drawing(Base):
 class Setting(unittest.TestCase):
     def test_it_is_off_without_a_table_and_strict_with_one(self):
         self.assertIsNone(fp.Settings.load(None))
-        good = {"command": "/opt/draw/bin/draw.js", "code": "/opt/draw", "exports": "/opt/exports"}
-        self.assertEqual(fp.Settings.load(good).exports, Path("/opt/exports"))
-        for change in ({"command": "/bin/sh"}, {"exports": "exports"}, {"exports": "/opt/a:/etc"}, {"exports": ""}, {"more": "x"}):
+        good = {"command": "/opt/draw/bin/draw.js", "code": "/opt/draw", "exports": {"serif": "/opt/exports/serif"}}
+        self.assertEqual(fp.Settings.load(good).exports, {"serif": Path("/opt/exports/serif")})
+        for change in ({"command": "/bin/sh"}, {"exports": "/opt/exports"}, {"exports": {"serif": "exports"}}, {"exports": {"serif": "/opt/a:/etc"}}, {"exports": {"comic": "/opt/a"}},
+                       {"exports": {}}, {"more": "x"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 fp.Settings.load({**good, **change})
 
@@ -298,7 +299,7 @@ class Unit(unittest.TestCase):
             for folder in ("code", "exports/regular", "work"):
                 (home / folder).mkdir(parents=True)
             (home / "code/draw.js").write_text(PROBE.replace("HOMEFOLDER", str(Path.home())))
-            settings = fp.Settings(home / "code/draw.js", home / "code", home / "exports")
+            settings = fp.Settings(home / "code/draw.js", home / "code", {"regular": home / "exports/regular"})
             line = fp.command_line(settings, {"style": "regular", "title": "$HOME %h", "vertical": False, "wrap": 0}, home / "work")
             line = [part.replace(fp.UNIT, f"{fp.UNIT}-test") if part.startswith("--unit=") else part for part in line]
             began = time.monotonic()

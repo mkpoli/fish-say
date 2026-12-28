@@ -51,27 +51,32 @@ class Failed(Exception):
 class Settings:
     command: Path  # the drawing program, a script for node
     code: Path  # the folder with the program and its packages
-    exports: Path  # a folder with one export for each style, named after it
+    exports: Mapping[str, Path]  # for each style the folder of its export
 
     @classmethod
     def load(cls, raw: Mapping[str, Any] | None) -> Settings | None:
         if raw is None:
             return None
-        wrong = ValueError("[pages] takes command, code and exports, three absolute paths, with command inside code")
-        if set(raw) != {"command", "code", "exports"} or not all(isinstance(value, str) and value for value in raw.values()):
+        wrong = ValueError("[pages] takes command, code and a table exports with a folder for each style; command lies inside code, and paths are absolute")
+        exports = raw.get("exports")
+        if set(raw) != {"command", "code", "exports"} or not isinstance(exports, dict) or not exports or set(exports) - set(STYLES):
             raise wrong
-        # Links are followed here, since a link that leads out of the folder ends nowhere inside the unit.
-        paths = {key: Path(value).expanduser() for key, value in raw.items()}
-        if not all(path.is_absolute() for path in paths.values()):
+
+        def path(value: Any) -> Path:
+            found = Path(value).expanduser() if isinstance(value, str) else Path()
+            # Links are followed here, since a link that leads out of a folder ends nowhere inside the unit.
+            if not found.is_absolute() or re.search(r"[:\s]", str(found := found.resolve())):
+                raise wrong
+            return found
+
+        command, code = path(raw["command"]), path(raw["code"])
+        if not command.is_relative_to(code):
             raise wrong
-        paths = {key: path.resolve() for key, path in paths.items()}
-        if not paths["command"].is_relative_to(paths["code"]) or any(":" in str(path) or re.search(r"\s", str(path)) for path in paths.values()):
-            raise wrong
-        return cls(**paths)
+        return cls(command, code, {style: path(folder) for style, folder in exports.items()})
 
     @property
     def styles(self) -> list[str]:
-        return [style for style in STYLES if (self.exports / style).is_dir()]
+        return [style for style, folder in self.exports.items() if folder.is_dir()]
 
 
 def request_of(content: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -95,7 +100,7 @@ def command_line(settings: Settings, page: Mapping[str, Any], folder: Path) -> l
         "TimeoutStopSec": "2", "WorkingDirectory": str(folder), "BindPaths": str(folder),
     }
     drawing = ["-", "--out", str(folder / "page.png"), "--report", str(folder / "page.json"), "--style", page["style"],
-               "--export", str(settings.exports / page["style"]), "--size", "64", "--max", str(MAX_TEXT + MAX_TITLE), "--timeout", str(SECONDS)]
+               "--export", str(settings.exports[page["style"]]), "--size", "64", "--max", str(MAX_TEXT + MAX_TITLE), "--timeout", str(SECONDS)]
     if page["title"]:
         drawing.append(f"--title={page['title']}")
     if page["vertical"]:
@@ -104,7 +109,7 @@ def command_line(settings: Settings, page: Mapping[str, Any], folder: Path) -> l
         drawing += ["--wrap", str(page["wrap"])]
     return ["systemd-run", "--user", "--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no", f"--unit={UNIT}",
             "--description=A page for the chat bot", "--slice=batch.slice", *(f"--property={key}={value}" for key, value in limits.items()),
-            *(f"--property=BindReadOnlyPaths={path}" for path in (settings.code, settings.exports)), "--",
+            *(f"--property=BindReadOnlyPaths={path}" for path in (settings.code, settings.exports[page["style"]])), "--",
             "/usr/bin/env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin", f"HOME={folder}", "LANG=C.UTF-8", "node", str(settings.command), *drawing]
 
 
