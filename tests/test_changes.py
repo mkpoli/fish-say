@@ -286,7 +286,21 @@ class Changing(Base):
         self.github.items["repos/a/site/issues/5"]["body"] = self.github.writes[0][2]["body"].replace("first\n", "first  \n")
         self.ask("edit", body="other")
         self.assertEqual((len(self.github.writes), self.answers()[-1]["state"]), (1, "refused"))
+        self.assertNotEqual(fc.print_of("    a"), fc.print_of("a"))
         self.assertEqual(fc.print_of("a\r\nb\r\n"), fc.print_of("a\nb"))
+
+    def test_a_label_is_not_added_and_removed_at_once(self):
+        self.ask("edit", add_labels=["bug"], remove_labels=["Bug "])
+        self.assertEqual((self.github.writes, self.answers()[-1]["state"]), ([], "refused"))
+
+    def test_a_request_that_was_not_stored_is_heard_again(self):
+        event = {"type": fr.CHANGE_TYPE, "event_id": "$one", "sender": BOT, "origin_server_ts": fr.now_ms(),
+                 "content": {"event_id": "$m", "change_id": "a" * 40, "place": "a/site#5", "act": "close"}}
+        with mock.patch.object(fc.json, "dumps", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.changes.hear(ROOM, event)
+        self.changes.hear(ROOM, event)
+        self.rounds()
+        self.assertEqual(len(self.github.writes), 1)
 
     def test_a_title_is_read_as_it_will_be_written(self):
         self.ask("edit", title="ap\x1b[31mart")

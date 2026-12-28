@@ -43,8 +43,8 @@ def foot(item: Mapping[str, Any]) -> str:
 
 
 def print_of(text: str) -> str:
-    """Spaces count, since two of them at the end of a line are a line break."""
-    return hashlib.sha256(text.replace("\r\n", "\n").strip().encode(errors="replace")).hexdigest()
+    """Spaces count: at the end of a line they are a line break, at its start they make it code."""
+    return hashlib.sha256(text.replace("\r\n", "\n").rstrip().encode(errors="replace")).hexdigest()
 
 
 def _cleaned(text: str) -> str:
@@ -198,14 +198,15 @@ class Changes:
             return
         wanted = {key: value for key, value in content.items() if key not in ("event_id", "change_id", "place", "act")}
         # After a gap the same event is read again. Only a new one asks for the answer once more.
-        with self.db:
-            if not self.db.execute("INSERT OR IGNORE INTO issue_change_events VALUES(?)", (str(event.get("event_id") or uuid.uuid4().hex),)).rowcount:
-                return
+        request = str(event.get("event_id") or uuid.uuid4().hex)
+        if self.db.execute("SELECT 1 FROM issue_change_events WHERE event_id=?", (request,)).fetchone():
+            return
         known = self.db.execute("SELECT 1 FROM issue_changes WHERE change_id=?", (change_id,)).fetchone()
         why = "" if known else self._refusal(event_id, place, act, wanted)
         if not why and not known:
             wanted = {key: fr.clean_line(value, fi.MAX_TITLE) if key == "title" else _cleaned(value) if key == "body" else value for key, value in wanted.items()}
         with self.db:
+            self.db.execute("INSERT INTO issue_change_events VALUES(?)", (request,))
             # One that was asked for already only has its answer repeated.
             self.db.execute("INSERT INTO issue_changes(change_id,event_id,room_id,place,act,wanted,asked,state,why,told) VALUES(?,?,?,?,?,?,?,?,?,?) "
                             "ON CONFLICT(change_id) DO UPDATE SET times=times+1, told=CASE WHEN state='new' AND waits=0 THEN 1 ELSE 0 END, tell=0",
@@ -226,6 +227,8 @@ class Changes:
             return "labels are a list of names"
         if act == "edit" and not (set(wanted) & {"title", "body"} or any(labels)):
             return "it does not say what to change"
+        if {name.strip().casefold() for name in labels[0]} & {name.strip().casefold() for name in labels[1]}:
+            return "a label is added and removed at once"
         kept = [name for names in labels for name in names if any(fnmatch.fnmatchcase(name.casefold(), one) for one in KEPT_LABELS)]
         if kept:
             return f"the label {fr.clean_line(', '.join(kept), 80)} is not changed from the chat"
