@@ -90,6 +90,9 @@ class FakeGitHub:
     def is_merge_of_base(self, *_):
         return self.merged_main
 
+    def carries(self, *_):
+        return self.merged_main and self.pull.diff == "diff"
+
     def same_change(self, *_):
         if self.error:
             raise self.error
@@ -1689,6 +1692,31 @@ class GitHubChecks(unittest.TestCase):
     def check(self, repo=REPO, number=7):
         return fv.GitHub(self.run_gh).check(repo, number, self.settings)
 
+    def test_a_review_of_the_same_change_before_main_was_merged_in(self):
+        self.view["reviews"] = []
+        self.view["comments"] = [{"author": {"login": "me"}, "body": "Independent review: commit 1234567, fine"}]
+        github, asked = fv.GitHub(self.run_gh), []
+        answers = {"same": True}
+
+        def same_change(repo, base, old, new):
+            asked.append((base, old, new))
+            if isinstance(answers["same"], Exception):
+                raise answers["same"]
+            return answers["same"]
+        github.same_change = same_change
+        self.assertEqual(github.check(REPO, 7, self.settings).head, HEAD)
+        self.assertEqual(asked, [("main", "1234567", HEAD)])
+        for answer, error in ((False, fv.VoteError), (fv.NotYet("GitHub could not be asked: gh: Not Found (HTTP 404)"), fv.VoteError),
+                              (fv.NotYet("GitHub could not be asked: timeout"), fv.NotYet)):
+            with self.subTest(answer):
+                answers["same"] = answer
+                with self.assertRaises(error):
+                    github.check(REPO, 7, self.settings)
+        answers["same"] = True
+        self.view["statusCheckRollup"] = [{"conclusion": "FAILURE"}]
+        with self.assertRaisesRegex(fv.VoteError, "check has failed"):
+            github.check(REPO, 7, self.settings)
+
     def test_a_ready_pull_request(self):
         self.assertEqual((self.check().head, self.check().public), (HEAD, False))
 
@@ -1780,6 +1808,30 @@ class GitHubChecks(unittest.TestCase):
         files[second] = [{"filename": f"{n}", "status": "added", "sha": "1"} for n in range(300)]
         with self.assertRaises(fv.NotYet):
             same()
+
+    def test_a_yes_and_a_review_carry_over_the_main_branch(self):
+        old, new, notes = "a" * 40, "b" * 40, []
+        github = fv.GitHub(lambda command, **_: subprocess.CompletedProcess(command, 0, json.dumps({
+            "author": {"login": "me"}, "comments": [{"author": {"login": who}, "body": body} for who, body in notes]}), ""))
+        same, merges = False, True
+        github.same_change, github.is_merge_of_base = lambda *_: same, lambda *_: merges
+
+        def carries():
+            return github.carries(REPO, 7, "main", old, new)
+        self.assertFalse(carries())
+        statement = f"Independent review: commit {new[:8]}, conflict solved, nothing visible changed since {old[:8]}"
+        for who, body in (("other", statement), ("me", f"nothing visible changed since {old[:8]}"), ("me", f"Independent review: commit {new[:8]}, fine"),
+                          ("me", statement.replace(old[:8], "c" * 8)), ("me", statement.replace(new[:8], "c" * 8)),
+                          ("me", f"Independent review: commit {new[:8]}\nnothing visible changed since {old[:8]}")):
+            with self.subTest(body):
+                notes[:] = [(who, body)]
+                self.assertFalse(carries())
+        notes[:] = [("me", "Hello\n" + statement)]
+        self.assertTrue(carries())
+        merges = False  # another commit came as well
+        self.assertFalse(carries())
+        same, notes[:] = True, []
+        self.assertTrue(carries())
 
     def test_places(self):
         base = "@@ -3,0 +4,2 @@\n+x\n+y\n@@ -10,2 +12,0 @@\n-p\n-q"

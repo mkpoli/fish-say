@@ -47,7 +47,7 @@ class Pages(fa.GitHub):
     def written(self, repo, commit):
         return self.at
 
-    def same_change(self, *_):
+    def carries(self, *_):
         return self.same
 
     def merge(self, repo, number, head):
