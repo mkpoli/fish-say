@@ -54,12 +54,17 @@ ALWAYS_BLOCKED = (
     "*permission*", "*moderator*", "*access*", "*billing*", "*payment*", "*wrangler*", "*fish*bot*", "*fish*say*",
     "*ids-bot*", "*bridge*", "*codeowners*", "claude.md", "agents.md", "*/claude.md", "*/agents.md", ".claude/*", "*/.claude/*",
 )
-NEVER_REPOS = re.compile(r"/(?:fish-|.*bridge|.*secrets?$|\.github$)", re.IGNORECASE)
+# The bots, the relay between the platforms and this program itself stay with the owner.
+NEVER_REPOS = re.compile(r"/(?:fish-|.*bridge|.*relay|.*bot$|.*secrets?$|\.github$)", re.IGNORECASE)
 HOLD_LABEL_RE = re.compile(r"hold|rework|do.not.merge|blocked|wip|needs.(?:user|owner|spec)", re.IGNORECASE)
 
 
 class VoteError(Exception):
     """Why a question cannot be asked or a merge cannot go ahead."""
+
+
+class OwnersOnly(VoteError):
+    """No member can allow this one, whatever its state."""
 
 
 class NotYet(Exception):
@@ -83,6 +88,8 @@ class Settings:
     utc_offset_hours: float = 9
     remind_hours: float = 24
     names: tuple[str, ...] = ()
+    accounts: frozenset[str] = frozenset()
+    by_hand: Mapping[str, str] = dataclasses.field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path | None = None) -> Settings | None:
@@ -96,16 +103,19 @@ class Settings:
         known = {field.name for field in dataclasses.fields(cls)}
         if set(raw) - known:
             raise ValueError(f"{path.name}: unknown setting {', '.join(sorted(set(raw) - known))}")
-        for name in ("owners", "repos", "held", "blocked_paths", "people", "names"):
+        for name in ("owners", "repos", "held", "blocked_paths", "people", "names", "accounts"):
             if name in raw and not isinstance(raw[name], list):
                 raise ValueError(f"{path.name}: {name} must be a list")
-        for name in ("owners", "repos", "held"):
+        for name in ("owners", "repos", "held", "accounts"):
             raw[name] = frozenset(str(item) for item in raw.get(name, []))
         raw["blocked_paths"] = tuple(str(item).casefold() for item in raw.get("blocked_paths", []))
         raw["people"] = tuple(frozenset(str(account) for account in person) for person in raw.get("people", []))
         raw["names"] = tuple(str(name) for name in raw.get("names", []) if str(name).strip())
+        if not isinstance(raw.get("by_hand", {}), dict):
+            raise ValueError(f"{path.name}: by_hand must be a table")
+        raw["by_hand"] = {str(repo): str(tab) for repo, tab in raw.get("by_hand", {}).items()}
         settings = cls(**raw)
-        if not settings.server or any(not REPO_RE.fullmatch(repo) for repo in settings.repos):
+        if not settings.server or any(not REPO_RE.fullmatch(repo) for repo in {*settings.repos, *settings.by_hand}):
             raise ValueError(f"{path.name}: server and owner/name repositories are required")
         if settings.yes_needed < 1 or settings.active_days < 1 or settings.objection_minutes < 0:
             raise ValueError(f"{path.name}: yes_needed and active_days start at 1")
@@ -397,22 +407,27 @@ class GitHub:
 
     def check(self, repo: str, number: int, settings: Settings) -> Pull:
         """The pull request when it may be merged by a vote. VoteError says why not."""
-        if repo not in settings.repos or NEVER_REPOS.search(repo):
-            raise VoteError(f"{repo} is not on the list of repositories a vote may merge")
+        listed, owner = repo in settings.repos or repo in settings.by_hand, repo.split("/")[0]
+        if not (listed or owner in settings.accounts) or NEVER_REPOS.search(repo):
+            raise OwnersOnly(f"{repo} is not on the list of repositories a vote may merge")
         if f"{repo}#{number}" in settings.held:
-            raise VoteError("the pull request is on hold in the settings")
+            raise OwnersOnly("the pull request is on hold in the settings")
         found = self._json("pr", "view", str(number), "-R", repo, "--json",
                            "state,isDraft,mergeable,headRefOid,baseRefName,labels,title,reviewDecision,changedFiles,"
                            "statusCheckRollup,reviews,comments,author,isCrossRepository")
         if found["state"] != "OPEN" or found["isDraft"]:
             raise VoteError("the pull request is not open and ready")
         if found["isCrossRepository"]:
-            raise VoteError("the pull request comes from a fork")
+            raise OwnersOnly("the pull request comes from a fork")
+        if settings.accounts and (found["author"] or {}).get("login") not in settings.accounts:
+            raise OwnersOnly("the pull request was written by somebody else")
         if any(HOLD_LABEL_RE.search(label["name"]) for label in found["labels"]) or re.match(
                 r"\W*(?:wip|hold|draft|do not merge)\b", found["title"], re.IGNORECASE):
-            raise VoteError("the pull request is marked as on hold")
+            raise OwnersOnly("the pull request is marked as on hold")
         head = found["headRefOid"]
-        repository = self._json("repo", "view", repo, "--json", "visibility,defaultBranchRef")
+        repository = self._json("repo", "view", repo, "--json", "visibility,defaultBranchRef,isFork")
+        if not listed and (repository["visibility"] != "PUBLIC" or repository.get("isFork")):
+            raise OwnersOnly(f"{repo} is not on the list of repositories a vote may merge")
         if found["baseRefName"] != repository["defaultBranchRef"]["name"]:
             raise VoteError("the pull request does not go into the main branch")
         files = [item for page in self._json("api", f"repos/{repo}/pulls/{number}/files?per_page=100", "--paginate",
@@ -423,7 +438,7 @@ class GitHub:
         blocked = [path for path in paths if any(
             fnmatch.fnmatchcase(path.casefold(), pattern) for pattern in (*ALWAYS_BLOCKED, *settings.blocked_paths))]
         if blocked:
-            raise VoteError("a vote cannot approve changes to " + ", ".join(blocked[:5]))
+            raise OwnersOnly("a vote cannot approve changes to " + ", ".join(blocked[:5]))
         self._reviewed(repo, number, head, found)
         if found["mergeable"] == "CONFLICTING":
             raise VoteError("the pull request has conflicts")
@@ -442,9 +457,10 @@ class GitHub:
 
     def _reviewed(self, repo: str, number: int, head: str, found: Mapping[str, Any]) -> None:
         if found.get("reviewDecision") == "CHANGES_REQUESTED":
-            raise VoteError("a review asks for changes")
+            raise OwnersOnly("a review asks for changes")
         author = (found["author"] or {}).get("login")
         by_others = any((review["author"] or {}).get("login") not in (None, author) and review["state"] in ("APPROVED", "COMMENTED")
+                        and (review.get("commit") or {}).get("oid") == head
                         for review in found["reviews"])
         commits = {match[1] for item in [*found["comments"], *found["reviews"]] if (item["author"] or {}).get("login") == author
                    for match in REVIEW_NOTE_RE.finditer(item["body"] or "")}
@@ -507,7 +523,14 @@ class Votes:
                 event_id TEXT NOT NULL, ask INTEGER NOT NULL, posting INTEGER NOT NULL, account TEXT NOT NULL,
                 name TEXT NOT NULL, value TEXT NOT NULL, text TEXT NOT NULL, counted INTEGER NOT NULL,
                 PRIMARY KEY(event_id, ask));
+            CREATE TABLE IF NOT EXISTS sent_at(event_id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS known_since(account TEXT PRIMARY KEY, day INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS allowed(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, room_id TEXT NOT NULL, repo TEXT NOT NULL,
+                number INTEGER NOT NULL, account TEXT NOT NULL, lang TEXT NOT NULL, ts INTEGER NOT NULL,
+                head TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, wording TEXT NOT NULL DEFAULT '',
+                result TEXT NOT NULL DEFAULT '', told TEXT NOT NULL DEFAULT '', decided INTEGER NOT NULL DEFAULT 0,
+                say TEXT NOT NULL DEFAULT '', UNIQUE(event_id, repo, number));
         """)
         self._widen_votes()
 
@@ -682,7 +705,7 @@ class Votes:
         value = read_answer(words, self.names)
         if value != "unclear":
             return value
-        named, said = read_named(words, self.settings.repos, self.names)
+        named, said = read_named(words, self._repos(), self.names)
         ours = {("", ask["number"]), (ask["repo"].casefold(), ask["number"]), (ask["repo"].casefold().split("/")[1], ask["number"])}
         return said if said in ("yes", "no") and named & ours else value
 
@@ -849,7 +872,8 @@ class Votes:
 
     def _late(self, ask: sqlite3.Row, room_id: str, event_id: str, sender: str, name: str) -> str:
         """Tell a member once that the question they answer was withdrawn. The answer is not recorded."""
-        if not self._human(sender, name) or self.stopped():
+        if not self._human(sender, name) or self.stopped() or self.settings.accounts:
+            # Where a member may allow a pull request unasked, a yes still means something.
             return ""
         once = (ask["id"], f"late {self.settings.person(sender)}")
         if (not self.db.execute("SELECT 1 FROM clarified WHERE ask=? AND person=?", once).fetchone()
@@ -892,6 +916,10 @@ class Votes:
         """The rooms questions are asked in. An answer by number may come in any of them."""
         return {row[0] for row in self.db.execute("SELECT DISTINCT room_id FROM asks")}
 
+    def _repos(self) -> frozenset[str]:
+        """The repositories a message may name: those on the list and those asked about."""
+        return self.settings.repos | {row[0] for row in self.db.execute("SELECT DISTINCT repo FROM asks")}
+
     def _seen(self, ask: sqlite3.Row, ts: Any) -> bool:
         """Whether the room could see the question at that time. It is reserved a moment before it is posted."""
         if ask["state"] == "asking" or not isinstance(ts, int):
@@ -907,7 +935,7 @@ class Votes:
         fits another question as well, since it may never be posted. It takes no yes, which can be for the version before.
         `value` is the answer when it is known already."""
         quoted, words = fr.split_quote(body)
-        named, said = read_named(words, self.settings.repos, self.names)
+        named, said = read_named(words, self._repos(), self.names)
         if not named and quoted:
             return self._quoted(quoted, value or read_answer(words, self.names), states)
         value = value or said
@@ -943,7 +971,7 @@ class Votes:
     def _sure(self, body: str) -> bool:
         """Whether an answer may be, or become by an edit, a yes: its quote fits one version alone, or it names the number."""
         quoted, words = fr.split_quote(body)
-        return len(self._fits(quoted)) < 2 or bool(read_named(words, self.settings.repos, self.names)[0])
+        return len(self._fits(quoted)) < 2 or bool(read_named(words, self._repos(), self.names)[0])
 
     @staticmethod
     def _same(quoted: str, text: str) -> bool:
@@ -1092,6 +1120,7 @@ class Votes:
         last: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
         for _, room_id, event in sorted(reversed(events), key=lambda entry: entry[0]):
             with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
+                event = fr.spoken(event)
                 relates = event["content"].get("m.relates_to")
                 if isinstance(relates, dict) and relates.get("rel_type") == "m.replace":
                     event = self._as_edited(room_id, event, wait=True)
@@ -1154,7 +1183,7 @@ class Votes:
                 asks, said = self._named(body)
                 if said in ("yes", "no") and vote["ask"] in [ask["id"] for ask in asks]:
                     value = said
-            named = [ask["id"] for ask in self._named(body)[0]] if read_named(fr.split_quote(body)[1], self.settings.repos, self.names)[0] else []
+            named = [ask["id"] for ask in self._named(body)[0]] if read_named(fr.split_quote(body)[1], self._repos(), self.names)[0] else []
             if value == "yes" and not ((vote["may_agree"] or vote["ask"] in named) and self._seen(self.ask(vote["ask"]), ts)):
                 value = "unclear"
             if value == "yes" and vote["value"] != "yes" and not self._agreed_to(target, self.ask(vote["ask"])):
@@ -1310,6 +1339,26 @@ class Votes:
                 raise VoteError("the listener is not reading the rooms, so a late objection could be missing")
             time.sleep(1)
 
+    def refusals(self, repo: str, number: int) -> list[sqlite3.Row]:
+        """Refusals of a pull request that answer no question and still stand. A yes the same person wrote later, to a
+        question or unasked, takes one back; which came later is told by when they were sent, whatever order they were read in."""
+        name = repo.casefold()
+        said = self.db.execute("SELECT * FROM allowed WHERE number=? ORDER BY id", (number,)).fetchall()
+        agreed = [(self.settings.person(row["account"]), row["ts"], row["id"]) for row in said
+                  if row["repo"] == repo and row["state"] not in ("no", "removed", "again")]
+        agreed += [(self.settings.person(row["account"]), row["sent"], 0) for row in self.db.execute(
+            "SELECT votes.account, sent_at.ts AS sent FROM votes JOIN asks ON asks.id=votes.ask JOIN sent_at ON sent_at.event_id=votes.event_id "
+            "WHERE asks.repo=? AND asks.number=? AND votes.value='yes' AND votes.removed=0", (repo, number)).fetchall()]
+        return [row for row in said if row["state"] == "no" and row["repo"] in ("", name, name.split("/")[1]) and not any(
+            person == self.settings.person(row["account"]) and (sent, place) > (row["ts"], row["id"] if place else -1) for person, sent, place in agreed)]
+
+    def refused_unasked(self, ask: sqlite3.Row) -> list[int]:
+        """Those that hold this question. The coordinator's decision overrules the ones made before it."""
+        settled = ask["decided"] if ask["result"] == "settled by the coordinator" else 0
+        against = {person for person, entry in self.standing(ask["id"]).items() if entry[0] == "no"}
+        return [row["id"] for row in self.refusals(ask["repo"], ask["number"])
+                if row["ts"] > settled and self.settings.person(row["account"]) not in against]
+
     def tally(self, ask: sqlite3.Row) -> tuple[str, str, int]:
         """(`yes`, `no` or `open`, why, when the first counted yes came)."""
         standing = self.standing(ask["id"])
@@ -1318,8 +1367,9 @@ class Votes:
             decided = max(owners, key=lambda entry: entry[1])
             return decided[0], "the owner decided", 0
         against = [entry for entry in standing.values() if entry[0] == "no"]
-        if against:
-            return "no", f"{len(against)} open objection{'s' if len(against) > 1 else ''}", 0
+        count = len(against) + len(self.refused_unasked(ask))
+        if count:
+            return "no", f"{count} open objection{'s' if count > 1 else ''}", 0
         counted: list[tuple[str, int, set[str], set[str]]] = []
         for entry in sorted(standing.values(), key=lambda entry: entry[1]):
             if entry[0] != "yes" or not any(self.settled_member(account) for account in entry[2]):
@@ -1381,7 +1431,8 @@ class Votes:
                 self._tell(ask, "was declined by the owner. Do not merge it.")
             return
         if verdict == "no":
-            mark = ",".join(f"{v['event_id']}:{v['ts']}" for v in self.votes(number) if v["event_id"] in self.objections(number))
+            mark = ",".join([*(f"{v['event_id']}:{v['ts']}" for v in self.votes(number) if v["event_id"] in self.objections(number)),
+                             *map(str, self.refused_unasked(ask))])
             if mark != ask["told"]:
                 with self.db:
                     self.db.execute("UPDATE asks SET told=? WHERE id=?", (mark, number))
@@ -1539,6 +1590,15 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
 
 def cmd_merge_check(args: argparse.Namespace, cfg: Any, client: Any) -> None:
     votes = _open(cfg, client)
+    args.ask = str(args.ask)
+    if named := PR_RE.fullmatch(args.ask):
+        import fish_allow
+
+        fish_allow.check_handed(votes, named[1], int(named[2]))
+        return
+    if not args.ask.isdecimal():
+        sys.exit("name a question by its number, or a pull request as owner/repository#number")
+    args.ask = int(args.ask)
     ask = votes.ask(args.ask)
     try:
         if ask is None or ask["state"] != "approved":
