@@ -8,7 +8,7 @@ import fish_votes
 
 class Titles(unittest.TestCase):
     def test_words_for_the_user_are_found(self):
-        for text in ("等站主決定後才會上線", "站主要求改", "本站長會回覆您。", "站主要確認後才會上線。", "站長期望明天上線。", "ウェブマスターに伝えました。", "サイトの主に伝えました", "주인장님께 전달했어요.", "Tôi đã báo cho người quản trị trang.", "The website administrator will decide.", "Your site-owner will decide.", "詳見https://example.org/。站主會決定。", "由站长决定", "請版主看一下", "管理員會處理", "已轉給管理網站的人", "サイト主が決めます", "サイトの主が決めるよ",
+        for text in ("等站主決定後才會上線", "站主要求改", "運営者が直接承認した", "運營者가 直接 承認했으므로", "运营者已同意", "管理者에게 傳했습니다", "本站長會回覆您。", "站主要確認後才會上線。", "站長期望明天上線。", "ウェブマスターに伝えました。", "サイトの主に伝えました", "주인장님께 전달했어요.", "Tôi đã báo cho người quản trị trang.", "The website administrator will decide.", "Your site-owner will decide.", "詳見https://example.org/。站主會決定。", "由站长决定", "請版主看一下", "管理員會處理", "已轉給管理網站的人", "サイト主が決めます", "サイトの主が決めるよ",
                      "管理人さんに伝えました", "オーナーが決めます", "운영자에게 전했어요", "관리자가 정해요", "사이트 주인이 정할 일이에요",
                      "do chủ trang quyết định", "The site owner decides.", "It is for the owner to decide.", "ask the webmaster",
                      "the owner of the site", "The site's owner will answer.", "the person who runs the sites", "the repository owner"):
