@@ -146,6 +146,37 @@ def names(name: str, text: str) -> bool:
     return False
 
 
+def ask_server(client: Any, path: str) -> dict[str, Any] | None:
+    """What the chat server says, or None when it knows no such thing."""
+    try:
+        status, raw = client.request("GET", path, timeout=10.0)
+        found = json.loads(raw) if status < 400 else {}
+    except Exception as error:  # http.client raises its own family
+        raise GhError(f"chat server: {type(error).__name__}") from None
+    if status in (403, 404):
+        return None
+    if status >= 400 or not isinstance(found, dict):
+        raise GhError(f"chat server: HTTP {status}")
+    return found
+
+
+def said_in(client: Any, room_id: str, event_id: str) -> dict[str, Any]:
+    """The message itself, which must stand in this room."""
+    said = ask_server(client, f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/event/{urllib.parse.quote(event_id, safe='')}")
+    if said is None or not isinstance(said.get("sender"), str):
+        raise Refused("the member's message is not in this room")
+    return said
+
+
+def writer_of(said: Mapping[str, Any]) -> str:
+    """The account that wrote the message. A bridge that posts for many people under one account gives each an ID.
+    A display name alone is not used, since its owner can change it."""
+    content = said.get("content") if isinstance(said.get("content"), dict) else {}
+    profile = content.get("com.beeper.per_message_profile")
+    person = profile.get("id") if isinstance(profile, dict) else ""
+    return f"{said['sender']} {person}" if person else said["sender"]
+
+
 def make_tables(db: sqlite3.Connection) -> None:
     fr.make_tables(db, """
         CREATE TABLE IF NOT EXISTS issues(
@@ -169,7 +200,7 @@ class Issues:
         self.store, self.db, self.settings, self.client, self.bot_id = store, store.db, settings, client, bot_id
         self.github, self.excluded, self.say = github or GitHub(), excluded, say
         self.name = name or self._name
-        self.writer = writer or self._writer
+        self.writer = writer or (lambda room_id, event_id: writer_of(said_in(client, room_id, event_id)))
         # GitHub can take half a minute, and the listener must hear replies and votes meanwhile.
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
         self.job: tuple[int, concurrent.futures.Future[Any]] | None = None
@@ -336,43 +367,15 @@ class Issues:
         with self.db:
             self.db.execute(f"UPDATE issues SET {', '.join(f'{key}=?' for key in values)} WHERE id=?", (*values.values(), row["id"]))
 
-    def _get(self, path: str) -> dict[str, Any] | None:
-        """What the chat server says, or None when it knows no such thing."""
-        try:
-            status, raw = self.client.request("GET", path, timeout=10.0)
-            found = json.loads(raw) if status < 400 else {}
-        except Exception as error:  # http.client raises its own family
-            raise GhError(f"chat server: {type(error).__name__}") from None
-        if status in (403, 404):
-            return None
-        if status >= 400 or not isinstance(found, dict):
-            raise GhError(f"chat server: HTTP {status}")
-        return found
-
-    def _said(self, room_id: str, event_id: str) -> dict[str, Any]:
-        said = self._get(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/event/{urllib.parse.quote(event_id, safe='')}")
-        if said is None or not isinstance(said.get("sender"), str):
-            raise Refused("the member's message is not in this room")
-        return said
-
-    def _writer(self, room_id: str, event_id: str) -> str:
-        """The account that wrote the message. A bridge that posts for many people under one account gives each an ID.
-        A display name alone is not used, since its owner can change it."""
-        said = self._said(room_id, event_id)
-        content = said.get("content") if isinstance(said.get("content"), dict) else {}
-        profile = content.get("com.beeper.per_message_profile")
-        person = profile.get("id") if isinstance(profile, dict) else ""
-        return f"{said['sender']} {person}" if person else said["sender"]
-
     def _name(self, room_id: str, event_id: str) -> str:
         """The display name of who wrote the message."""
-        said = self._said(room_id, event_id)
+        said = said_in(self.client, room_id, event_id)
         room = f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}"
         content = said.get("content") if isinstance(said.get("content"), dict) else {}
         profile = content.get("com.beeper.per_message_profile")
         if isinstance(profile, dict) and profile.get("displayname"):
             return fr.clean_line(str(profile["displayname"]))
-        member = self._get(f"{room}/state/m.room.member/{urllib.parse.quote(said['sender'], safe='')}") or {}
+        member = ask_server(self.client, f"{room}/state/m.room.member/{urllib.parse.quote(said['sender'], safe='')}") or {}
         return fr.clean_line(str(member.get("displayname") or said["sender"][1:].split(":")[0]))
 
     def _tell(self, row: sqlite3.Row) -> None:

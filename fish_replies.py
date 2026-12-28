@@ -47,6 +47,9 @@ HANDOVER_TYPE = "io.github.mkpoli.fish_say.handover"
 # Sent by the chat bot: an issue for a repository it cannot write to (fish_issues), and the answer.
 ISSUE_TYPE = "io.github.mkpoli.fish_say.issue"
 ISSUE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_state"
+# Sent by the chat bot: a page of ours to be read as a visitor sees it (fish_looks), and the answers.
+LOOK_TYPE = "io.github.mkpoli.fish_say.look"
+LOOK_STATE_TYPE = "io.github.mkpoli.fish_say.look_state"
 
 SYNC_IDLE_MS = 30_000
 SYNC_QUEUED_MS = 10_000
@@ -615,10 +618,11 @@ class Settings:
 class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
                  say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
-                 issues: Any = None, allowed: Any = None) -> None:
+                 issues: Any = None, allowed: Any = None, looks: Any = None) -> None:
         self.client = client
         self.allowed = allowed
         self.issues = issues
+        self.looks = looks
         self.votes = votes
         self.findings = findings
         self.store = store
@@ -686,6 +690,7 @@ class Listener:
 
     def _types(self) -> list[str]:
         return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *([ISSUE_TYPE] if self.issues else []),
+                *([LOOK_TYPE] if self.looks else []),
                 *(["m.reaction"] if self.votes else [])]
 
     def _incomplete(self, room_id: str) -> None:
@@ -730,6 +735,10 @@ class Listener:
         if event.get("type") == ISSUE_TYPE:
             if self.issues:
                 self.issues.hear(room_id, event)
+            return
+        if event.get("type") == LOOK_TYPE:
+            if self.looks:
+                self.looks.hear(room_id, event)
             return
         rest = left_out(split_quote(str(content.get("body") or ""))[1]) if event.get("type") == "m.room.message" and "m.new_content" not in content else None
         said = spoken(event)
@@ -1045,7 +1054,7 @@ class Listener:
         pruned = 0.0
         while True:
             try:
-                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy
+                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.looks and self.looks.busy
                            else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
                 if self.votes:
@@ -1072,8 +1081,17 @@ class Listener:
                     self.issues.tick()
                 except sqlite3.OperationalError as error:
                     self.say(f"issues: {error}")
+            if self.looks:
+                try:
+                    self.looks.tick()
+                except sqlite3.OperationalError as error:
+                    self.say(f"looks: {error}")
+                except Exception as error:  # Votes and replies go on whatever happens to a page.
+                    self.looks.give_up(error)
             if once and self.issues:
                 self.issues.finish()
+            if once and self.looks:
+                self.looks.finish()
             if once:
                 return
             if self.findings:
@@ -1205,6 +1223,15 @@ def _issues(store: Store, cfg: Any, client: Any) -> Any:
     return fish_issues.Issues(store, cfg.issues, client, bot_id=cfg.bot_user_id, excluded=cfg.exclude_text_pattern)
 
 
+def _looks(store: Store, cfg: Any, client: Any, directory: Path, *, once: bool) -> Any:
+    """What reads our own pages for the chat bot, or None when it is off."""
+    import fish_looks
+
+    if cfg.looks is None:
+        return None
+    return fish_looks.Looks(store, cfg.looks, client, bot_id=cfg.bot_user_id, folder=directory / "looks", ignored=cfg.replies.ignored_senders, once=once)
+
+
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:
     if not cfg.bot_user_id:
         sys.exit("listen needs [matrix].bot_user_id")
@@ -1228,6 +1255,7 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
         try:
             votes = _votes(store, cfg, client, directory)
             Listener(client, store, cfg.replies, Herdr(), votes=votes, allowed=_allowed(votes),
-                     issues=_issues(store, cfg, client), findings=_findings(store, cfg, rooms)).run(once=args.once)
+                     issues=_issues(store, cfg, client), looks=_looks(store, cfg, client, directory, once=args.once),
+                     findings=_findings(store, cfg, rooms)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")

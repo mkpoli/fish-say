@@ -514,6 +514,26 @@ class GitHub:
 # --- questions and votes -------------------------------------------------------------------------
 
 
+def first_spoke(read: Callable[[str], dict[str, Any]], account: str, limit: int) -> int | None:
+    """When an account first spoke in the rooms: the first time found that is not after the limit, else the earliest one found."""
+    first = None
+    wanted = urllib.parse.quote(json.dumps({"types": ["m.room.message"], "senders": [account]}), safe="")
+    for room in read("/_matrix/client/v3/joined_rooms").get("joined_rooms") or []:
+        start = ""
+        for _ in range(5):
+            page = read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room, safe='')}/messages?dir=f&limit=20"
+                        f"&filter={wanted}" + (f"&from={urllib.parse.quote(start, safe='')}" if start else ""))
+            times = [e["origin_server_ts"] for e in page.get("chunk") or [] if e.get("sender") == account]
+            if times:
+                first = min(times + ([first] if first else []))
+            start = page.get("end")
+            if times or not start:
+                break
+        if first is not None and first <= limit:
+            break
+    return first
+
+
 class Votes:
     """The record of questions and answers. States: `asking` (being posted), `open`, `approved`, `coordinator`
     (the vote could not settle it), `declined`, `withdrawn` (closed without an answer), `blocked` (may no longer be merged), `replaced`, `merged`."""
@@ -1333,24 +1353,11 @@ class Votes:
         row = self.db.execute("SELECT day FROM known_since WHERE account=?", (account,)).fetchone()
         if row and row["day"] <= limit:
             return True
-        first = None
-        rooms = self._read("/_matrix/client/v3/joined_rooms").get("joined_rooms") or []
-        wanted = urllib.parse.quote(json.dumps({"types": ["m.room.message"], "senders": [account]}), safe="")
-        for room in rooms:
-            start = ""
-            for _ in range(5):
-                page = self._read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room, safe='')}/messages?dir=f&limit=20"
-                                  f"&filter={wanted}" + (f"&from={urllib.parse.quote(start, safe='')}" if start else ""))
-                times = [e["origin_server_ts"] for e in page.get("chunk") or [] if e.get("sender") == account]
-                if times:
-                    first = min(times + ([first] if first else []))
-                start = page.get("end")
-                if times or not start:
-                    break
-            if first is not None and first <= limit:
-                with self.db:
-                    self.db.execute("INSERT OR REPLACE INTO known_since VALUES(?,?)", (account, first))
-                return True
+        first = first_spoke(self._read, account, limit)
+        if first is not None and first <= limit:
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO known_since VALUES(?,?)", (account, first))
+            return True
         self._newcomers[account] = time.monotonic()
         return False
 
