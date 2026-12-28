@@ -166,7 +166,7 @@ class Looking(Base):
 
     def test_only_open_pages_of_ours_are_opened(self):
         wrong = ["http://han.mkpo.li/", "https://file.mkpo.li/x", "https://library.mkpo.li/", "https://matrix.glyphatlas.org/", "https://han.mkpo.li.example.org/", "https://example.org/",
-                 "https://user:key@han.mkpo.li/", "https://han.mkpo.li:8443/", "https://glyphatlas.org/admin", "https://glyphatlas.org/zh-Hant/account/x", "https://glyphatlas.org/%61dmin/",
+                 "https://user:key@han.mkpo.li/", "https://han.mkpo.li:8443/", "https://glyphatlas.org/admin", "https://glyphatlas.org/zh-Hant/account/x", "https://glyphatlas.org/%61dmin/", "https://han.mkpo.li/#/admin?tab=1", "https://han.mkpo.li/#!/api?x=1", "https://han.mkpo.li/admin%3fx=1", "https://han.mkpo.li/%61dmin%23x", "https://han.mkpo.li/#%2Fadmin", "https://han.mkpo.li/admin:x",
                  "https://rare.glyphatlas.org/api/export?format=index", "https://han.mkpo.li/auth/sign-in", "file:///etc/passwd", "https://han.mkpo.li/a b", "https://han.mkpo.li/" + "x" * 1000,
                  "https://han.mkpo.li\\@example.org/", "https://127.0.0.1/", "https://han.mkpo.li:x/", 5, ""]
         for number, url in enumerate(wrong):

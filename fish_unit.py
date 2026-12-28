@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import urllib.parse
@@ -66,8 +67,8 @@ def unit_line(name: str, what: str, folder: Path, program: Sequence[str], *, sec
 
 def read_file(path: Path, limit: int) -> bytes:
     """A plain file that is not longer than the limit."""
-    with contextlib.suppress(OSError), os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
-        data = file.read(limit + 1)
+    with contextlib.suppress(OSError), os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        data = file.read(limit + 1) if stat.S_ISREG(os.fstat(file.fileno()).st_mode) else b""
         if data and len(data) <= limit:
             return data
     raise Failed("tool")
@@ -179,7 +180,8 @@ class Work:
     def give_up(self, error: Exception) -> None:
         """After an error nobody thought of."""
         self.say(f"{self.kind}: {type(error).__name__}")
-        self.telling = None
+        if self.telling and self.telling[2].done():
+            self.telling = None
         with contextlib.suppress(sqlite3.Error):
             if self.now:
                 self._end("tool")

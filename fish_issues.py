@@ -175,7 +175,7 @@ def writer_of(said: Mapping[str, Any]) -> str:
     content = said.get("content") if isinstance(said.get("content"), dict) else {}
     profile = content.get("com.beeper.per_message_profile")
     person = profile.get("id") if isinstance(profile, dict) else ""
-    return f"{said['sender']} {person}" if person else said["sender"]
+    return f"{said['sender']} {person[:200]}" if isinstance(person, str) and person else said["sender"]
 
 
 def make_tables(db: sqlite3.Connection) -> None:

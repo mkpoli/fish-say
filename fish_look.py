@@ -41,8 +41,9 @@ WIDTH, HEIGHT = 1280, 1600
 MAX_URL = 1000
 CACHE_BYTES = 400 * 1024 * 1024
 MAX_TEXT, MAX_LINKS = 200_000, 200
+MAX_MESSAGE = 64 * 1024 * 1024
 # Parts of a site that need a sign-in, belong to its keepers or answer programs. A page may read data there; it is not opened itself.
-_CLOSED_RE = re.compile(r"/(?:admin|account|login|log-in|signin|sign-in|logout|auth|oauth|settings|drafts?|inbox|moderation|api)(?:[/.;\s]|$)", re.IGNORECASE)
+_CLOSED_RE = re.compile(r"/(?:admin|account|login|log-in|signin|sign-in|logout|auth|oauth|settings|drafts?|inbox|moderation|api)(?:[^\w-]|$)", re.IGNORECASE)
 
 _ODD_RE = re.compile(r"[\x00-\x20\x7f\\]")
 
@@ -119,9 +120,10 @@ def readable(url: str) -> bool:
         port = parts.port
     except ValueError:
         return False
-    path = parts.path + (f"/{parts.fragment}" if parts.fragment.startswith(("/", "!")) else "")
+    path = f"{parts.path}/#{parts.fragment}" if re.match(r"(?:/|!|%)", parts.fragment) else parts.path
     while (plain := urllib.parse.unquote(path)) != path:
         path = plain
+    path = path.replace("#!", "#").replace("#", "/")
     return (parts.scheme == SCHEME and parts.hostname in HOSTS and port in (None, PORT) and "@" not in parts.netloc and len(url) <= MAX_URL
             and not _ODD_RE.search(url) and not re.search(r"[\x00-\x1f\x7f\\]", path) and not _CLOSED_RE.search(path))
 
@@ -202,9 +204,10 @@ class Browser:
     """One Chromium, spoken to over two pipes, so that no port is open."""
 
     def __init__(self, line: list[str], until: float) -> None:
-        self.until, self.number, self.rest = until, 0, b""
+        self.until, self.number, self.rest = until, 0, bytearray()
         self.asked, self.answers = 0, {}  # the one command whose answer is waited for
-        self.open: dict[str, str | None] = {}  # what the text can wait for, with the session it belongs to
+        self.guards: dict[int, str] = {}  # a command that closes an inner page or worker off, with that target
+        self.open: dict[str, str | None] = {}  # what the text can wait for, with its session; the end of a worker's script comes in another one
         self.frame = ""  # the page's main frame, which bears the number of its target
         self.status = 0
         self.refused: set[str] = set()
@@ -265,9 +268,15 @@ class Browser:
         got = os.read(self.inn, 1 << 20)
         if not got:
             raise Failed(4, "the browser is gone")
-        *lines, self.rest = (self.rest + got).split(b"\0")
-        for line in lines:
+        begin = len(self.rest)
+        self.rest += got
+        while (end := self.rest.find(b"\0", begin)) >= 0:
+            line = bytes(self.rest[:end])
+            del self.rest[:end + 1]
+            begin = 0
             self._hear(json.loads(line))
+        if len(self.rest) > MAX_MESSAGE:
+            raise Failed(4, "the browser said too much at once")
 
     def _refuse(self, what: str) -> None:
         if len(self.refused) < 100:
@@ -277,6 +286,10 @@ class Browser:
         if "id" in said:
             if said["id"] == self.asked:
                 self.answers[said["id"]] = said
+            target = self.guards.pop(said["id"], "")
+            if target and "error" in said:
+                # What could not be closed off is ended.
+                self.say("Target.closeTarget", {"targetId": target})
             return
         method, params, session = said.get("method"), said.get("params") or {}, said.get("sessionId")
         if method == "Fetch.requestPaused":
@@ -284,14 +297,15 @@ class Browser:
             top = params.get("resourceType") == "Document" and params.get("frameId") == self.frame
             page = params.get("resourceType") == "Document"
             if allowed(request["method"], request["url"]) and (not page or request["url"].startswith("about:") or readable(request["url"])):
-                # Files may come from the cache; the page itself is asked for anew.
+                # Files may come from the cache; for the page itself and its data the site is asked whether they are still current.
                 fresh = {"headers": [*({"name": name, "value": value} for name, value in request["headers"].items() if name.lower() != "cache-control"),
-                                     {"name": "Cache-Control", "value": "no-cache"}]} if page else {}
+                                     {"name": "Cache-Control", "value": "no-cache"}]} if params.get("resourceType") in ("Document", "Fetch", "XHR") else {}
                 self.say("Fetch.continueRequest", {"requestId": params["requestId"], **fresh}, session)
             else:
                 if top:
                     self.gone = True
-                self._refuse(f"{request['method']} {(urllib.parse.urlsplit(request['url']).hostname or '')[:100]}")
+                host = re.match(r"\w+://([^/?#]{1,100})", request["url"])
+                self._refuse(f"{request['method']} {host[1].rpartition('@')[2] if host else ''}")
                 self.say("Fetch.failRequest", {"requestId": params["requestId"], "errorReason": "BlockedByClient"}, session)
         elif method == "Target.attachedToTarget":
             # A worker or an inner page begins only when its requests are looked at too. What outlives a page never begins.
@@ -303,13 +317,10 @@ class Browser:
                 self._refuse(kind[:40])
                 self.say("Target.closeTarget", {"targetId": target})
                 return
-            for name, more in GUARDS:
-                self.say(name, more, inner)
-            if kind == "iframe":
-                self.say("Page.enable", {}, inner)
-                self.say("Page.addScriptToEvaluateOnNewDocument", {"source": _TAKE_AWAY, "runImmediately": True}, inner)
-            else:
-                self.say("Runtime.evaluate", {"expression": _TAKE_AWAY}, inner)
+            closing = [*GUARDS, *([("Page.enable", {}), ("Page.addScriptToEvaluateOnNewDocument", {"source": _TAKE_AWAY, "runImmediately": True})] if kind == "iframe"
+                                  else [("Runtime.evaluate", {"expression": _TAKE_AWAY})])]
+            for name, more in closing:
+                self.guards[self.say(name, more, inner)] = target
             self.say("Runtime.runIfWaitingForDebugger", {}, inner)
         elif method == "Network.requestWillBeSent":
             if params.get("type") in WEIGHTY:
@@ -408,7 +419,7 @@ def main() -> int:
                 browser.close()
     if png:
         (args.out / "look.png").write_bytes(png)
-    (args.out / "look.json").write_text(json.dumps(answer, ensure_ascii=False), encoding="utf-8")
+    (args.out / "look.json").write_bytes(json.dumps(answer, ensure_ascii=False).encode("utf-8", "replace"))
     return 0
 
 

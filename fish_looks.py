@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import struct
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ import fish_unit as fu
 import fish_votes as fv
 
 MEMBER_DAYS = 7
+NEWCOMER_SECONDS = 3600  # until the rooms are searched again for an earlier message
 MEMORY = "1500M"
 MAX_ANSWER = 50_000  # bytes of the answer, since an event may hold 65,536 with everything around it
 MAX_BYTES, MAX_PIXELS = 8 * 1024 * 1024, 20_000_000
@@ -50,8 +52,9 @@ class Looks(fu.Work):
     per_member, per_hour = 12, 60
 
     def __init__(self, store: fr.Store, settings: Settings, client: Any, *, folder: Path, **more: Any) -> None:
-        self.settings, self.cache = settings, folder.with_name(f"{folder.name}-cache")
+        self.settings, self.cache = settings, fu.folder_path(str(folder.with_name(f"{folder.name}-cache")))
         self.members: set[str] = set()
+        self.newcomers: dict[str, float] = {}
         super().__init__(store, client, folder=folder, **more)
 
     def request_of(self, content: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -73,6 +76,8 @@ class Looks(fu.Work):
         account = said["sender"]
         if account in self.members:
             return
+        if time.monotonic() - self.newcomers.get(account, -NEWCOMER_SECONDS) < NEWCOMER_SECONDS:
+            raise fu.Failed("new")
 
         def read(path: str) -> dict[str, Any]:
             return fi.ask_server(self.client, path) or {}
@@ -80,6 +85,7 @@ class Looks(fu.Work):
         since = fr.now_ms() - MEMBER_DAYS * fv.DAY
         first = fv.first_spoke(read, account, since)
         if first is None or first > since:
+            self.newcomers[account] = time.monotonic()
             raise fu.Failed("new")
         self.members.add(account)
 
@@ -111,7 +117,7 @@ class Looks(fu.Work):
         if not request["picture"]:
             return answer, None
         png = fu.read_file(folder / "look.png", MAX_BYTES)
-        if png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR" or png[-8:-4] != b"IEND":
+        if len(png) < 24 or png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR" or png[-8:-4] != b"IEND":
             raise fu.Failed("tool")
         width, height = struct.unpack(">II", png[16:24])
         if not width or not height or width * height > MAX_PIXELS:
