@@ -62,6 +62,11 @@ class FakeHerdr(fr.Herdr):
         return self.result
 
 
+def refused(number):
+    """The chat server takes no event with a fraction in it."""
+    raise ValueError(number)
+
+
 class FakeClient:
     def __init__(self):
         self.cfg = argparse.Namespace(bot_user_id=BOT)
@@ -74,7 +79,11 @@ class FakeClient:
         if method == "PUT":
             if self.fail:
                 raise TimeoutError
-            self.sent.append((path, json.loads(data)))
+            try:
+                said = json.loads(data, parse_float=refused)
+            except ValueError:
+                return 400, b'{"errcode": "M_BAD_JSON"}'
+            self.sent.append((path, said))
             return 200, b"{}"
         if "/sync?" in path:
             self.syncs.append(urllib.parse.parse_qs(path.split("?", 1)[1]))

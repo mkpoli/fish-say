@@ -94,7 +94,7 @@ class Looks(fu.Work):
         try:
             seen = json.loads(fu.read_file(folder / "look.json", 4 * 1024 * 1024))
             answer = {"page": str(seen["url"])[:fish_look.MAX_URL], "status": int(seen["status"]), "title": str(seen["title"])[:300],
-                      "whole": bool(seen["whole"]), "seconds": float(seen["seconds"]), "text": "", "links": []}
+                      "whole": bool(seen["whole"]), "seconds": round(seen["seconds"]), "text": "", "links": []}
             text, links = str(seen["text"]), [[str(name)[:80], str(href)] for name, href in seen["links"] if len(str(href)) <= fish_look.MAX_URL][:80]
         except (ValueError, KeyError, TypeError):
             raise fu.Failed("tool") from None
