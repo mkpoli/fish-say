@@ -476,6 +476,34 @@ def find_forbidden_terms(
     return hits
 
 
+# Words for whoever runs a site. The user is never called by one of them, only 殿下.
+_RUNNER_RE = re.compile(
+    r"站主(?![页頁题題體体流机機办辦动動编編力营營张張]|要(?!求|確|确|先|決|决|點|点|看|同意|說|说|親|亲))"
+    r"|(?<![車车驛驿])站[长長](?![达達][\d一二三四五六七八九十百千數数兩两]|期(?![望待]))|(?<!出)版主|群主|管理[员員]"
+    r"|[网網]站的?(?:主人|管理者|所有者|擁有者|拥有者)|管理(?:這個|这个)?[网網]站的人|管理人(?![员員才手數数群口物格力均次工類类文])"
+    r"|サイトの?(?:ぬし|オーナー|管理者|運営者|主(?!要|な|力|題|体|たる|に(?![伝聞確言お相渡報頼任])))|サイトを運営(?:している|する)(?:人|方)|オーナー|ウェブマスター"
+    r"|운영자|운영진|관리자|웹\s?마스터|주인장|(?:사이트|홈페이지)(?:의)?\s*(?:주인|소유자)|사이트를 운영하는 (?:사람|분)"
+    r"|(?<!\w)(?:chủ (?:trang|site|web|sở hữu)|quản trị viên|(?:người )?(?:điều hành|quản lý|quản trị) (?:trang|site|web))"
+    r"|(?<![\w-])(?:(?:web|site)[ -]?master|(?:web)?site[ -]admin(?:istrator)?|(?:web)?(?:site|page|repo|repository|project)(?:['’]s)?[ -]owner"
+    r"|owners? of (?:the|this|these|your) (?:web)?(?:site|page|repo|repositorie|repository|project)s?|the (?:site['’]s )?owner(?! of\b)"
+    r"|(?:person|people) who runs? (?:the|this|these) (?:web)?sites?)s?(?!\w)",
+    re.IGNORECASE,
+)
+# A link ends before the text around it, which often follows without a space.
+_LINK_RE = re.compile(r"https?://[^\s\"'“”‘’「」『』<>\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+")
+# What somebody else said: in quotation marks, or a quoted line.
+_SAID_RE = re.compile(r"「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|\"[^\"\n]*\"|(?<!\w)'[^\n]*?'(?!\w)|^[ \t]*>.*$", re.MULTILINE)
+RUNNER_HINT = "殿下 (Japanese 殿下, Korean 전하(殿下), English 殿下, Vietnamese 殿下 (Điện hạ))"
+
+
+def find_runner_words(text: str) -> list[str]:
+    """Words such as 站主 outside links and quotations, each once."""
+    cleaned, before = _LINK_RE.sub(" ", text), ""
+    while cleaned != before:  # a quotation may hold another
+        cleaned, before = _SAID_RE.sub(" ", cleaned), cleaned
+    return list(dict.fromkeys(match[0] for match in _RUNNER_RE.finditer(cleaned)))
+
+
 def find_excluded_project(text: str, cfg: Config, cwd: Path | None = None) -> str | None:
     """Reject messages matching locally configured project exclusions."""
     if cfg.exclude_text_pattern:
@@ -1225,6 +1253,12 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
                 f"refusing to send repeated whale emoji {_PERSONA_WHALE} (found {whale_count}) — "
                 "use at most one 🐳 (or omit it and let fish-say append the single model emoji), or pass --force"
             )
+    # Not lifted by --force: the user has asked never to be called so.
+    if body and not getattr(args, "other_site", False):
+        runners = find_runner_words(body)
+        if runners:
+            sys.exit(f"not sent: {', '.join(repr(word) for word in runners)}. The user is never called that. Write {RUNNER_HINT}. "
+                     "Put a member's own words in quotation marks. Pass --other-site only when it means somebody at another site or is part of another word")
     if cfg.forbidden_terms and body and not args.allow_terms and not args.force:
         bad_terms = find_forbidden_terms(body, cfg.forbidden_terms)
         if bad_terms:
@@ -1477,6 +1511,7 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--allow-cantonese", action="store_true", help="Allow Cantonese phrasing when reject_cantonese is enabled")
     p_send.add_argument("--allow-yuxi", action="store_true", help="Allow 語系/语系 when genuinely discussing language families")
     p_send.add_argument("--allow-terms", action="store_true", help="Allow terms matching [guardrails.forbidden_terms]")
+    p_send.add_argument("--other-site", action="store_true", help="站長, owner, 管理人 and the like mean somebody at another site, never the user")
     p_send.add_argument("--checked", metavar="TEXT", help="What was tried before asking members or saying it cannot be done (not posted)")
     p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
     p_send.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
