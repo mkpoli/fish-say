@@ -39,6 +39,7 @@ MAX_BYTES, MAX_PIXELS = 8 * 1024 * 1024, 20_000_000
 MAX_MISSING = 50
 TELL_FOR = 90_000  # the bot has stopped waiting after that
 UNIT = "fish-say-page"
+ENDS = ("done", "failed")
 _PAGE_ID_RE = re.compile(r"[0-9a-f]{40}")
 _FIELDS = {"event_id", "page_id", "text", "style", "title", "vertical", "wrap"}
 
@@ -158,6 +159,8 @@ class Pages:
         self.ignored, self.start, self.stop, self.say = ignored | {bot_id}, start, stop or _stop_unit, say
         # The chat server can be slow, and the listener must hear replies and votes meanwhile. This thread never touches the store.
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
+        self.teller = pool or concurrent.futures.ThreadPoolExecutor(1)
+        self.telling: tuple[str, bool, concurrent.futures.Future[str]] | None = None
         self.once = once  # a single pass is over before a drawing would be
         self.page_id = ""
         self.job: concurrent.futures.Future[Any] | None = None
@@ -173,7 +176,7 @@ class Pages:
 
     @property
     def busy(self) -> bool:
-        return bool(self.page_id)
+        return bool(self.page_id or self.telling)
 
     def hear(self, room_id: str, event: Mapping[str, Any]) -> None:
         content, sent = event.get("content"), event.get("origin_server_ts")
@@ -206,15 +209,32 @@ class Pages:
         for row in self.db.execute("SELECT page_id FROM pages WHERE state NOT IN ('done','failed') AND page_id<>?", (self.page_id,)).fetchall():
             # Left behind when the store could not be written.
             self._fail(row["page_id"], "tool")
-        # One a round: the chat server may take its time, and receipts for replies must not wait for several of these.
-        row = self.db.execute("SELECT * FROM pages WHERE told=0 AND tell<=? ORDER BY tell, asked LIMIT 1", (fr.now_ms(),)).fetchone()
-        if row:
-            self._tell(row)
+        self._settle()
+        if not self.telling:
+            row = self.db.execute("SELECT * FROM pages WHERE told=0 AND tell<=? ORDER BY tell, asked LIMIT 1", (fr.now_ms(),)).fetchone()
+            if row:
+                self.telling = row["page_id"], row["state"] in ENDS, self.teller.submit(self._tell, dict(row))
+                self._settle()
+
+    def _settle(self) -> None:
+        if self.telling and self.telling[2].done():
+            self._told(*self.telling)
+            self.telling = None
+
+    def give_up(self, error: Exception) -> None:
+        """After an error nobody thought of: a drawing never stops the listener."""
+        self.say(f"pages: {type(error).__name__}")
+        self.telling = None
+        with contextlib.suppress(sqlite3.Error):
+            if self.page_id:
+                self._end("tool")
 
     def finish(self) -> None:
         """For a single pass: send the answers that are due."""
-        for _ in range(self.db.execute("SELECT count(*) FROM pages WHERE told=0 AND tell<=?", (fr.now_ms(),)).fetchone()[0]):
+        for _ in range(2 * self.db.execute("SELECT count(*) FROM pages WHERE told=0 AND tell<=?", (fr.now_ms(),)).fetchone()[0]):
             self.tick()
+            if self.telling:
+                concurrent.futures.wait([self.telling[2]], timeout=10)
 
     def _row(self) -> sqlite3.Row:
         return self.db.execute("SELECT * FROM pages WHERE page_id=?", (self.page_id,)).fetchone()
@@ -263,6 +283,8 @@ class Pages:
             raise Failed("tool") from None
 
     def _look(self, row: sqlite3.Row) -> None:
+        if self.process is None:
+            raise Failed("tool")
         code, seconds = self.process.poll(), (fr.now_ms() - row["begun"]) / 1000
         if code is None:
             if seconds > SECONDS + 15:
@@ -314,19 +336,26 @@ class Pages:
             raise Failed("invalid")
         return fi.writer_of(said)
 
-    def _tell(self, row: sqlite3.Row) -> None:
-        state = "drawing" if row["state"] == "sending" else row["state"]
-        content = {"event_id": row["event_id"], "page_id": row["page_id"], "state": state, **(json.loads(row["answer"]) if state != "drawing" else {})}
+    def _tell(self, row: Mapping[str, Any]) -> str:
+        """In a thread of its own, since the other may be uploading and the chat server may take its time: what went wrong, or nothing."""
+        state = row["state"] if row["state"] in ENDS else "drawing"
+        content = {"event_id": row["event_id"], "page_id": row["page_id"], "state": state, **(json.loads(row["answer"]) if state in ENDS else {})}
         path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(row['room_id'], safe='')}/send/{fr.PAGE_STATE_TYPE}/{uuid.uuid4().hex}"
         try:
             status, _ = self.client.request("PUT", path, data=json.dumps(content).encode(), content_type="application/json", timeout=3.0)
-            trouble = f"HTTP {status}" if status >= 400 else ""
         except Exception as error:
-            trouble = type(error).__name__
+            return type(error).__name__
+        return f"HTTP {status}" if status >= 400 else ""
+
+    def _told(self, page_id: str, ended: bool, sent: concurrent.futures.Future[str]) -> None:
+        row = self.db.execute("SELECT * FROM pages WHERE page_id=?", (page_id,)).fetchone()
+        trouble = type(error).__name__ if (error := sent.exception()) else sent.result()
         if trouble:
             self.say(f"page state not sent: {trouble}")
+        if (row["state"] in ENDS) != ended:
+            return  # It ended while its beginning was being told, so the end is still to tell.
         late = fr.now_ms() - max(row["begun"], row["ended"], row["asked"]) > TELL_FOR
-        self._set(row["page_id"], **({"tell": fr.now_ms() + 3_000} if trouble and not late else {"told": 1}))
+        self._set(page_id, **({"tell": fr.now_ms() + 3_000} if trouble and not late else {"told": 1}))
 
 
 def _stop_unit() -> None:

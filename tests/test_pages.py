@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -293,6 +294,70 @@ class Drawing(Base):
                         self.programs[0].draws()
             states = [tuple(row) for row in self.store.db.execute("SELECT state,told FROM pages")]
             self.assertEqual((states, len(self.programs), self.pages.busy), ([("done", 1)], 1, False), at)
+
+    def test_a_folder_that_cannot_be_made_ends_the_drawing_only(self):
+        """And the store fails right after it."""
+        real, calls = fp.Pages._set, []
+
+        def second(pages, page_id, **values):
+            calls.append(values)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("database is locked")
+            real(pages, page_id, **values)
+
+        with mock.patch.object(fp.tempfile, "mkdtemp", side_effect=OSError), mock.patch.object(fp.Pages, "_set", second):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.ask()
+            self.pages.tick()
+        self.pages.tick()
+        self.assertEqual((self.whys(), self.programs, self.pages.page_id), (["tool"], [], ""))
+
+    def test_an_unknown_error_does_not_stop_the_listener(self):
+        self.client.answers["sync"] = {"next_batch": "s1"}
+        self.ask()
+
+        class Over(Exception):
+            pass
+
+        rounds = []
+
+        def cycle(_):
+            rounds.append(1)
+            if len(rounds) == 3:
+                raise Over
+
+        with (mock.patch.object(self.listener, "cycle", cycle), mock.patch.object(self.pages, "_look", side_effect=AttributeError("x")),
+              self.assertRaises(Over)):
+            self.listener.run()
+        self.assertEqual((self.whys(), self.pages.page_id), (["tool"], ""))
+        self.assertIn("pages: AttributeError", self.lines)
+
+    def test_a_chat_server_that_hangs_does_not_hold_the_round(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        ask = self.client.request
+
+        def slow(method, path, **more):
+            if method == "PUT":
+                gate.wait(10)
+            return ask(method, path, **more)
+
+        self.client.request = slow
+        self.pages.teller = concurrent.futures.ThreadPoolExecutor(1)
+        began = time.monotonic()
+        self.ask()
+        self.pages.tick()
+        self.programs[0].draws()
+        for _ in range(3):
+            self.pages.tick()
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual(self.answers(), [])
+        gate.set()
+        for _ in range(4):
+            concurrent.futures.wait([self.pages.telling[2]] if self.pages.telling else [], timeout=5)
+            self.pages.tick()
+        self.assertEqual([answer["state"] for answer in self.answers()], ["drawing", "done"])
+        self.assertEqual(self.store.db.execute("SELECT told FROM pages").fetchone()[0], 1)
 
     def test_a_request_the_store_lost_sight_of_ends_as_failed(self):
         with mock.patch.object(fp.Pages, "_fail", side_effect=sqlite3.OperationalError), self.assertRaises(sqlite3.OperationalError):

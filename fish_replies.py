@@ -1086,6 +1086,8 @@ class Listener:
                     self.pages.tick()
                 except sqlite3.OperationalError as error:
                     self.say(f"pages: {error}")
+                except Exception as error:  # Votes and replies go on whatever happens to a drawing.
+                    self.pages.give_up(error)
             if once and self.issues:
                 self.issues.finish()
             if once and self.pages:
