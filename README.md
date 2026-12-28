@@ -43,7 +43,9 @@ fish-say send general --reply-to '$EVENT_ID' \
   "Deployed!"
 
 # The chat bot answered this message too: the send is refused until its answer has been read
-fish-say send general --reply-to '$EVENT_ID' --bot-answer-seen '$ANSWER_ID' "What the answer leaves out"
+fish-say send general --reply-to '$EVENT_ID' --adds '$ANSWER_ID' "What the answer leaves out"       # opens with ↳ Addition:
+fish-say send general --reply-to '$EVENT_ID' --corrects '$ANSWER_ID' "What is right instead"        # opens with ↳ Correction:
+fish-say send general --reply-to '$EVENT_ID' --news '$ANSWER_ID' "The page is live"                 # no mark, ten minutes after the answer or later
 
 # A post that comes by timer is marked, so that the QQ bridge does not translate it
 fish-say send general --scheduled "The weekly list"
