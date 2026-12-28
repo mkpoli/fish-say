@@ -427,6 +427,38 @@ class Opening(Base):
                 self.work()
             self.assertEqual([title for _, title, _ in self.github.made], ["a1", "a2", "b1", "a3", "a4"])
 
+    def test_a_limit_is_marked_first_until_an_answer_arrives(self):
+        with mock.patch.object(fi, "MEMBER_HOUR", 1):
+            self.ask("$m0")
+            request, self.client.request = self.client.request, lambda *_, **__: (403, b"{}")
+            self.ask("$m1")
+            self.client.request = request
+            self.ask("$m2")
+            self.ask("$m2")  # asked again: the answer is repeated, the news is not
+            self.soon()
+            self.work()
+        waits = [(answer["event_id"], answer["first"]) for answer in self.answers() if answer.get("waits")]
+        self.assertEqual(waits, [("$m2", True), ("$m2", False), ("$m1", False)])
+        self.assertTrue(all(answer["until"] > fr.now_ms() for answer in self.answers() if answer.get("waits")))
+
+    def test_an_answer_after_a_restart_still_carries_the_time(self):
+        with mock.patch.object(fi, "PER_HOUR", 1):
+            for n in range(3):
+                self.ask(f"$m{n}")
+            with self.store.db:
+                self.store.db.execute("UPDATE issues SET told=0, tell=0, next=0 WHERE state='late'")
+            sent = len(self.answers())
+            self.issues.tick()
+        self.assertGreater(self.answers()[sent]["until"], fr.now_ms())
+
+    def test_a_stop_does_not_lose_the_line_to_the_coordinator(self):
+        with mock.patch.object(fi, "PER_HOUR", 1):
+            self.ask("$m0")
+            with mock.patch.object(self.store, "tell_coordinator", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+                self.ask("$m1")
+            self.work()
+        self.assertEqual(len([row for row in self.store.inbox(everything=True) if row["notice"]]), 1)
+
     def test_the_coordinator_hears_of_a_limit_once_while_it_runs(self):
         told = lambda: [row["notice"] for row in self.store.inbox(everything=True) if row["notice"]]
         self.writer = lambda event: f"@{event[1]}:example.org"

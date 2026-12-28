@@ -157,9 +157,9 @@ def make_tables(db: sqlite3.Connection) -> None:
             tell INTEGER NOT NULL DEFAULT 0,
             UNIQUE(event_id, repo));
         CREATE TABLE IF NOT EXISTS issue_writers(issue INTEGER PRIMARY KEY, person TEXT NOT NULL);
-        -- When a member, or with an empty person the coordinator, was last told of a limit, and with which issue.
-        CREATE TABLE IF NOT EXISTS issue_limits(person TEXT NOT NULL, kind TEXT NOT NULL, told INTEGER NOT NULL, issue INTEGER NOT NULL,
-            PRIMARY KEY(person, kind));
+        -- When the member and when the coordinator (`who`) was last told of a limit. `person` is empty for one that holds all.
+        CREATE TABLE IF NOT EXISTS issue_limits(who TEXT NOT NULL, person TEXT NOT NULL, kind TEXT NOT NULL, told INTEGER NOT NULL,
+            PRIMARY KEY(who, person, kind));
     """)
 
 
@@ -247,7 +247,7 @@ class Issues:
         room, kind = self._room_at(row, person[0] if person else "")
         if room:
             if row["state"] == "new":
-                self._limited(row, person[0] if person else "", kind, room)
+                self._limited(person[0] if person else "", kind, room)
             # Said once; it is opened by itself when there is room.
             self._set(row, state="late", why=FULL, next=room, told=row["told"] if row["state"] == "late" else 0)
             return
@@ -342,23 +342,27 @@ class Issues:
                 found = max(found, (last[0] + span, kind))
         return found
 
-    def _limited(self, row: sqlite3.Row, person: str, kind: str, until: int) -> None:
-        """Note who met a limit. The member and the coordinator hear of it once an hour or once a day, as long as the limit
-        itself runs, and the coordinator without the member's account. Room comes back piece by piece, so its end is no measure."""
-        now, news = fr.now_ms(), False
-        # A limit for all is one matter for the coordinator, one of a member is one for each member.
-        for whose in dict.fromkeys((person, person if kind.startswith("member") else "")):
-            last = self.db.execute("SELECT told FROM issue_limits WHERE person=? AND kind=?", (whose, kind)).fetchone()
-            news = last is None or now - last[0] >= (HOUR if kind.endswith("hour") else DAY)
-            if news:
-                with self.db:
-                    self.db.execute("INSERT OR REPLACE INTO issue_limits VALUES(?,?,?,?)", (whose, kind, now, row["id"]))
-        if news:
+    def _news(self, who: str, person: str, kind: str) -> bool:
+        """Whether the member or the coordinator has not heard of this limit within its hour or day. Room comes back piece by
+        piece, so the end of a limit is no measure."""
+        last = self.db.execute("SELECT told FROM issue_limits WHERE who=? AND person=? AND kind=?", (who, person, kind)).fetchone()
+        return last is None or fr.now_ms() - last[0] >= (HOUR if kind.endswith("hour") else DAY)
+
+    def _heard(self, who: str, person: str, kind: str) -> None:
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO issue_limits VALUES(?,?,?,?)", (who, person, kind, fr.now_ms()))
+
+    def _limited(self, person: str, kind: str, until: int) -> None:
+        """Tell the coordinator of a limit, without the member's account."""
+        whose = person if kind.startswith("member") else ""
+        if self._news("coordinator", whose, kind):
             limit = {"hour": f"{PER_HOUR} an hour", "day": f"{PER_DAY} a day", "member-hour": f"{MEMBER_HOUR} an hour for one member",
                      "member-day": f"{MEMBER_DAY} a day for one member"}[kind]
             at = datetime.datetime.fromtimestamp(until / 1000).strftime("%m-%d %H:%M")
             self.store.tell_coordinator(f"limit-{kind}", f"The limit of {limit} for issues and comments on GitHub is reached. Further ones wait "
                                                          f"and are written by themselves from {at} on.")
+            # Afterwards, so that a stop in between repeats the line and does not lose it.
+            self._heard("coordinator", whose, kind)
 
     def _set(self, row: sqlite3.Row, **values: Any) -> None:
         with self.db:
@@ -411,12 +415,13 @@ class Issues:
                 "number": row["number"], "url": f"https://github.com/{repo}/issues/{row['number']}"}
         if row["why"]:
             content["why"] = row["why"]
+        kind = ""
         if row["state"] == "late" and not row["tries"]:
-            # `first` marks the one answer in which the member reads of the limit.
             person = self.db.execute("SELECT person FROM issue_writers WHERE issue=?", (row["id"],)).fetchone()
             who = person[0] if person else ""
-            first = self.db.execute("SELECT 1 FROM issue_limits WHERE person=? AND issue=?", (who, row["id"])).fetchone()
-            content |= {"waits": True, "until": row["next"], "limit": self._room_at(row, who)[1], "first": bool(first)}
+            until, kind = self._room_at(row, who)
+            # `first` marks the one answer in which the member reads of the limit.
+            content |= {"waits": True, "until": until or fr.now_ms(), "limit": kind, "first": bool(kind) and self._news("member", who, kind)}
         path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(row['room_id'], safe='')}/send/{fr.ISSUE_STATE_TYPE}/{uuid.uuid4().hex}"
         try:
             status, _ = self.client.request("PUT", path, data=json.dumps(content).encode(), content_type="application/json", timeout=3.0)
@@ -429,3 +434,5 @@ class Issues:
             self._set(row, tell=fr.now_ms() + 60_000)
             return
         self._set(row, told=1)
+        if kind and content["first"]:
+            self._heard("member", who, kind)
