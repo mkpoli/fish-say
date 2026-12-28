@@ -58,8 +58,15 @@ class Commands(unittest.TestCase):
         self.assertIn("repos/a/ids/issues/12/comments", self.calls[1][0])
         self.assertEqual(json.loads(self.calls[1][1]), {"body": "text"})
 
-    def test_a_missing_or_locked_issue_and_a_pull_request_are_refused(self):
-        for answer in ((1, "gh: Not Found (HTTP 404)"), (0, '{"locked": true}'), (0, '{"pull_request": {}}'), (0, '{"state": "closed"}'),
+    def test_closed_issues_and_pull_requests_take_comments(self):
+        for answer in ('{"state": "closed", "html_url": "https://github.com/a/ids/issues/12"}',
+                       '{"state": "open", "pull_request": {}, "html_url": "https://github.com/a/ids/pull/12"}',
+                       '{"state": "closed", "pull_request": {}, "html_url": "https://github.com/a/ids/pull/12"}'):
+            with self.subTest(answer):
+                self.assertEqual(self.run_with((0, answer), (0, 'HTTP/2.0 201 Created\r\n\r\n{"id": 77}')).comment("a/ids#12", "text"), 77)
+
+    def test_a_missing_locked_or_moved_issue_is_refused(self):
+        for answer in ((1, "gh: Not Found (HTTP 404)"), (0, '{"locked": true}'), (0, '{"pull_request": {}, "html_url": "https://github.com/b/ids/pull/12"}'),
                        (0, '{"number": 3, "html_url": "https://github.com/a/other/issues/3"}')):
             with self.subTest(answer=answer), self.assertRaises(fi.Refused):
                 self.run_with(answer).comment("a/ids#12", "text")

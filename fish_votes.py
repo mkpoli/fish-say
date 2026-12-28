@@ -65,6 +65,12 @@ NEVER_REPOS = re.compile(r"/(?:fish-|.*bridge|.*relay|.*bot$|.*secrets?$|\.githu
 HOLD_LABEL_RE = re.compile(r"hold|rework|do.not.merge|blocked|wip|needs.(?:user|owner|spec)", re.IGNORECASE)
 
 
+def _own_words(found: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The comments and reviews of a pull request without those written for a member of the chat. These stand under the
+    author's account as well, and nothing a member says may count as a note of a review."""
+    return [item for item in [*found["comments"], *found["reviews"]] if fr.CHAT_MARK not in (item["body"] or "")]
+
+
 class VoteError(Exception):
     """Why a question cannot be asked or a merge cannot go ahead."""
 
@@ -436,7 +442,7 @@ class GitHub:
         author = (found["author"] or {}).get("login")
         return any((item["author"] or {}).get("login") == author and (note := REVIEW_NOTE_RE.search(line)) and new.startswith(note[1].lower())
                    and (same := SAME_LOOK_RE.search(line)) and old.startswith(same[1].lower())
-                   for item in [*found["comments"], *found["reviews"]] for line in (item["body"] or "").splitlines())
+                   for item in _own_words(found) for line in (item["body"] or "").splitlines())
 
     def _review_carries(self, repo: str, base: str, commits: list[str], head: str) -> bool:
         """Whether one of the reviewed commits makes the same change as the head, with only the base merged in since."""
@@ -508,7 +514,7 @@ class GitHub:
         if found.get("reviewDecision") == "CHANGES_REQUESTED":
             raise OwnersOnly("a review asks for changes")
         author = (found["author"] or {}).get("login")
-        commits = [match[1].lower() for item in [*found["comments"], *found["reviews"]] if (item["author"] or {}).get("login") == author
+        commits = [match[1].lower() for item in _own_words(found) if (item["author"] or {}).get("login") == author
                    for match in REVIEW_NOTE_RE.finditer(item["body"] or "")]
         commits += [(review.get("commit") or {}).get("oid") or "" for review in found["reviews"]
                     if (review["author"] or {}).get("login") not in (None, author) and review["state"] in ("APPROVED", "COMMENTED")]

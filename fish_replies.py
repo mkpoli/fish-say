@@ -47,6 +47,8 @@ HANDOVER_TYPE = "io.github.mkpoli.fish_say.handover"
 # Sent by the chat bot: an issue for a repository it cannot write to (fish_issues), and the answer.
 ISSUE_TYPE = "io.github.mkpoli.fish_say.issue"
 ISSUE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_state"
+# How the last line of a text begins that is written on GitHub for a member. It stands there under the owner's account.
+CHAT_MARK = "<!-- from-chat"
 # Sent by the chat bot: a page of ours to be read as a visitor sees it (fish_looks), and the answers.
 LOOK_TYPE = "io.github.mkpoli.fish_say.look"
 LOOK_STATE_TYPE = "io.github.mkpoli.fish_say.look_state"

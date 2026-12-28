@@ -13,6 +13,7 @@ from unittest import mock
 
 from test_replies import BOT, COORD, IDS, ROOM, SESSION, FakeClient, FakeHerdr, agent
 from test_replies import message as written
+import fish_issues
 import fish_replies as fr
 import fish_say
 import fish_votes as fv
@@ -1830,6 +1831,28 @@ class GitHubChecks(unittest.TestCase):
         self.view["comments"] = [{"author": {"login": "me"}, "body": f"Independent review: Gemini, commit {HEAD[:8]}, fixed"}]
         self.check()
 
+    def test_a_comment_for_a_member_is_no_review_note(self):
+        self.view["reviews"] = []
+        note = f"Independent review: Gemini, commit {HEAD[:8]}, fixed"
+        written = []
+        github = fish_issues.GitHub(lambda args, **more: (written.append(more["input"]), subprocess.CompletedProcess(args, 0, (
+            'HTTP/2.0 201 Created\r\n\r\n{"id": 5}' if "POST" in args else
+            '{"html_url": "https://github.com/a/ids/pull/7", "pull_request": {}}'), ""))[1])
+        with tempfile.TemporaryDirectory() as folder:
+            issues = fish_issues.Issues(fr.Store(Path(folder) / "s.db"), fish_issues.Settings(frozenset({"a/ids"})), None, bot_id="@b:x", github=github,
+                                        name=lambda *_: "somebody", say=lambda _: None)
+            with issues.db:
+                issues.db.execute("INSERT INTO issues(event_id,repo,room_id,title,body,mark,asked,state) VALUES('$m','a/ids#7','!r:x','Comment',?,'0',0,'new')", (note,))
+            issues.tick()
+            issues.finish()
+        body = json.loads(written[-1])["body"]
+        self.assertIn(note, body)
+        for place in ("comments", "reviews"):
+            self.view["comments"], self.view["reviews"] = [], []
+            self.view[place] = [{"author": {"login": "me"}, "body": body, "state": "COMMENTED", "commit": None}]
+            with self.subTest(place), self.assertRaisesRegex(fv.VoteError, "no independent review"):
+                self.check()
+
     def test_the_same_change_on_a_newer_base(self):
         old, new, first, second = "a" * 40, "b" * 40, "c" * 40, "d" * 40
         page = {"filename": "a.js", "status": "modified", "sha": "s"}
@@ -1888,6 +1911,7 @@ class GitHubChecks(unittest.TestCase):
         statement = f"Independent review: commit {new[:8]}, conflict solved, nothing visible changed since {old[:8]}"
         for who, body in (("other", statement), ("me", f"nothing visible changed since {old[:8]}"), ("me", f"Independent review: commit {new[:8]}, fine"),
                           ("me", statement.replace(old[:8], "c" * 8)), ("me", statement.replace(new[:8], "c" * 8)),
+                          ("me", statement + "\n\n<!-- from-chat 0 -->"),
                           ("me", f"Independent review: commit {new[:8]}\nnothing visible changed since {old[:8]}")):
             with self.subTest(body):
                 notes[:] = [(who, body)]
