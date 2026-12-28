@@ -882,7 +882,7 @@ class Listener:
         wanted = _plain(quoted).rstrip("….")
         if len(wanted) < QUOTE_MATCH:
             return None
-        found = [post for post in self.store.db.execute("SELECT * FROM posts ORDER BY ts DESC LIMIT 500")
+        found = [post for post in self.store.db.execute("SELECT * FROM posts WHERE room_id<>'' ORDER BY ts DESC LIMIT 500")
                  if _plain(post["body"]) and (_plain(post["body"]).startswith(wanted[:200]))]
         return next((post for post in found if post["room_id"] == room_id), found[0] if found else None)
 
