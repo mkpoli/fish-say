@@ -363,6 +363,31 @@ class Opening(Base):
                 self.ask(f"$m{n}")
         self.assertEqual([answer["state"] for answer in self.answers()], ["opened", "failed", "failed", "refused"])
 
+    def test_a_higher_limit_lets_the_waiting_go_after_a_restart(self):
+        with mock.patch.object(fi, "PER_DAY", 1):
+            self.ask("$m0")
+            self.ask("$m1")
+            self.assertEqual(len(self.github.made), 1)
+        self.work()
+        self.assertEqual(len(self.github.made), 1)
+        old = self.issues
+        self.issues = fi.Issues(self.store, old.settings, self.client, bot_id=BOT, github=self.github, name=old.name, pool=old.pool,
+                                say=lambda line: None)
+        self.work()
+        self.assertEqual(len(self.github.made), 2)
+
+    def test_the_coordinator_hears_once_a_day_that_room_runs_out(self):
+        told = lambda: [row for row in self.store.inbox(everything=True) if row["notice"]]
+        start = fr.now_ms()
+        with mock.patch.object(fi, "TELL_AT", 2):
+            for n, (hours, notices) in enumerate(((0, 0), (1, 1), (2, 1), (26, 1), (27, 2))):
+                with mock.patch.object(fr, "now_ms", lambda: start + hours * 3_600_000):
+                    self.ask(f"$m{n}", title="secret words")
+                    self.assertEqual(len(told()), notices)
+        self.assertEqual({row["coordinator"] for row in told()}, {1})
+        self.assertIn("2 of 100", told()[0]["notice"])
+        self.assertNotIn("secret", told()[0]["notice"])
+
     def test_an_answer_that_was_not_sent_is_sent_later(self):
         self.client.fail = True
         self.ask()

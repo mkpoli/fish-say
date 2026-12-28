@@ -361,6 +361,16 @@ class Store:
         with self.db:
             self.db.execute("INSERT INTO notices VALUES(?,?)", (receiver, now_ms()))
 
+    def tell_coordinator(self, subject: str, text: str) -> None:
+        """Leave a program's own words for the coordinator tab. Nothing a member wrote belongs in them."""
+        now, post = now_ms(), f"program-{subject}"
+        with self.db:
+            # A notice hangs on a post. This one stands for the program and is in no room.
+            self.db.execute("INSERT OR REPLACE INTO posts VALUES(?,'','',?,'','',?,'',?,1)", (post, now, subject, f"notices about {subject}"))
+            self.db.execute("INSERT INTO replies(event_id, post_id, room_id, room, ts, seen_ts, name, platform, body, fingerprint, how, "
+                            "answers, notice, coordinator) VALUES(?,?,'','',?,?,'','','','',?,'nobody',?,1)",
+                            (f"{post}-{now}", post, now, now, subject, text))
+
     def recover(self) -> None:
         """Answers a stopped listener was handing over may already be in the tab."""
         with self.db:
@@ -872,7 +882,7 @@ class Listener:
         wanted = _plain(quoted).rstrip("….")
         if len(wanted) < QUOTE_MATCH:
             return None
-        found = [post for post in self.store.db.execute("SELECT * FROM posts ORDER BY ts DESC LIMIT 500")
+        found = [post for post in self.store.db.execute("SELECT * FROM posts WHERE room_id<>'' ORDER BY ts DESC LIMIT 500")
                  if _plain(post["body"]) and (_plain(post["body"]).startswith(wanted[:200]))]
         return next((post for post in found if post["room_id"] == room_id), found[0] if found else None)
 
