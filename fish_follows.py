@@ -21,10 +21,15 @@ OPENINGS = {
 }
 # An addition of which less than this is new repeats the answer, unless it has a number or a link the answer lacks.
 NEW_PART = 0.3
+# News is what happened after the answer, so it does not come right behind it.
+NEWS_AFTER = 10 * 60_000
 
 _WORDS = "|".join(sorted({re.escape(word.strip("↳ ：:")) for pair in OPENINGS.values() for word in pair.values()}, key=len, reverse=True))
 _OPENING_RE = re.compile(rf"^\s*(?:↳\s*(?:{_WORDS})\s*[：:]?|(?:{_WORDS})\s*[：:])\s*", re.IGNORECASE)
 _SORRY_RE = re.compile(r"抱歉|對不起|对不起|不好意思|拍謝|すみません|申し訳|ごめん|죄송|미안|xin lỗi|\bsorry\b|\bapolog", re.IGNORECASE)
+_CHANGE_RE = re.compile(r"上線|上线|合併|合并|併入|并入|更正|修正|訂正|改好|修好|改成|改為|改为|發出|发出|寄出|送出|發佈|發布|发布|公開|公开|更新|反映|マージ|直しました|直りました|送りました|送信"
+                        r"|공개|반영|병합|수정|정정|고쳤|보냈|올렸|올라갔|đã (?:lên|sửa|gộp|gửi|đăng|cập nhật)"
+                        r"|\b(?:live|online|merged|corrected|fixed|sent|published|deployed|released|updated)\b", re.IGNORECASE)
 _LINK_RE = re.compile(r"https?://[^\s\"'“”‘’「」『』<>\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+")
 _NUMBER_RE = re.compile(r"(?:(?<!\w)[-+])?\d+(?:[.,]\d+)*")
 _QUOTED_RE = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|\"[^\"\n]*\"|《[^》]*》")
@@ -69,6 +74,11 @@ def _parts(text: str) -> tuple[set[str], set[str]]:
         words.update({run} if len(run) == 1 else {run[at:at + 2] for at in range(len(run) - 1)})
     words.update(re.findall(r"[^\W\d_]+", re.sub(f"[{_CJK}]", " ", plain)))
     return words, links | set(_NUMBER_RE.findall(plain))
+
+
+def is_news(body: str, since: int) -> bool:
+    """Whether a post tells of a change, `since` milliseconds after the answer it comes behind."""
+    return since >= NEWS_AFTER and bool(_CHANGE_RE.search(unicodedata.normalize("NFC", body)))
 
 
 def follow(body: str, kind: str, answers: Sequence[str], *, attached: bool = False) -> str:

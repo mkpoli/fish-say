@@ -17,8 +17,8 @@ import fish_say
 OWN = "@fish:example.org"
 
 
-def said(event_id: str, body: str, to: str = "$ask", sender: str = OWN, **more: object) -> dict:
-    return {"type": "m.room.message", "event_id": event_id, "sender": sender,
+def said(event_id: str, body: str, to: str = "$ask", sender: str = OWN, ago: int = 3600, **more: object) -> dict:
+    return {"type": "m.room.message", "event_id": event_id, "sender": sender, "origin_server_ts": fish_replies.now_ms() - ago * 1000,
             "content": {"body": body, "m.relates_to": {"m.in_reply_to": {"event_id": to}}, **more}}
 
 
@@ -78,6 +78,20 @@ class BotAnswerTests(unittest.TestCase):
         told, sent = self.send([said("$hers", "The page is live.")], "--reply-to", "$ask", "--news", "$hers", "The page is live")
         self.assertEqual(sent, [])
         self.assertIn("only repeats", told)
+
+    def test_news_is_a_change_some_time_after_the_answer(self) -> None:
+        for ago, body in ((3600, "第36頁也有這個字"), (3600, "One more source is on page 36"), (300, "已經上線了")):
+            told, sent = self.send([said("$hers", "記下了", ago=ago)], "--reply-to", "$ask", "--news", "$hers", body)
+            self.assertEqual(sent, [], body)
+            self.assertIn("--adds '$hers'", told)
+        for body in ("已經改好上線了", "PR 已合并", "公開しました", "반영했습니다", "Trang đã lên", "It is merged"):
+            self.assertEqual(len(self.send([said("$hers", "記下了")], "--reply-to", "$ask", "--news", "$hers", body)[1]), 1, body)
+
+    def test_the_old_option_names_the_new_ones(self) -> None:
+        told, sent = self.send([], "--reply-to", "$ask", "--bot-answer-seen", "$hers", "x")
+        self.assertEqual(sent, [])
+        for option in ("--adds '$hers'", "--corrects '$hers'", "--news '$hers'"):
+            self.assertIn(option, told)
 
     def test_a_repetition_is_refused(self) -> None:
         """Two posts of 27 December, six seconds apart."""

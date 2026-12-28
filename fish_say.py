@@ -953,11 +953,11 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
-def bot_answers(client: MatrixClient, rid: str, event_id: str, own: str) -> list[tuple[str, str]]:
-    """The replies of the chat bot itself to a message and its marked second posts, oldest first, as event ID and text. Posts of
-    the tabs carry a mark and do not count, nor does a line that only says a tab will answer. The post goes out when the room
+def bot_answers(client: MatrixClient, rid: str, event_id: str, own: str) -> list[tuple[str, str, int]]:
+    """The replies of the chat bot itself to a message and its marked second posts, oldest first, as event ID, text and
+    time. Posts of the tabs carry a mark and do not count, nor does a line that only says a tab will answer. The post goes out when the room
     cannot be read."""
-    found: list[tuple[str, str]] = []
+    found: list[tuple[str, str, int]] = []
     if not own:
         return found
     rq, eq = urllib.parse.quote(rid, safe=""), urllib.parse.quote(event_id, safe="")
@@ -976,8 +976,8 @@ def bot_answers(client: MatrixClient, rid: str, event_id: str, own: str) -> list
                 above = relates.get("m.in_reply_to") if isinstance(relates, dict) else None
                 if (event.get("type") == "m.room.message" and event.get("sender") == own and not any(content.get(mark) is True for mark in (fish_replies.RELAY_KEY, PLACEHOLDER_KEY))
                         and isinstance(above, dict) and "m.new_content" not in content
-                        and (above.get("event_id") == event_id or (fish_follows.KEY in content and above.get("event_id") in {answer for answer, _ in found}))):
-                    found.append((str(event.get("event_id") or ""), _said(content, own, own)))
+                        and (above.get("event_id") == event_id or (fish_follows.KEY in content and above.get("event_id") in {answer for answer, *_ in found}))):
+                    found.append((str(event.get("event_id") or ""), _said(content, own, own), int(event.get("origin_server_ts") or 0)))
             token = page.get("end")
     return found
 
@@ -1347,6 +1347,10 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         except fish_cards.CardError as error:
             sys.exit(f"not sent: {error}")
 
+    if (seen := getattr(args, "bot_answer_seen", None)) is not None:
+        event = seen or "EVENT"
+        sys.exit(f"not sent: --bot-answer-seen is now one of three. --adds '{event}': the post says more. --corrects '{event}': the answer was wrong. "
+                 f"--news '{event}': a change since, such as a page that went live")
     relates = None
     follows: dict[str, str] | None = None
     mention_user_ids: list[str] = []
@@ -1371,14 +1375,17 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         # Not lifted by --force: the member would get two answers. A post by another command has no such options.
         if hasattr(args, "news") and (answers := bot_answers(client, rid, reply_to, cfg.bot_user_id)):
             kind, read = next(((kind, value) for kind in ("adds", "corrects", "news") if (value := getattr(args, kind))), ("", ""))
-            newest, said = answers[-1]
+            newest, said, at = answers[-1]
             if read != newest:
                 sys.exit(f"not sent: the chat bot has answered this message by itself. It said: {said[:300]!r}. "
                          "Send only what is new; a line that you are on it would be a second answer. "
                          f"Then pass one of --adds '{newest}' (it says more), --corrects '{newest}' (the answer was wrong), "
                          f"--news '{newest}' (something that happened since, such as a page that went live)")
+            if kind == "news" and not fish_follows.is_news(body, fish_replies.now_ms() - at):
+                sys.exit("not sent: news is a change since the answer (live, merged, corrected, sent), ten minutes after it or later. "
+                         f"Pass --adds '{newest}' when the post says more, --corrects '{newest}' when the answer was wrong")
             try:
-                body = fish_follows.follow(body, kind, [text for _, text in answers], attached=bool(image_paths or documents))
+                body = fish_follows.follow(body, kind, [text for _, text, _ in answers], attached=bool(image_paths or documents))
             except ValueError as error:
                 sys.exit(f"not sent: {error}")
             if kind != "news":
@@ -1557,10 +1564,11 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
     p_send.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
     p_send.add_argument("--scheduled", action="store_true", help="The post comes by timer, such as a daily report; it gets no translation on QQ")
+    p_send.add_argument("--bot-answer-seen", nargs="?", const="", metavar="EVENT", help=argparse.SUPPRESS)
     p_follow = p_send.add_mutually_exclusive_group()
     p_follow.add_argument("--adds", metavar="EVENT", help="The chat bot answered this message, you have read that answer, and the post says more. It opens with a mark that says so")
     p_follow.add_argument("--corrects", metavar="EVENT", help="The same, where the answer was wrong")
-    p_follow.add_argument("--news", metavar="EVENT", help="The same, where the post tells what happened since, such as a page that went live. It has no mark")
+    p_follow.add_argument("--news", metavar="EVENT", help="The same, where the post tells of a change since (live, merged, corrected, sent), ten minutes after the answer or later. It has no mark")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
     p_send.add_argument("--topic", help="Also report messages in the room that contain this phrase, for three days")
