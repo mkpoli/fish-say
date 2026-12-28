@@ -191,6 +191,31 @@ class Allowing(Base):
         self.look()
         self.assertEqual(self.merged(), [(REPO, 464)])
 
+    def test_the_member_and_the_tab_hear_what_it_waits_for(self):
+        for number, (error, words) in enumerate((
+                (fv.VoteError("no independent review is recorded: add"), "審查記錄"), (fv.VoteError("a check has failed"), "沒通過的檢查"),
+                (fv.VoteError("no test has passed on the pull request"), "檢查跑完"), (fv.VoteError("the pull request has conflicts"), "合併衝突"),
+                (fv.VoteError("review comments are still unresolved"), "審查意見"), (fv.VoteError("the pull request is not open and ready"), "整理好"))):
+            with self.subTest(words):
+                self.pages.error[REPO, 464] = error
+                sent = self.said(message(f"$w{number}", "#464 可以"))
+                self.assertEqual(sum(words in part for part in sent), 1)
+                self.assertIn(str(error), self.notices()[-1])
+
+    def test_checks_that_still_run(self):
+        self.pages.error[REPO, 464] = fv.NotYet("GitHub is still checking the pull request")
+        self.said(message("$a", "#464 可以"))
+        count, start = len(self.notices()), len(self.client.sent)
+        self.look()
+        self.look()
+        sent = [str(entry) for entry in self.client.sent[start:]]
+        self.assertEqual((len(self.notices()) - count, len(sent)), (1, 1), "said once, after the first minute")
+        self.assertIn("還在等檢查跑完", sent[0])
+        self.pages.error[REPO, 464] = fv.VoteError("a check has failed")
+        self.look()
+        self.assertIn("a check has failed", self.notices()[-1])
+        self.assertEqual(len(self.client.sent), start + 1, "the member reads one line")
+
     def test_another_version_needs_another_yes(self):
         self.pages.at = self.now + 10 ** 9
         sent = self.said(message("$a", "#464 可以"))
@@ -470,6 +495,7 @@ class Allowing(Base):
         for text, language in (("可以", "zh-Hant"), ("合并", "zh-Hans"), ("はい", "ja"), ("좋아요", "ko"), ("được", "vi"), ("ok", "en"), ("👍", "zh-Hant")):
             with self.subTest(text):
                 self.assertEqual(fa.language_of(text), language)
+        self.assertEqual({frozenset(words) for words in fa._WAITS_FOR.values()}, {frozenset(code for _, code in fa._REASONS)})
         self.assertEqual({frozenset(words) for words in fa._SAY.values()}, {frozenset(fa._SAY["en"])})
 
 

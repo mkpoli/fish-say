@@ -44,7 +44,7 @@ _SAY: dict[str, dict[str, str]] = {
     "zh-Hant": {
         "merged": "收到，謝謝！已經合併：{}。上線以後會在這裡回報～ 🐳",
         "handed": "收到，謝謝！{} 會照那邊的順序合併，上線以後在這裡回報～ 🐳",
-        "waits": "收到，謝謝！{} 還沒準備好，準備好了就合併～ 🐳",
+        "waits": "收到，記下了！{0} 還在等{1}，好了就合併～ 🐳",
         "changed": "{} 在您說可以之後又改過了，所以先不合併。看過新的版本以後，請再說一次～ 🐳",
         "objection": "{} 之前有人反對，所以先不合併，會由負責的人決定～ 🐳",
         "owner": "{} 要由站長決定，已經轉達了～ 🐳",
@@ -56,7 +56,7 @@ _SAY: dict[str, dict[str, str]] = {
     "zh-Hans": {
         "merged": "收到，谢谢！已经合并：{}。上线以后会在这里回报～ 🐳",
         "handed": "收到，谢谢！{} 会照那边的顺序合并，上线以后在这里回报～ 🐳",
-        "waits": "收到，谢谢！{} 还没准备好，准备好了就合并～ 🐳",
+        "waits": "收到，记下了！{0} 还在等{1}，好了就合并～ 🐳",
         "changed": "{} 在您说可以之后又改过了，所以先不合并。看过新的版本以后，请再说一次～ 🐳",
         "objection": "{} 之前有人反对，所以先不合并，会由负责的人决定～ 🐳",
         "owner": "{} 要由站长决定，已经转达了～ 🐳",
@@ -68,7 +68,7 @@ _SAY: dict[str, dict[str, str]] = {
     "ja": {
         "merged": "ありがとう！{} をマージしたよ。公開したらここで知らせるね～ 🐳",
         "handed": "ありがとう！{} は順番にマージして、公開したらここで知らせるね～ 🐳",
-        "waits": "ありがとう！{} はまだ準備中だから、できたらマージするね～ 🐳",
+        "waits": "ありがとう、メモしたよ！{0} は{1}待ちで、済んだらマージするね～ 🐳",
         "changed": "{} はそのあとに変更があったから、まだマージしないね。新しい版を見て、もう一度教えて～ 🐳",
         "objection": "{} には前に反対があったから、担当の人が決めるね～ 🐳",
         "owner": "{} はサイトの主が決めることだから、伝えておいたよ～ 🐳",
@@ -80,7 +80,7 @@ _SAY: dict[str, dict[str, str]] = {
     "ko": {
         "merged": "고마워요! {} 병합했어요. 공개되면 여기에 알릴게요~ 🐳",
         "handed": "고마워요! {} 순서대로 병합하고, 공개되면 여기에 알릴게요~ 🐳",
-        "waits": "고마워요! {} 아직 준비 중이라, 준비되면 병합할게요~ 🐳",
+        "waits": "고마워요, 적어 뒀어요! {0} 지금 기다리는 것: {1}. 끝나면 병합할게요~ 🐳",
         "changed": "{} 그 뒤에 바뀌어서 아직 병합하지 않아요. 새 버전을 보고 다시 말해 주세요~ 🐳",
         "objection": "{} 전에 반대가 있어서, 담당하는 분이 정할 거예요~ 🐳",
         "owner": "{} 사이트 주인이 정할 일이라 전해 두었어요~ 🐳",
@@ -92,7 +92,7 @@ _SAY: dict[str, dict[str, str]] = {
     "vi": {
         "merged": "Cảm ơn bạn! Đã gộp {}. Khi lên trang mình sẽ báo ở đây~ 🐳",
         "handed": "Cảm ơn bạn! {} sẽ được gộp theo thứ tự, khi lên trang mình sẽ báo ở đây~ 🐳",
-        "waits": "Cảm ơn bạn! {} chưa sẵn sàng, xong là mình gộp ngay~ 🐳",
+        "waits": "Cảm ơn bạn, mình đã ghi lại! {0} còn chờ {1}, xong là mình gộp ngay~ 🐳",
         "changed": "{} đã thay đổi sau khi bạn đồng ý nên mình chưa gộp. Bạn xem bản mới rồi nói lại nhé~ 🐳",
         "objection": "{} trước đó có người phản đối, nên người phụ trách sẽ quyết định~ 🐳",
         "owner": "{} do chủ trang quyết định, mình đã chuyển lời~ 🐳",
@@ -104,7 +104,7 @@ _SAY: dict[str, dict[str, str]] = {
     "en": {
         "merged": "Thank you! Merged: {}. I will report here when it is live~ 🐳",
         "handed": "Thank you! {} will be merged in its turn, and I will report here when it is live~ 🐳",
-        "waits": "Thank you! {} is not ready yet and will be merged when it is~ 🐳",
+        "waits": "Thank you, noted! {0} is waiting for {1} and will be merged after that~ 🐳",
         "changed": "{} changed after you said yes, so it is not merged yet. Please look at the new version and say so again~ 🐳",
         "objection": "Somebody objected to {} before, so the people in charge will decide~ 🐳",
         "owner": "{} is for the owner of the site to decide; I have passed it on~ 🐳",
@@ -113,6 +113,18 @@ _SAY: dict[str, dict[str, str]] = {
         "again": "Sorry, I could not look that number up just now. Please say it again in a few minutes~ 🐳",
         "new": "Thank you! A yes from a new member counts after {} days~ 🐳",
     },
+}
+# What a yes waits for, as the room hears it. The first words of the reason tell which one it is.
+_REASONS = (("no independent review", "review"), ("review comments", "comments"), ("the pull request has conflicts", "conflict"),
+            ("a check has failed", "failed"), ("no test has passed", "checks"), ("GitHub is still checking", "checks"),
+            ("enough merges", "queue"), ("GitHub", "github"), ("", "other"))
+_WAITS_FOR = {
+    "zh-Hant": {"review": "審查記錄", "comments": "審查意見處理完", "conflict": "解決合併衝突", "failed": "修好沒通過的檢查", "checks": "檢查跑完", "other": "整理好", "github": "GitHub回應", "queue": "前面的先合併完"},
+    "zh-Hans": {"review": "审查记录", "comments": "审查意见处理完", "conflict": "解决合并冲突", "failed": "修好没通过的检查", "checks": "检查跑完", "other": "整理好", "github": "GitHub响应", "queue": "前面的先合并完"},
+    "ja": {"review": "レビューの記録", "comments": "レビュー指摘の対応", "conflict": "コンフリクトの解消", "failed": "失敗したチェックの修正", "checks": "チェックの完了", "other": "準備", "github": "GitHubの応答", "queue": "先のマージ"},
+    "ko": {"review": "리뷰 기록", "comments": "리뷰 의견 처리", "conflict": "충돌 해결", "failed": "실패한 검사 수정", "checks": "검사 완료", "other": "준비 작업", "github": "GitHub 응답", "queue": "앞선 병합"},
+    "vi": {"review": "ghi nhận đánh giá", "comments": "xử lý góp ý đánh giá", "conflict": "giải quyết xung đột", "failed": "sửa kiểm tra bị lỗi", "checks": "kiểm tra chạy xong", "other": "chuẩn bị xong", "github": "GitHub phản hồi", "queue": "các mục trước gộp xong"},
+    "en": {"review": "a review on record", "comments": "review comments to be settled", "conflict": "a merge conflict to be solved", "failed": "a failed check to be fixed", "checks": "its checks to finish", "other": "some preparation", "github": "GitHub to answer", "queue": "earlier merges"},
 }
 
 
@@ -130,6 +142,10 @@ def language_of(text: str) -> str:
     if re.search(r"[ăđơưạ-ỹ]", text, re.IGNORECASE):
         return "vi"
     return "en" if re.search(r"[a-z]{2}", text, re.IGNORECASE) else "zh-Hant"
+
+
+def _reason(why: str) -> str:
+    return next(code for start, code in _REASONS if why.startswith(start))
 
 
 class GitHub(fv.GitHub):
@@ -202,6 +218,7 @@ class Allowed:
     def __init__(self, votes: fv.Votes, github: GitHub, herdr: fr.Herdr) -> None:
         self.votes, self.db, self.settings, self.github, self.herdr = votes, votes.db, votes.settings, github, herdr
         self._next: dict[int, float] = {}
+        self._slow: set[int] = set()
 
     # -- hearing
 
@@ -421,6 +438,13 @@ class Allowed:
             except (fv.NotYet, KeyError, IndexError, TypeError, ValueError) as error:
                 self.votes.say(f"{row['repo']}#{row['number']} waits: {error}")
                 self._next[row["id"]] = time.monotonic() + SOON_SECONDS
+                if row["id"] not in self._slow:
+                    # Mostly over within a minute, and then nobody needs to hear of it.
+                    self._slow.add(row["id"])
+                elif not row["result"]:
+                    known = isinstance(error, fv.NotYet) and _reason(str(error)) != "other"
+                    why = str(error).split(":")[0] if known else "GitHub gave no usable answer"
+                    self._waits(row, why, "It is tried again every minute.")
         self._report()
 
     def _objected(self, repo: str, number: int) -> bool:
@@ -493,13 +517,13 @@ class Allowed:
         self._tell(row, "was allowed by a member and is merged now. Deploy it, check the live site and report with a screenshot as a reply to "
                         "the member. A live database write goes through d1-publish as always.")
 
-    def _waits(self, row: sqlite3.Row, why: str) -> None:
+    def _waits(self, row: sqlite3.Row, why: str, then: str = "Put it in order now; it is looked at every ten minutes.") -> None:
         """Not ready. The room hears it once, and the tab each new reason."""
         if why != row["result"]:
             with self.db:
                 self.db.execute("UPDATE allowed SET result=? WHERE id=?", (why, row["id"]))
-            self._tell(row, f"is allowed by a member but cannot be merged yet: {why}. Put it in order; it is then merged by itself while "
-                            "the change stays the same.")
+            self._tell(row, f"is allowed by a member but cannot be merged yet: {why}. {then} It is merged by itself when ready, "
+                            "while the change stays the same.")
             self._add(row, "waits")
 
     def _move(self, row: sqlite3.Row, state: str, result: str, say: str = "") -> None:
@@ -525,9 +549,14 @@ class Allowed:
                 continue
             words, joint = _SAY[rows[0]["lang"]], "、" if rows[0]["lang"] in ("zh-Hant", "zh-Hans", "ja") else ", "
             lines = [words["which"].format(row["result"], row["result"].split(" / ")[0]) for row in rows if row["say"] == "which"]
-            for say in dict.fromkeys(row["say"] for row in rows if row["say"] not in ("which", "again")):
+            for say in dict.fromkeys(row["say"] for row in rows if row["say"] not in ("which", "again", "waits")):
                 lines.append(words[say].format(joint.join(row["result"] if say == "closed" else f"{row['repo'].split('/')[1]}#{row['number']}"
                                                           for row in rows if row["say"] == say)))
+            waiting: dict[str, list[str]] = {}
+            for row in rows:
+                if row["say"] == "waits":
+                    waiting.setdefault(_WAITS_FOR[row["lang"]][_reason(row["result"])], []).append(f"{row['repo'].split('/')[1]}#{row['number']}")
+            lines += [words["waits"].format(joint.join(names), reason) for reason, names in waiting.items()]
             lines += [words["again"]] * any(row["say"] == "again" for row in rows)
             if self.votes._send(rows[0]["room_id"], "\n".join(lines), event_id, rows[0]["account"]):
                 with self.db:
