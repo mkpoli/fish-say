@@ -11,6 +11,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import datetime
+import hashlib
 import json
 import re
 import sqlite3
@@ -175,7 +176,9 @@ def writer_of(said: Mapping[str, Any]) -> str:
     content = said.get("content") if isinstance(said.get("content"), dict) else {}
     profile = content.get("com.beeper.per_message_profile")
     person = profile.get("id") if isinstance(profile, dict) else ""
-    return f"{said['sender']} {person[:200]}" if isinstance(person, str) and person else said["sender"]
+    if not isinstance(person, str) or not person:
+        return said["sender"]
+    return f"{said['sender']} {person if len(person) <= 200 else hashlib.sha256(person.encode(errors='replace')).hexdigest()}"
 
 
 def make_tables(db: sqlite3.Connection) -> None:

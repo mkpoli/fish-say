@@ -161,8 +161,22 @@ class Looking(Base):
             done = self.answers()[-1]
             self.assertEqual((done["state"], done["whole"]), ("done", False))
             self.assertTrue(text.startswith(done["text"]))
+            self.assertGreater(len(done["text"].encode()), 8_000)
+            self.assertTrue(all(len(href) == 290 for _, href in done["links"]))
             self.assertLess(len(json.dumps(done, ensure_ascii=False).encode()), 55_000)
         self.assertEqual(self.whys(), [])
+
+    def test_a_link_is_whole_or_left_out(self):
+        self.ask()
+        long = "https://han.mkpo.li/?q=" + "%E5%AD%97" * 50
+        self.programs[0].reads("字", links=[["甲", long], ["乙", long * 3], ["丙", "https://han.mkpo.li/"]])
+        self.rounds()
+        self.assertEqual(self.answers()[-1]["links"], [["甲", long], ["丙", "https://han.mkpo.li/"]])
+
+    def test_an_endless_address_is_refused_at_once(self):
+        begun = time.monotonic()
+        self.assertFalse(fish_look.readable("https://han.mkpo.li/%" + "25" * 60_000 + "61dmin"))
+        self.assertLess(time.monotonic() - begun, 0.5)
 
     def test_only_open_pages_of_ours_are_opened(self):
         wrong = ["http://han.mkpo.li/", "https://file.mkpo.li/x", "https://library.mkpo.li/", "https://matrix.glyphatlas.org/", "https://han.mkpo.li.example.org/", "https://example.org/",

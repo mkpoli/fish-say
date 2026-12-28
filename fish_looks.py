@@ -6,6 +6,7 @@ network and nothing else, and its text goes back in one room event. The text is 
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import json
 import struct
@@ -94,7 +95,7 @@ class Looks(fu.Work):
             seen = json.loads(fu.read_file(folder / "look.json", 4 * 1024 * 1024))
             answer = {"page": str(seen["url"])[:fish_look.MAX_URL], "status": int(seen["status"]), "title": str(seen["title"])[:300],
                       "whole": bool(seen["whole"]), "seconds": float(seen["seconds"]), "text": "", "links": []}
-            text, links = str(seen["text"]), [[str(name)[:80], str(href)[:300]] for name, href in seen["links"]][:80]
+            text, links = str(seen["text"]), [[str(name)[:80], str(href)] for name, href in seen["links"] if len(str(href)) <= fish_look.MAX_URL][:80]
         except (ValueError, KeyError, TypeError):
             raise fu.Failed("tool") from None
         if not fish_look.readable(answer["page"]):
@@ -111,6 +112,11 @@ class Looks(fu.Work):
             used += size(line)  # with its two quotation marks, which is what the end of a line takes
             if used > room:
                 answer["whole"] = False
+                left = room - used + size(line)
+                # The most characters of it that fit; more characters never take fewer bytes.
+                fits = bisect.bisect_right(range(1, len(line) + 1), left, key=lambda count: size(line[:count]))
+                if fits:
+                    kept.append(line[:fits])
                 break
             kept.append(line)
         answer.update(text="\n".join(kept), links=links, chars=len(text))

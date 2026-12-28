@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -18,7 +19,6 @@ import stat
 import subprocess
 import tempfile
 import urllib.parse
-import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -301,9 +301,11 @@ class Work:
         """In a thread of its own, since the other may be uploading and the chat server may take its time: what went wrong, or nothing."""
         state = row["state"] if row["state"] in ENDS else self.doing
         content = {"event_id": row["event_id"], self.key: row["id"], "state": state, **(json.loads(row["answer"]) if state in ENDS else {})}
-        path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(row['room_id'], safe='')}/send/{self.state_type}/{uuid.uuid4().hex}"
+        data = json.dumps(content, ensure_ascii=False).encode()
+        # The same news sent again after a lost answer has the same number, so that the chat server keeps one.
+        path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(row['room_id'], safe='')}/send/{self.state_type}/{hashlib.sha256(data).hexdigest()[:32]}"
         try:
-            status, _ = self.client.request("PUT", path, data=json.dumps(content, ensure_ascii=False).encode(), content_type="application/json", timeout=5.0)
+            status, _ = self.client.request("PUT", path, data=data, content_type="application/json", timeout=5.0)
         except Exception as error:
             return type(error).__name__
         return f"HTTP {status}" if status >= 400 else ""

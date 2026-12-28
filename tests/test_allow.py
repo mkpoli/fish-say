@@ -174,7 +174,7 @@ class Allowing(Base):
     def test_what_the_owner_keeps(self):
         self.pages.error[REPO, 464] = fv.OwnersOnly("a vote cannot approve changes to src/auth/x.ts")
         sent = self.said(message("$a", "#464 可以"))
-        self.assertTrue(any("由站長決定" in part for part in sent) and not any("src/auth" in part for part in sent))
+        self.assertTrue(any("由殿下決定" in part for part in sent) and not any("src/auth" in part for part in sent))
         self.pages.error.clear()
         self.look()
         self.assertEqual(self.merged(), [])

@@ -119,6 +119,10 @@ class PrivateWishTests(unittest.TestCase):
     def test_every_language_of_the_bot_and_no_one_else(self):
         for line in ("您的這個願望已經轉給管理網站的人了，之後會給您答覆 🐳", "このご希望はサイトを運営している人に伝えました。あとでお返事しますね 🐳",
                      "이 요청은 사이트를 운영하는 사람에게 전했어요. 나중에 답을 드릴게요 🐳", "Mong muốn này đã được chuyển tới người điều hành trang, sẽ có trả lời sau 🐳",
+                     "您的这个愿望已经转给殿下了，之后会给您答复 🐳", "您的這個願望已經轉給殿下了，之後會給您答覆 🐳",
+                     "このご希望は殿下に伝えました。あとでお返事しますね 🐳", "이 요청은 전하(殿下)께 전했어요. 나중에 답을 드릴게요 🐳",
+                     "Mong muốn này đã được chuyển tới 殿下 (Điện hạ), sẽ có trả lời sau 🐳",
+                     "Your wish has been passed on to 殿下, and an answer will follow 🐳",
                      "Your wish has been passed on to the person who runs the sites, and an answer will follow 🐳"):
             self.assertEqual(said(line), ["private-wish"], line)
         self.assertEqual(said(self.LINE, sender="@a:example.org"), [])

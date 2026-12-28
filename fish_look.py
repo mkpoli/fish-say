@@ -115,6 +115,8 @@ class Rejected(Failed):
 
 def readable(url: str) -> bool:
     """Whether this is an open page of a listed site."""
+    if len(url) > MAX_URL:
+        return False
     try:
         parts = urllib.parse.urlsplit(url)
         port = parts.port
@@ -124,7 +126,7 @@ def readable(url: str) -> bool:
     while (plain := urllib.parse.unquote(path)) != path:
         path = plain
     path = path.replace("#!", "#").replace("#", "/")
-    return (parts.scheme == SCHEME and parts.hostname in HOSTS and port in (None, PORT) and "@" not in parts.netloc and len(url) <= MAX_URL
+    return (parts.scheme == SCHEME and parts.hostname in HOSTS and port in (None, PORT) and "@" not in parts.netloc
             and not _ODD_RE.search(url) and not re.search(r"[\x00-\x1f\x7f\\]", path) and not _CLOSED_RE.search(path))
 
 
