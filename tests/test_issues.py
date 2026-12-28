@@ -202,6 +202,11 @@ class Opening(Base):
             self.soon()
             self.work()
         self.assertEqual(self.answers()[-1]["state"], "failed")
+        self.assertEqual(len([row for row in self.store.waiting() if row["coordinator"]]), 1)
+        self.github.fail = 0
+        self.soon()
+        self.work()
+        self.assertEqual((self.answers()[-1]["state"], self.github.made[-1][1]), ("opened", "Another wish"))
 
     def test_an_issue_whose_answer_was_lost_is_found_again(self):
         for at, fails in enumerate((0, fi.MAX_TRIES - 1)):
