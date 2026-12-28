@@ -77,6 +77,7 @@ class FakeGitHub:
         self.error = None
         self.merged_main = False
         self.now = "OPEN"
+        self.same = False
 
     def check(self, repo, number, settings):
         if self.error:
@@ -88,6 +89,11 @@ class FakeGitHub:
 
     def is_merge_of_base(self, *_):
         return self.merged_main
+
+    def same_change(self, *_):
+        if self.error:
+            raise self.error
+        return self.same
 
 
 def message(event_id, body, *, to=None, sender=MEMBER):
@@ -645,7 +651,11 @@ class Hearing(Base):
         self.votes.posted(fresh, "$again")
         self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "")
         self.assertEqual(self.votes.tally(self.votes.ask(fresh))[0], "open")
+        # The message also answered the version before, so an edit of it agrees to nothing. A new message does.
         self.hear(edit("$a", "可以，#7可以"))
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "")
+        self.assertTrue(self.notices())
+        self.hear(message("$b", "#7可以"))
         self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "yes")
 
     def test_a_refusal_edited_in_while_nobody_listened_is_found(self):
@@ -1093,6 +1103,330 @@ class Course(Base):
         self.assertEqual([self.settings.quiet(hour(h)) for h in (0, 7, 8, 23)], [True, True, False, False])
 
 
+class EarlierPostings(Base):
+    """Question 1 at `$q` was replaced by question 2 at `$new`."""
+
+    def again(self, same=True, event_id="$new"):
+        old = [row["id"] for row in self.votes.db.execute("SELECT id FROM asks WHERE state<>'withdrawn'")]
+        ask = self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=7, head="b" * 40, base="main", diff=event_id,
+                                 text="新的頁面，再問一次", lang="zh-Hant", session=SESSION, tab="部首", pane="w1:p1", asked=self.now)
+        self.votes.posted(ask, event_id, old if same else ())
+        self.github.pull = fv.Pull("b" * 40, "main", event_id, ("app.js",), True)
+        self.old, self.q = self.q, ask
+
+    def values(self, ask=None):
+        return [(vote["value"], vote["removed"]) for vote in self.votes.votes(ask or self.q)]
+
+    def test_a_yes_counts_from_the_answer(self):
+        self.again()
+        self.now += 5 * fv.HOUR
+        self.hear(message("$a", "可以", to="$q"))
+        self.assertEqual((self.values(), self.values(self.old)), ([("yes", 0)], []))
+        self.assertEqual(self.tick(29), "open")
+        self.assertEqual(self.tick(2), "approved")
+
+    def test_a_reaction_and_the_picture_count_too(self):
+        self.votes.also(self.q, "$picture")
+        self.again()
+        self.hear(reaction("$a", "👍"), reaction("$b", "👍", to="$picture", sender=SECOND))
+        self.assertEqual(self.values(), [("yes", 0)] * 2)
+
+    def test_a_no_and_a_condition_hold_the_new_question(self):
+        for answer, value in (("不要，有錯字", "no"), ("可以，但是標題要改", "change")):
+            with self.subTest(value):
+                self.setUp()
+                self.again()
+                self.hear(message("$y", "可以", to="$new", sender=SECOND))
+                self.assertEqual(self.tick(31), "approved")
+                self.hear(message("$a", answer, to="$q"))
+                self.assertEqual(self.values()[-1], (value, 0))
+                self.assertEqual(self.tick(1), "open")
+
+    def test_an_answer_can_be_changed_and_taken_back(self):
+        self.again()
+        self.hear(message("$a", "可以", to="$q"), edit("$a", "不要"))
+        self.assertEqual(self.values(), [("no", 0)])
+        self.hear(removal("$a"))
+        self.assertEqual(self.values(), [("no", 1)])
+
+    def test_unclear_words_are_asked_about(self):
+        self.again()
+        self.hear(message("$a", "看起來很有意思", to="$q"))
+        self.assertEqual([body["body"] for _, body in self.client.sent if "body" in body], [fv._CLARIFY["zh-Hant"]])
+        self.hear(message("$b", "可以", to="$sent1"))
+        self.assertEqual(self.verdict(), "yes")
+
+    def test_another_change_is_shown_and_not_counted(self):
+        self.again(same=False)
+        for number, (event, value) in enumerate(((message("$a", "可以", to="$q"), "yes"), (message("$b", "不要", to="$q"), "no"),
+                                                 (reaction("$c", "👎"), "no"), (message("$d", "我想想", to="$q"), "unclear")), 1):
+            self.hear(event, event)
+            rows = self.votes.db.execute("SELECT * FROM earlier_answers ORDER BY rowid").fetchall()
+            self.assertEqual((len(rows), rows[-1]["value"], rows[-1]["posting"], rows[-1]["counted"]), (number, value, self.old, 0))
+            told = [row for row in self.store.inbox(everything=True) if row["notice"]]
+            self.assertEqual((len(told), {row["coordinator"] for row in told}), (number, {1}))
+        self.assertEqual((self.values(), self.values(self.old)), ([], []))
+        self.assertEqual(self.tick(31), "open")
+        self.assertFalse(any("可以" in notice or "不要" in notice for notice in self.notices()))
+
+    def test_an_uncounted_answer_reworded_or_deleted(self):
+        self.again(same=False)
+        self.hear(message("$a", "可以", to="$q"), edit("$a", "不要", sender=SECOND))
+        self.assertEqual(len(self.notices()), 1)
+        self.hear(edit("$a", "不要"), edit("$a", "不要"))
+        row = self.votes.db.execute("SELECT value, text FROM earlier_answers").fetchone()
+        self.assertEqual((tuple(row), len(self.notices()), self.values()), (("no", "不要"), 2, []))
+        self.hear(removal("$a"))
+        self.assertIsNone(self.votes.db.execute("SELECT 1 FROM earlier_answers").fetchone())
+
+    def test_only_the_writer_takes_an_uncounted_objection_back(self):
+        self.again(same=False)
+        self.hear(message("$a", "不要", to="$q"), message("$b", "可以", to="$q", sender=SECOND), removal("$a", OWNER), removal("$b", OWNER))
+        self.assertEqual([row[0] for row in self.votes.db.execute("SELECT value FROM earlier_answers")], ["no"])
+        self.hear(removal("$a"))
+        self.assertEqual(self.votes.db.execute("SELECT count(*) FROM earlier_answers").fetchone()[0], 0)
+
+    def test_an_edit_or_removal_that_came_first(self):
+        self.again(same=False)
+        self.hear(edit("$a", "不要"), message("$a", "可以", to="$q"), removal("$b"), message("$b", "可以", to="$q"))
+        self.votes.replay()
+        self.assertEqual([tuple(row) for row in self.votes.db.execute("SELECT event_id, value FROM earlier_answers")], [("$a", "no")])
+
+    def test_the_number_does_not_carry_a_yes_to_another_change(self):
+        self.again(same=False)
+        self.hear(message("$a", "#7 可以", to="$q"))
+        self.assertEqual((self.values(), len(self.notices())), ([], 1))
+        self.assertEqual(self.votes.db.execute("SELECT value FROM earlier_answers").fetchone()[0], "yes")
+        self.hear(message("$b", "#7 不要", to="$q"))
+        self.assertEqual((self.values(), len(self.notices())), ([("no", 0)], 1))
+
+    def test_an_answer_heard_while_the_question_is_asked_again(self):
+        for body in ("不要", "#7 不要"):
+            with self.subTest(body):
+                self.setUp()
+                look, done = self.votes._human, []
+
+                def human(*args):
+                    if not done:
+                        done.append(1)
+                        self.again()
+                    return look(*args)
+                with mock.patch.object(self.votes, "_human", human):
+                    self.hear(message("$a", body, to="$q" if body == "不要" else None))
+                self.assertEqual((self.values(), self.values(self.old)), ([("no", 0)], []))
+
+    def test_an_answer_reworded_after_the_question_was_asked_again(self):
+        for same in (True, False):
+            for body in ("不要", "#7 不要"):
+                with self.subTest(body, same=same):
+                    self.setUp()
+                    self.hear(message("$a", "可以", to="$q"))
+                    self.again(same)
+                    self.hear(edit("$a", body))
+                    self.assertEqual(self.values(), [("no", 0)] if same or "#" in body else [])
+                    self.assertEqual(len(self.notices()), int(not same))
+        self.setUp()
+        self.hear(message("$a", "我想想", to="$q"))
+        self.again(same=False)
+        self.hear(edit("$a", "#7 可以"))
+        self.assertEqual((self.values(), len(self.notices())), ([], 1))
+
+    def test_a_late_reading_compares_too(self):
+        late = message("$a", "#7 可以", to="$q")
+        self.again(same=False)
+        late["origin_server_ts"] = self.now + 1000
+        self.now += 5000
+        self.client.earlier = [late]
+        for _ in range(2):
+            self.votes.catch_up(lambda *_: "Reader")
+            self.assertEqual((self.values(), len(self.notices())), ([], 1))
+
+    def test_an_edit_that_names_the_number_compares_too(self):
+        self.again(same=False)
+        with mock.patch.object(self.votes, "_read", lambda path: {"sender": MEMBER, "content": message("$a", "x", to="$q")["content"]}):
+            self.hear(edit("$a", "#7 可以"))
+        self.assertEqual((self.values(), len(self.notices())), ([], 1))
+
+    def test_an_edit_reaches_counted_and_uncounted_answers(self):
+        other = self.question("$other", 8, diff="8")
+        self.again(same=False)
+        self.hear(message("$a", "#7 #8 可以", to="$q"))
+        self.assertEqual((self.values(), self.values(other)), ([], [("yes", 0)]))
+        self.hear(edit("$a", "不要"))
+        self.assertEqual(self.values(other), [("no", 0)])
+        self.assertEqual(self.votes.db.execute("SELECT value FROM earlier_answers").fetchone()[0], "no")
+
+    def test_an_edit_that_names_another_number_is_for_that_one(self):
+        other = self.question("$other", 8, diff="8")
+        self.hear(message("$a", "不要", to="$q"))
+        self.again()
+        self.hear(edit("$a", "#8 可以"))
+        self.assertEqual((self.values(), self.values(other)), ([], [("yes", 0)]))
+
+    def test_an_objection_with_new_words_holds_the_new_question(self):
+        self.hear(message("$a", "不要，標題有錯", to="$q"))
+        self.again()
+        self.hear(edit("$a", "不要，頁尾也有錯"))
+        self.assertEqual(self.values(), [("no", 0)])
+
+    def test_a_third_posting_that_comes_while_an_answer_is_read(self):
+        self.again(same=False)
+        look, done = self.votes._human, []
+
+        def human(*args):
+            if len(done) == 0:
+                done.append(1)
+                self.again(event_id="$third")
+            return look(*args)
+        with mock.patch.object(self.votes, "_human", human):
+            self.hear(message("$a", "不要", to="$q"))
+        self.assertEqual((self.values(), self.notices()), ([("no", 0)], []))
+
+    def test_a_numbered_refusal_reworded_into_a_yes(self):
+        self.again(same=False)
+        self.hear(message("$a", "#7 不要", to="$q"))
+        self.assertEqual(self.verdict(), "no")
+        self.hear(edit("$a", "#7 可以"))
+        self.assertEqual((self.verdict(), self.values(), len(self.notices())), ("open", [("unclear", 0)], 1))
+
+    def test_the_posting_is_recorded_for_a_numbered_answer(self):
+        self.again()
+        self.hear(message("$a", "#7 可以", to="$q"))
+        self.assertEqual(self.values(), [("yes", 0)])
+        self.assertEqual(tuple(self.votes.db.execute("SELECT posting, counted FROM earlier_answers").fetchone()), (self.old, 1))
+
+    def test_an_uncounted_answer_reworded_after_a_third_posting(self):
+        self.again(same=False)
+        self.hear(message("$a", "可以", to="$q"))
+        self.again(event_id="$third")
+        self.hear(edit("$a", "還是可以"), edit("$a", "可以！"))
+        self.assertEqual(self.values(), [])
+        self.hear(edit("$a", "不要"))
+        self.assertEqual(self.values(), [("no", 0)])
+
+    def test_new_words_of_an_uncounted_objection_are_reported(self):
+        self.again(same=False)
+        self.hear(message("$a", "不要，標題有錯", to="$q"), edit("$a", "不要，這會刪掉資料"), edit("$a", "不要，這會刪掉資料"))
+        self.assertEqual(len(self.notices()), 2)
+
+    def test_edits_never_turn_an_earlier_answer_into_a_yes(self):
+        for first, steps in (("可以", ("#7 不要", "#7 可以")), ("可以", ("#7 可以",)), ("我想想", ("可以",)), ("不要", ("可以",))):
+            with self.subTest(first, steps=steps):
+                self.setUp()
+                self.hear(message("$a", first, to="$q"))
+                self.again(same=False)
+                self.hear(*(edit("$a", body) for body in steps))
+                self.assertNotEqual(self.verdict(), "yes")
+        self.setUp()
+        self.again(same=False)
+        self.hear(message("$a", "#7 不要", to="$q"))
+        second = self.q
+        self.again(event_id="$third")
+        self.votes.db.execute("DELETE FROM same_change WHERE old=? AND new=?", (self.votes.ask(1)["id"], self.q))
+        self.assertEqual(self.old, second)
+        self.hear(edit("$a", "可以"))
+        self.assertEqual(self.values(), [])
+
+    def test_the_first_posting_is_remembered_through_a_third(self):
+        self.again(same=False)
+        self.hear(message("$a", "#7 不要", to="$q"))
+        second = self.q
+        self.again(same=False, event_id="$third")
+        self.votes.db.execute("INSERT INTO same_change VALUES(?,?)", (second, self.q))
+        self.hear(edit("$a", "不要，頁尾有錯"))
+        self.assertEqual(self.verdict(), "no")
+        self.hear(edit("$a", "#7 可以"))
+        self.assertEqual(self.verdict(), "open")
+
+    def test_a_replaced_question_stays_replaced_after_a_slow_check(self):
+        self.hear(message("$y", "可以", to="$q"))
+        check, first = self.github.check, self.q
+
+        def slow(*args):
+            if self.q == first:
+                self.again()
+                raise fv.VoteError("the pull request changed")
+            return check(*args)
+        with mock.patch.object(self.github, "check", slow):
+            self.now += 31 * MINUTE
+            self.votes.tick()
+        self.assertEqual((self.votes.ask(first)["state"], self.notices()), ("replaced", []))
+        self.hear(reaction("$n", "👎"))
+        self.assertEqual(self.verdict(), "no")
+
+    def test_an_objection_to_the_same_change_can_be_reworded_into_a_yes(self):
+        self.again()
+        self.hear(message("$a", "不要", to="$q"), edit("$a", "可以"))
+        self.assertEqual(self.verdict(), "yes")
+
+    def test_a_deleted_answer_stays_deleted(self):
+        self.hear(message("$a", "不要", to="$q"))
+        self.again()
+        self.hear(removal("$a"), edit("$a", "可以"), edit("$a", "不要"))
+        self.assertEqual((self.values(), self.notices()), ([], []))
+
+    def test_a_third_posting_that_comes_while_an_edit_is_read(self):
+        self.again(same=False)
+        self.hear(message("$a", "可以", to="$q"))
+        look, done = self.votes._says, []
+
+        def says(*args):
+            if not done:
+                done.append(1)
+                self.again(event_id="$third")
+            return look(*args)
+        with mock.patch.object(self.votes, "_says", says):
+            self.hear(edit("$a", "不要"))
+        self.assertEqual(self.values(), [("no", 0)])
+
+    def test_an_old_answer_read_again_is_nothing_new(self):
+        event = message("$a", "可以", to="$q")
+        self.hear(event)
+        self.again(same=False)
+        self.hear(event)
+        self.assertEqual((self.values(), self.notices()), ([], []))
+
+    def test_bots_are_not_heard(self):
+        for same in (True, False):
+            with self.subTest(same=same):
+                self.setUp()
+                self.again(same)
+                self.hear(message("$a", "可以", to="$q", sender=IDS), reaction("$b", "👍", sender=BOT))
+                self.assertEqual((self.values(), self.notices()), ([], []))
+
+    def test_only_a_refusal_counts_in_the_thread(self):
+        self.again()
+        for event_id, body in (("$a", "可以"), ("$b", "不要")):
+            event = message(event_id, body)
+            event["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$q"}
+            self.hear(event)
+        self.assertEqual(self.values(), [("no", 0)])
+
+    def test_each_posting_is_compared_with_the_newest(self):
+        self.again()
+        self.again(same=False, event_id="$third")
+        self.hear(message("$a", "可以", to="$q"), message("$b", "可以", to="$new", sender=SECOND))
+        self.assertEqual((self.values(), len(self.notices())), ([], 2))
+        self.hear(message("$c", "可以", to="$third"))
+        self.assertEqual(self.values(), [("yes", 0)])
+
+    def test_a_question_that_is_over_takes_nothing(self):
+        for state in ("merged", "declined", "withdrawn", "blocked"):
+            for same in (True, False):
+                with self.subTest(state, same=same):
+                    self.setUp()
+                    self.again(same)
+                    self.votes.move(self.q, state)
+                    self.hear(message("$a", "可以", to="$q"))
+                    self.assertEqual((self.values(), self.notices()), ([], []))
+
+    def test_a_question_on_its_way_out_leaves_the_old_one_open(self):
+        self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=7, head="b" * 40, base="main", diff="x", text="y",
+                           lang="zh-Hant", session=SESSION, tab="部首", pane="w1:p1", asked=self.now)
+        self.hear(message("$a", "不要", to="$q"))
+        self.assertEqual(self.values(), [("no", 0)])
+
+
 class Commands(Base):
     def setUp(self):
         super().setUp()
@@ -1138,6 +1472,29 @@ class Commands(Base):
         self.assertIn("來滿30天的成員，一位說可以就夠了", self.posts[0])
         self.hear(reaction("$x", "👍", to="$new"), message("$y", "可以", to="$new-picture", sender=SECOND))
         self.assertEqual(len(self.votes.votes(2)), 2)
+
+    def test_asking_again_compares_the_change(self):
+        for same, shown in ((True, "yes, as an answer to question 1, which showed the same change"),
+                                   (False, "yes (not counted), as an answer to question 1, whose change is not known")):
+            with self.subTest(same=same):
+                self.setUp()
+                self.github.pull = dataclasses.replace(self.github.pull, head="b" * 40, diff="context moved")
+                self.github.same = same
+                self.ask(pr=f"{REPO}#7")
+                self.hear(message("$x", "可以", to="$q"))
+                self.assertEqual(len(self.votes.votes(2)), int(same))
+                out = self.run_as(SESSION, fv.cmd_asks, argparse.Namespace(ask=2, all=False), self.cfg)
+                self.assertIn(shown, out)
+                self.assertIn("│ 可以", out)
+
+    def test_a_change_that_cannot_be_compared_is_another_one(self):
+        self.github.error = fv.NotYet("down")
+        pull = dataclasses.replace(self.github.pull, head="c" * 40, diff="other")
+        self.assertEqual(self.votes.unchanged(REPO, 7, pull), [])
+        self.assertEqual(self.votes.unchanged(REPO, 7, self.github.pull), [self.q])
+        # The stored diff leaves places out, so it proves nothing alone.
+        self.assertEqual(self.votes.unchanged(REPO, 7, dataclasses.replace(self.github.pull, head="b" * 40)), [])
+        self.assertEqual(self.votes.unchanged(REPO, 7, dataclasses.replace(self.github.pull, base="dev")), [])
 
     def test_the_languages_of_a_question(self):
         self.single = False
@@ -1379,6 +1736,64 @@ class GitHubChecks(unittest.TestCase):
             self.check()
         self.view["comments"] = [{"author": {"login": "me"}, "body": f"Independent review: Gemini, commit {HEAD[:8]}, fixed"}]
         self.check()
+
+    def test_the_same_change_on_a_newer_base(self):
+        old, new, first, second = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+        page = {"filename": "a.js", "status": "modified", "sha": "s"}
+        files = {old: [{**page, "patch": "@@ -2,2 +2,2 @@\n one\n-a\n+b"}],
+                 new: [{**page, "patch": "@@ -5,2 +5,2 @@\n uno\n-a\n+b"}],
+                 second: [{**page, "patch": "@@ -1,2 +1,5 @@\n+x\n+y\n+z\n top\n-one\n+uno"}]}
+        parents = [{}, {}]
+
+        def run(command, **_):
+            path = command[-1]
+            answer = {"total_commits": 1, "commits": [{"sha": new, "parents": parents}], "status": "ahead", "behind_by": 0,
+                      "merge_base_commit": {"sha": first if path.endswith(old) else second}}
+            if not path.endswith(f"{old}...{new}"):
+                answer["files"] = files[path[-40:]]
+            return subprocess.CompletedProcess(command, 0, json.dumps(answer), "")
+
+        def same():
+            return fv.GitHub(run).same_change(REPO, "main", old, new)
+        self.assertTrue(same())
+        parents.pop()  # a commit of its own, even with the same lines
+        self.assertFalse(same())
+        parents.append({})
+        for patch in ("@@ -5,2 +5,2 @@\n uno\n-a\n+c", "@@ -40,2 +40,2 @@\n uno\n-a\n+b"):  # another line, another place
+            before, files[new] = files[new], [{**page, "patch": patch}]
+            with self.subTest(patch):
+                self.assertFalse(same())
+            files[new] = before
+        picture = {"filename": "a.png", "status": "modified"}
+        files[old].append({**picture, "sha": "1"})
+        self.assertFalse(same())
+        files[new].append({**picture, "sha": "1"})
+        self.assertTrue(same())
+        files[new][1]["sha"] = "2"
+        self.assertFalse(same())
+        files[new][1]["sha"] = "1"
+        files[second].append({**picture, "sha": "3"})  # main has another picture there now
+        self.assertFalse(same())
+        files[second].pop()
+        files[second][0].pop("patch")  # too large for GitHub to show
+        self.assertFalse(same())
+        files[second] = [{"filename": f"{n}", "status": "added", "sha": "1"} for n in range(300)]
+        with self.assertRaises(fv.NotYet):
+            same()
+
+    def test_places(self):
+        base = "@@ -3,0 +4,2 @@\n+x\n+y\n@@ -10,2 +12,0 @@\n-p\n-q"
+        for first, second, value in (("@@ -1,0 +2 @@\n+n", "@@ -1,0 +2 @@\n+n", True),
+                                     ("@@ -3,0 +4 @@\n+n", "@@ -3,0 +4 @@\n+n", True),  # still after line 3
+                                     ("@@ -3,0 +4 @@\n+n", "@@ -5,0 +6 @@\n+n", True),  # still before line 4
+                                     ("@@ -3,0 +4 @@\n+n", "@@ -4,0 +5 @@\n+n", False),
+                                     ("@@ -20 +20 @@\n-m\n+n", "@@ -20 +20 @@\n-m\n+n", True),
+                                     ("@@ -20 +20 @@\n-m\n+n", "@@ -22 +22 @@\n-m\n+n", False),
+                                     ("@@ -8 +8 @@\n-m\n+n", "@@ -10 +10 @@\n-m\n+n", True),
+                                     ("@@ -10 +10 @@\n-p\n+n", "@@ -12 +12 @@\n-p\n+n", False),
+                                     ("@@ -0,0 +1 @@\n+n", "@@ -0,0 +1 @@\n+n", True)):
+            with self.subTest(first=first, second=second):
+                self.assertEqual(fv.same_places(first, second, base), value)
 
     def test_a_moved_hunk_is_the_same_diff(self):
         before = self.check().diff
