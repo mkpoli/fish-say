@@ -1667,7 +1667,7 @@ class GitHubChecks(unittest.TestCase):
         self.view = {"state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE", "headRefOid": HEAD, "baseRefName": "main",
                      "labels": [], "title": "feat: page", "reviewDecision": "", "changedFiles": 1, "isCrossRepository": False,
                      "statusCheckRollup": [{"conclusion": "SUCCESS"}, {"conclusion": "NEUTRAL"}], "author": {"login": "me"},
-                     "reviews": [{"author": {"login": "reviewer"}, "state": "COMMENTED", "body": ""}], "comments": []}
+                     "reviews": [{"author": {"login": "reviewer"}, "state": "COMMENTED", "body": "", "commit": {"oid": HEAD}}], "comments": []}
         self.files = [{"filename": "app/page.js", "status": "modified", "patch": "@@ -1 +1 @@ x\n-a\n+b", "sha": "s"}]
         self.threads = [{"isResolved": True}]
         self.settings = fv.Settings(server="example.org", repos=frozenset({REPO, "mkpoli/fish-bot"}), blocked_paths=("docs/x*",),

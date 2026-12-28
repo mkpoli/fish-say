@@ -55,7 +55,7 @@ ALWAYS_BLOCKED = (
     "*ids-bot*", "*bridge*", "*codeowners*", "claude.md", "agents.md", "*/claude.md", "*/agents.md", ".claude/*", "*/.claude/*",
 )
 # The bots, the relay between the platforms and this program itself stay with the owner.
-NEVER_REPOS = re.compile(r"/(?:fish-|.*bridge|.*relay|.*[-_]bot$|.*secrets?$|\.github$)", re.IGNORECASE)
+NEVER_REPOS = re.compile(r"/(?:fish-|.*bridge|.*relay|.*bot$|.*secrets?$|\.github$)", re.IGNORECASE)
 HOLD_LABEL_RE = re.compile(r"hold|rework|do.not.merge|blocked|wip|needs.(?:user|owner|spec)", re.IGNORECASE)
 
 
@@ -460,6 +460,7 @@ class GitHub:
             raise OwnersOnly("a review asks for changes")
         author = (found["author"] or {}).get("login")
         by_others = any((review["author"] or {}).get("login") not in (None, author) and review["state"] in ("APPROVED", "COMMENTED")
+                        and (review.get("commit") or {}).get("oid") == head
                         for review in found["reviews"])
         commits = {match[1] for item in [*found["comments"], *found["reviews"]] if (item["author"] or {}).get("login") == author
                    for match in REVIEW_NOTE_RE.finditer(item["body"] or "")}
@@ -1112,6 +1113,7 @@ class Votes:
         last: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
         for _, room_id, event in sorted(reversed(events), key=lambda entry: entry[0]):
             with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
+                event = fr.spoken(event)
                 relates = event["content"].get("m.relates_to")
                 if isinstance(relates, dict) and relates.get("rel_type") == "m.replace":
                     event = self._as_edited(room_id, event, wait=True)
@@ -1559,6 +1561,15 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Any, client: Any, post: Callabl
 
 def cmd_merge_check(args: argparse.Namespace, cfg: Any, client: Any) -> None:
     votes = _open(cfg, client)
+    args.ask = str(args.ask)
+    if named := PR_RE.fullmatch(args.ask):
+        import fish_allow
+
+        fish_allow.check_handed(votes, named[1], int(named[2]))
+        return
+    if not args.ask.isdecimal():
+        sys.exit("name a question by its number, or a pull request as owner/repository#number")
+    args.ask = int(args.ask)
     ask = votes.ask(args.ask)
     try:
         if ask is None or ask["state"] != "approved":

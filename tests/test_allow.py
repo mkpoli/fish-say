@@ -1,8 +1,11 @@
 """A member allows a pull request nobody asked about."""
 
+import contextlib
+import io
 import json
 import subprocess
 import unittest
+from unittest import mock
 
 from test_replies import BOT, COORD, IDS, ROOM
 from test_votes import HEAD, MEMBER, REPO, SECOND, Base, edit, message, reaction, removal
@@ -17,7 +20,7 @@ class Pages(fa.GitHub):
     def __init__(self):
         super().__init__(lambda *_, **__: None)
         self.pulls = [(REPO, 464), (REPO, 471), (TOOL, 12), (OTHER, 12), (ORDERED, 5), (REPO, 7)]
-        self.merges, self.error, self.head, self.at, self.same = [], {}, HEAD, 0, False
+        self.merges, self.error, self.head_, self.at, self.same, self.down, self.now = [], {}, HEAD, 0, False, False, ""
 
     def ours(self, settings):
         return frozenset({REPO, TOOL, OTHER, ORDERED})
@@ -28,10 +31,15 @@ class Pages(fa.GitHub):
     def check(self, repo, number, settings):
         if (repo, number) in self.error:
             raise self.error[repo, number]
-        return fv.Pull(self.head, "main", "diff", ("a.js",), True)
+        return fv.Pull(self.head_, "main", "diff", ("a.js",), True)
 
     def state(self, repo, number):
         return "OPEN" if (repo, number) in self.open(None) else "MERGED"
+
+    def head(self, repo, number):
+        if self.down:
+            raise fv.NotYet("down")
+        return self.now or self.head_
 
     def written(self, repo, commit):
         return self.at
@@ -48,7 +56,8 @@ class Allowing(Base):
         super().make(**{"accounts": frozenset({"mkpoli"}), "active_days": 7, "by_hand": {ORDERED: "w9:p9"}, **changes})
         self.pages = Pages()
         self.allowed = self.listener.allowed = fa.Allowed(self.votes, self.pages, self.herdr)
-        self.allowed._public[ROOM] = True
+        self.rule = "public"
+        self.allowed._in_public = lambda room: self.rule == "public"
 
     def said(self, *events):
         start = len(self.client.sent)
@@ -58,7 +67,8 @@ class Allowing(Base):
 
     def look(self):
         self.allowed._next.clear()
-        self.allowed.tick()
+        self.allowed._heard_again = -1e9
+        self.allowed.tick(self.listener._name)
 
     def merged(self):
         return [entry[:2] for entry in self.pages.merges]
@@ -129,7 +139,7 @@ class Allowing(Base):
         self.assertEqual(self.merged(), [(REPO, 464)])
 
     def test_only_public_rooms(self):
-        self.allowed._public[ROOM] = False
+        self.rule = "invite"
         self.said(message("$a", "#464 可以"))
         self.assertEqual(self.merged(), [])
 
@@ -191,7 +201,7 @@ class Allowing(Base):
                 self.make()
                 self.pages.merge, merge = lambda *_: (_ for _ in ()).throw(fv.NotYet("busy")), self.pages.merge
                 self.said(message(f"$a{same}", "#464 可以"))
-                self.pages.merge, self.pages.head, self.pages.same = merge, "b" * 40, same
+                self.pages.merge, self.pages.head_, self.pages.same = merge, "b" * 40, same
                 self.look()
                 self.assertEqual(self.merged(), wanted)
 
@@ -214,7 +224,25 @@ class Allowing(Base):
         self.assertTrue(any("會照那邊的順序合併" in part for part in sent))
         row = self.store.waiting()[-1]
         self.assertEqual((row["session"], row["coordinator"]), (COORD, 0))
-        self.assertIn(HEAD, row["notice"])
+        self.assertIn(f"merge-check {ORDERED}#5", row["notice"])
+
+    def test_the_last_look_before_an_order_is_carried_out(self):
+        def check():
+            self.store.set(read_to=str(self.now + 1), voting="1")
+            with mock.patch.object(fa, "GitHub", lambda: self.pages), contextlib.redirect_stdout(io.StringIO()) as out:
+                fa.check_handed(self.votes, ORDERED, 5)
+            return out.getvalue()
+        with self.assertRaises(SystemExit):
+            check()
+        self.said(message("$a", "ordered#5 可以"))
+        self.assertIn(HEAD, check())
+        self.pages.head_ = "b" * 40
+        with self.assertRaises(SystemExit):
+            check()
+        self.pages.head_ = HEAD
+        self.hear(message("$n", "ordered#5 不要", sender=SECOND))
+        with self.assertRaises(SystemExit):
+            check()
 
     def test_under_a_post(self):
         self.post("$p", "#464 可以上線嗎？ https://github.com/mkpoli/site/pull/464")
@@ -256,6 +284,76 @@ class Allowing(Base):
         self.now += fv.HOUR + 1
         self.look()
         self.assertEqual(len(self.merged()), 12)
+
+    def test_a_commit_pushed_after_the_yes(self):
+        self.pages.now, self.pages.head_ = HEAD, "b" * 40  # an old commit, pushed while the checks ran
+        self.said(message("$a", "#464 可以"))
+        self.assertEqual(self.merged(), [])
+
+    def test_an_edited_forwarded_record(self):
+        for number, place in enumerate(("top", "new")):
+            event = edit(f"$x{number}", "#464 可以")
+            (event["content"] if place == "top" else event["content"]["m.new_content"])[fr.FORWARDED_KEY] = {"lines": []}
+            self.said(event)
+        self.assertEqual(self.merged(), [])
+
+    def test_what_is_said_while_voting_is_stopped(self):
+        self.pages.error[REPO, 464] = self.pages.error[REPO, 471] = fv.NotYet("checking")
+        self.said(message("$a", "#464 可以"), message("$b", "#471 可以"))
+        self.store.set(votes_stopped="1")
+        self.said(removal("$a"), message("$c", "#471 不要", sender=SECOND))
+        self.store.set(votes_stopped="0")
+        self.pages.error.clear()
+        self.look()
+        self.assertEqual(self.merged(), [])
+
+    def test_an_order_is_taken_back(self):
+        for number, event in enumerate((removal("$a0"), message("$n", "ordered#5 不要", sender=SECOND))):
+            with self.subTest(number):
+                self.said(message(f"$a{number}", "ordered#5 可以"), )
+                self.said(event)
+                self.assertIn("Do not merge it", self.notices()[-1])
+                self.assertIsNone(self.store.db.execute("SELECT 1 FROM allowed WHERE state='handed'").fetchone())
+
+    def test_unread_messages_stop_what_waits(self):
+        self.pages.error[REPO, 464] = fv.NotYet("checking")
+        self.said(message("$a", "#464 可以"))
+        self.listener._incomplete(ROOM)
+        self.pages.error.clear()
+        self.look()
+        self.assertEqual(self.merged(), [])
+        self.assertIn("could not be read", self.notices()[-1])
+
+    def test_an_objection_deleted_by_its_writer(self):
+        self.said(message("$a", "#464 不要", sender=SECOND), removal("$a", sender=SECOND), message("$b", "#464 可以"))
+        self.assertEqual(self.merged(), [(REPO, 464)])
+
+    def test_an_unreachable_server_loses_nothing(self):
+        self.pages.down = True
+        self.said(message("$a", "#464 可以"), message("$b", "#471 可以"), removal("$b"))
+        self.make()
+        self.look()
+        self.assertEqual(self.merged(), [(REPO, 464)])
+
+    def test_one_of_two_is_closed_or_unclear(self):
+        sent = self.said(message("$a", "#464 #999 #12 可以"))
+        self.assertEqual(self.merged(), [(REPO, 464)])
+        posts = [part for part in sent if "m.text" in part]
+        self.assertEqual(len(posts), 1, "one answer")
+        self.assertTrue(all(words in posts[0] for words in ("已經合併：site#464", "#999 現在沒有", "other#12 / tool#12")))
+
+    def test_an_answer_that_could_not_be_posted_comes_later(self):
+        send, self.votes._send = self.votes._send, lambda *_, **__: ""
+        self.said(message("$a", "#464 可以"))
+        self.votes._send = send
+        start = len(self.client.sent)
+        self.look()
+        self.look()
+        self.assertEqual(len(self.client.sent) - start, 1)
+
+    def test_a_quoted_refusal_holds_nothing(self):
+        self.said(message("$a", "「#464 不要」", sender=SECOND), message("$b", "#464 可以"))
+        self.assertEqual(self.merged(), [(REPO, 464)])
 
     def test_languages(self):
         for text, language in (("可以", "zh-Hant"), ("合并", "zh-Hans"), ("はい", "ja"), ("좋아요", "ko"), ("được", "vi"), ("ok", "en"), ("👍", "zh-Hant")):

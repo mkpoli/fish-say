@@ -1537,7 +1537,7 @@ def main(argv: list[str] | None = None) -> None:
     p_asks.set_defaults(func=fish_votes.cmd_asks)
 
     p_check = sub.add_parser("merge-check", help="Repeat every condition right before a merge approved by a vote")
-    p_check.add_argument("ask", type=int, metavar="QUESTION")
+    p_check.add_argument("ask", metavar="QUESTION", help="Its number, or owner/repository#number for one that a member allowed unasked")
     p_check.set_defaults(func=lambda args, cfg: fish_votes.cmd_merge_check(args, cfg, MatrixClient(cfg)))
 
     p_settle = sub.add_parser("settle", help="Coordinator tab: decide a question the vote could not settle")

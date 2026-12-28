@@ -173,6 +173,23 @@ _LEAVE = (r"(?:大?[肥笨傻]?[鱼魚鯨鲸]|大肥)(?:姐姐|妹妹|们|們)?[
 _LEFT_OUT_RE = re.compile(rf"[（(【\[]\s*{_LEAVE}[。！!～~]*\s*[）)】\]]|\A\s*{_LEAVE}[。！!～~]*\s*\Z", re.IGNORECASE)
 
 
+def spoken(event: dict[str, Any]) -> dict[str, Any]:
+    """A message without the chat record it forwards: that was said elsewhere, to others. What the member wrote in front stays."""
+    def own(content: Any) -> Any:
+        record = content.get(FORWARDED_KEY) if isinstance(content, dict) else None
+        if record is None:
+            return content
+        words = record.get("own") if isinstance(record, dict) else None
+        return {**content, "body": words if isinstance(words, str) else ""}
+    content = own(event.get("content"))
+    if isinstance(content, dict) and "m.new_content" in content:
+        fresh = own(content["m.new_content"])
+        if FORWARDED_KEY in content and isinstance(fresh, dict) and FORWARDED_KEY not in fresh:
+            fresh = {**fresh, "body": ""}
+        content = {**content, "m.new_content": fresh}
+    return {**event, "content": content}
+
+
 def left_out(text: str) -> str | None:
     """What a line says besides the note that the fish need not read it, or None without such a note."""
     rest, notes = _LEFT_OUT_RE.subn(" ", text)
@@ -674,6 +691,8 @@ class Listener:
     def _incomplete(self, room_id: str) -> None:
         if self.votes:
             self.votes.gap(room_id)
+        if self.allowed:
+            self.allowed.gap()
 
     def _gap(self, room_id: str, start: str) -> list[dict[str, Any]]:
         """Messages a long pause left out of the sync, oldest first. A passing failure is raised, so the
@@ -713,11 +732,7 @@ class Listener:
                 self.issues.hear(room_id, event)
             return
         rest = left_out(split_quote(str(content.get("body") or ""))[1]) if event.get("type") == "m.room.message" and "m.new_content" not in content else None
-        # What stands in a forwarded record was said elsewhere, to others.
-        said = event
-        if self.votes and (record := content.get(FORWARDED_KEY)) is not None:
-            own = record.get("own") if isinstance(record, dict) else None
-            said = {**event, "content": {**content, "body": own if isinstance(own, str) else ""}}
+        said = spoken(event)
         # Of a line that is to be left alone only a refusal is still taken, since a merge must not pass over it.
         counted = bool(self.votes) and (rest is None or self.votes.refuses(rest)) and self.votes.hear(room_id, said, self._name) == "vote"
         if self.allowed and rest is None and self.allowed.hear(room_id, said, self._name) == "vote":
@@ -1030,7 +1045,7 @@ class Listener:
                     if self.votes.caught_up or self.votes.catch_up(self._name):
                         self.votes.tick()
                         if self.allowed:
-                            self.allowed.tick()
+                            self.allowed.tick(self._name)
             except (ListenError, sqlite3.OperationalError) as error:
                 if once or getattr(error, "status", 0) in (401, 403):
                     raise
@@ -1065,7 +1080,7 @@ def notice_text(rows: list[sqlite3.Row], session: str) -> str:
     decided = [row["notice"] for row in rows if row["notice"]]
     rows = [row for row in rows if not row["notice"]]
     if decided:
-        more = " More: fish-say asks ." if len(decided) > 3 else ""
+        more = " More: fish-say inbox ." if len(decided) > 3 else ""
         head = "[fish-say] Automatic notice, written by a program and not by the user: " + " ".join(decided[:3]) + more
         return head + (" " + notice_text(rows, session) if rows else "")
     count = len(rows)
