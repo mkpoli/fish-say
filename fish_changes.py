@@ -12,6 +12,7 @@ import json
 import re
 import sqlite3
 import urllib.parse
+import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -29,7 +30,7 @@ _ISSUE_RE = re.compile(rf"({fi._REPO_RE.pattern})#([1-9][0-9]{{0,6}})")
 _FOOT = r"(?:---\n)?From the Matrix discussion in \[#[^\n]*\d{4}-\d\d-\d\d\.[^\n]*"
 _MARK = r"<!-- from-chat (?:[0-9a-f]+ )?-->"
 # What stands under a text of the bot. Older ones have no mark.
-_FOOT_RE = re.compile(rf"\n*(?:^|(?<=\n))((?:{_FOOT}(?:\n+{_MARK})?|{_MARK}))\s*\Z")
+_FOOT_RE = re.compile(rf"(?:^|(?<=\n))((?:{_FOOT}(?:\n+{_MARK})?|{_MARK}))\s*\Z")
 _REFUSES_RE = re.compile(r"HTTP 4(?:00|04|10|22)\b")
 
 
@@ -42,7 +43,8 @@ def foot(item: Mapping[str, Any]) -> str:
 
 
 def print_of(text: str) -> str:
-    return hashlib.sha256("\n".join(line.rstrip() for line in text.strip().splitlines()).encode(errors="replace")).hexdigest()
+    """Spaces count: at the end of a line they are a line break, at its start they make it code."""
+    return hashlib.sha256(text.replace("\r\n", "\n").rstrip().encode(errors="replace")).hexdigest()
 
 
 def _cleaned(text: str) -> str:
@@ -179,6 +181,7 @@ class Changes:
                 url TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '', tries INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0,
                 waits INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 1, tell INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS issue_texts(item TEXT NOT NULL, key TEXT NOT NULL, print TEXT NOT NULL, PRIMARY KEY(item, key));
+            CREATE TABLE IF NOT EXISTS issue_change_events(event_id TEXT PRIMARY KEY);
         """)
 
     @property
@@ -194,11 +197,16 @@ class Changes:
                 or not _CHANGE_RE.fullmatch(change_id)):
             return
         wanted = {key: value for key, value in content.items() if key not in ("event_id", "change_id", "place", "act")}
+        # After a gap the same event is read again. Only a new one asks for the answer once more.
+        request = str(event.get("event_id") or uuid.uuid4().hex)
+        if self.db.execute("SELECT 1 FROM issue_change_events WHERE event_id=?", (request,)).fetchone():
+            return
         known = self.db.execute("SELECT 1 FROM issue_changes WHERE change_id=?", (change_id,)).fetchone()
         why = "" if known else self._refusal(event_id, place, act, wanted)
         if not why and not known:
             wanted = {key: fr.clean_line(value, fi.MAX_TITLE) if key == "title" else _cleaned(value) if key == "body" else value for key, value in wanted.items()}
         with self.db:
+            self.db.execute("INSERT INTO issue_change_events VALUES(?)", (request,))
             # One that was asked for already only has its answer repeated.
             self.db.execute("INSERT INTO issue_changes(change_id,event_id,room_id,place,act,wanted,asked,state,why,told) VALUES(?,?,?,?,?,?,?,?,?,?) "
                             "ON CONFLICT(change_id) DO UPDATE SET times=times+1, told=CASE WHEN state='new' AND waits=0 THEN 1 ELSE 0 END, tell=0",
@@ -219,6 +227,8 @@ class Changes:
             return "labels are a list of names"
         if act == "edit" and not (set(wanted) & {"title", "body"} or any(labels)):
             return "it does not say what to change"
+        if {name.strip().casefold() for name in labels[0]} & {name.strip().casefold() for name in labels[1]}:
+            return "a label is added and removed at once"
         kept = [name for names in labels for name in names if any(fnmatch.fnmatchcase(name.casefold(), one) for one in KEPT_LABELS)]
         if kept:
             return f"the label {fr.clean_line(', '.join(kept), 80)} is not changed from the chat"
@@ -231,18 +241,29 @@ class Changes:
                 return f"the {'title' if key == 'title' else 'text'} is empty"
             if key in wanted and len(wanted[key]) > limit:
                 return "the text is too long"
-        # Also as it will be written: without its hidden comments, parts of a name can come together.
-        text = "\n".join((str(wanted.get("title", "")), str(wanted.get("body", "")), _cleaned(str(wanted.get("body", "")))))
-        if found := fr.private_text(text):
-            return f"the text holds {found}"
-        if self.issues.excluded and any(self.issues.excluded.search(read) for read in fr.readings(text)):
-            return "the text names a project that is kept apart"
+        if why := self._private(wanted):
+            return why
         if self.db.execute("SELECT count(*) FROM issue_changes WHERE event_id=? AND state<>'refused'", (event_id,)).fetchone()[0] >= fi.LOOP:
             if self.store.setting("change_loop") != event_id:
                 self.store.set(change_loop=event_id)
                 self.store.tell_coordinator("change-loop", f"The chat bot asked for more than {fi.LOOP} changes of issues for one message. The rest is stopped.")
             return f"more than {fi.LOOP} requests for one message"
         return ""
+
+    def _private(self, wanted: Mapping[str, Any]) -> str:
+        """What in the texts keeps them here. Also read as they will be written: cleaned, parts of a name can come together."""
+        title, body = str(wanted.get("title", "")), str(wanted.get("body", ""))
+        text = "\n".join((title, fr.clean_line(title, fi.MAX_TITLE), body, _cleaned(body)))
+        if found := fr.private_text(text):
+            return f"the text holds {found}"
+        if self.issues.excluded and any(self.issues.excluded.search(read) for read in fr.readings(text)):
+            return "the text names a project that is kept apart"
+        return ""
+
+    def finish(self) -> None:
+        """For a single pass: wait for the change under way and send its answer."""
+        while self.job and concurrent.futures.wait([self.job[1]], timeout=90).done:
+            self.tick()
 
     def tick(self) -> None:
         now = fr.now_ms()
@@ -255,8 +276,11 @@ class Changes:
             row = self.db.execute("SELECT * FROM issue_changes AS one WHERE state='new' AND next<=? AND NOT EXISTS("
                                   "SELECT 1 FROM issue_changes WHERE state='new' AND place=one.place COLLATE NOCASE AND (asked,id)<(one.asked,one.id)) ORDER BY asked, id LIMIT 1", (now,)).fetchone()
             if row:
-                if row["place"].partition("#")[0] not in self.issues.settings.repos:
-                    self._set(row, state="refused", why="this repository is not on the list", waits=0, told=0, tell=0)
+                # The settings may have changed while it waited.
+                why = ("this repository is not on the list" if row["place"].partition("#")[0] not in self.issues.settings.repos
+                       else self._private(json.loads(row["wanted"])))
+                if why:
+                    self._set(row, state="refused", why=why, waits=0, told=0, tell=0)
                 else:
                     ours = {found["key"]: found["print"] for found in self.db.execute("SELECT * FROM issue_texts WHERE item=?", (self._item(row),))}
                     self.written = {}
