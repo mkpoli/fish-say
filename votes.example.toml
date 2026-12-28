@@ -9,6 +9,9 @@ server = "example.org"
 
 # Repositories in which a vote may lead to a merge.
 repos = ["owner/site"]
+# Accounts on GitHub whose public repositories, forks excepted, count as well, and who must have written a pull request.
+# With an account named here, a member may also allow an open pull request unasked, and the listener merges it.
+accounts = []
 # Pull requests that wait, whatever the members say.
 held = []
 # Paths a vote cannot approve, besides the ones the program always blocks.
@@ -28,3 +31,7 @@ quiet_from = 0
 quiet_until = 8
 utc_offset_hours = 9
 remind_hours = 24
+
+# Repositories whose own tab merges in its order, by pane, session or tab label.
+[by_hand]
+# "owner/tool" = "w1:p2"
