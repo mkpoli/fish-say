@@ -50,6 +50,7 @@ import fish_issues
 import fish_looks
 import fish_models
 import fish_progress
+import fish_tell
 import fish_replies
 import fish_votes
 
@@ -147,6 +148,7 @@ class Config:
     looks: fish_looks.Settings | None = None
     jobs: bool = False
     job_owners: Mapping[str, str] = dataclasses.field(default_factory=dict)  # repository: tab
+    tell: fish_tell.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -235,6 +237,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         looks=fish_looks.Settings.load(raw.get("looks")),
         jobs=raw.get("jobs", {}).get("enabled") is True,
         job_owners={str(repo): str(tab) for repo, tab in ((raw.get("findings") or {}).get("owners") or {}).items()},
+        tell=fish_tell.Settings.load(raw.get("tell")),
     )
 
 

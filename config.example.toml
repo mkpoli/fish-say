@@ -103,3 +103,9 @@ browser = "/opt/chrome-headless-shell/chrome-headless-shell"
 [jobs]
 # One line for each job, for the chat bot (fish-say job). Uses the repositories of [issues] and the tabs of [findings.owners].
 enabled = false
+
+# Private messages of the chat bot to the owner, through a message hub that takes {source, ttl, items}.
+# [tell]
+# url = "https://hub.example.org/notify"
+# token_file = "~/.config/message-hub/token"
+# link_hosts = ["matrix.to", "github.com", "example.org"]
