@@ -126,6 +126,25 @@ fish-say votes stop          # stops the whole thing; `votes start` resumes
 
 Decisions are logged in `~/.local/state/fish-say/votes.jsonl`.
 
+## A private inbox
+
+`inbox-relay` follows one Matrix room in which a service account posts what people write to a site, such as contact forms and mail. Each new item goes to the owner through a message hub, once, and its number goes to a herdr tab.
+
+```sh
+inbox-relay run              # follow the room (see inbox-relay.service)
+inbox-relay list             # items that are not finished
+inbox-relay show 3           # read one from the room, quoted
+inbox-relay done 3 < text    # tell the owner what became of it, with a draft reply if one is needed
+inbox-relay say KEY "Title" < text
+```
+
+- **First start:** what is in the room counts as old and is not sent.
+- **Hub down:** tried again after 1, 5, 15 and 60 minutes, then every hour. The event ID is the key at the hub, so a repeated request makes no second message while the hub remembers the first. After an outage of days that began with a lost answer, an item can come twice; it is never dropped.
+- **Untrusted text:** the text of an item is never stored, logged or typed into a tab. Mail that the site held as likely spam arrives without a sound and is given to no agent.
+- **Left open:** an item goes to the coordinator when the tab is closed or takes nothing for ten minutes. Until an agent opens it with `show`, it is offered again, to the coordinator first, after ten minutes and then every half hour; opened and not closed with `done`, it is named every two hours.
+
+Settings: [inbox-relay.example.toml](inbox-relay.example.toml). Exit status 78 means that they are wrong.
+
 ## Testing
 
 ```sh
