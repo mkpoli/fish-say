@@ -77,6 +77,7 @@ class FakeGitHub:
         self.error = None
         self.merged_main = False
         self.now = "OPEN"
+        self.same = False
 
     def check(self, repo, number, settings):
         if self.error:
@@ -88,6 +89,11 @@ class FakeGitHub:
 
     def is_merge_of_base(self, *_):
         return self.merged_main
+
+    def same_change(self, *_):
+        if self.error:
+            raise self.error
+        return self.same
 
 
 def message(event_id, body, *, to=None, sender=MEMBER):
@@ -1093,6 +1099,123 @@ class Course(Base):
         self.assertEqual([self.settings.quiet(hour(h)) for h in (0, 7, 8, 23)], [True, True, False, False])
 
 
+class EarlierPostings(Base):
+    """Question 1 at `$q` was replaced by question 2 at `$new`."""
+
+    def again(self, same=True, event_id="$new"):
+        old = [row["id"] for row in self.votes.db.execute("SELECT id FROM asks WHERE state<>'withdrawn'")]
+        ask = self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=7, head="b" * 40, base="main", diff=event_id,
+                                 text="新的頁面，再問一次", lang="zh-Hant", session=SESSION, tab="部首", pane="w1:p1", asked=self.now)
+        self.votes.posted(ask, event_id, old if same else ())
+        self.github.pull = fv.Pull("b" * 40, "main", event_id, ("app.js",), True)
+        self.old, self.q = self.q, ask
+
+    def values(self, ask=None):
+        return [(vote["value"], vote["removed"]) for vote in self.votes.votes(ask or self.q)]
+
+    def test_a_yes_counts_from_the_answer(self):
+        self.again()
+        self.now += 5 * fv.HOUR
+        self.hear(message("$a", "可以", to="$q"))
+        self.assertEqual((self.values(), self.values(self.old)), ([("yes", 0)], []))
+        self.assertEqual(self.tick(29), "open")
+        self.assertEqual(self.tick(2), "approved")
+
+    def test_a_reaction_and_the_picture_count_too(self):
+        self.votes.also(self.q, "$picture")
+        self.again()
+        self.hear(reaction("$a", "👍"), reaction("$b", "👍", to="$picture", sender=SECOND))
+        self.assertEqual(self.values(), [("yes", 0)] * 2)
+
+    def test_a_no_and_a_condition_hold_the_new_question(self):
+        for answer, value in (("不要，有錯字", "no"), ("可以，但是標題要改", "change")):
+            with self.subTest(value):
+                self.setUp()
+                self.again()
+                self.hear(message("$y", "可以", to="$new", sender=SECOND))
+                self.assertEqual(self.tick(31), "approved")
+                self.hear(message("$a", answer, to="$q"))
+                self.assertEqual(self.values()[-1], (value, 0))
+                self.assertEqual(self.tick(1), "open")
+
+    def test_an_answer_can_be_changed_and_taken_back(self):
+        self.again()
+        self.hear(message("$a", "可以", to="$q"), edit("$a", "不要"))
+        self.assertEqual(self.values(), [("no", 0)])
+        self.hear(removal("$a"))
+        self.assertEqual(self.values(), [("no", 1)])
+
+    def test_unclear_words_are_asked_about(self):
+        self.again()
+        self.hear(message("$a", "看起來很有意思", to="$q"))
+        self.assertEqual([body["body"] for _, body in self.client.sent if "body" in body], [fv._CLARIFY["zh-Hant"]])
+        self.hear(message("$b", "可以", to="$sent1"))
+        self.assertEqual(self.verdict(), "yes")
+
+    def test_another_change_is_shown_and_not_counted(self):
+        self.again(same=False)
+        for number, (event, value) in enumerate(((message("$a", "可以", to="$q"), "yes"), (message("$b", "不要", to="$q"), "no"),
+                                                 (reaction("$c", "👎"), "no"), (message("$d", "我想想", to="$q"), "unclear")), 1):
+            self.hear(event, event)
+            rows = self.votes.db.execute("SELECT * FROM earlier_answers ORDER BY rowid").fetchall()
+            self.assertEqual((len(rows), rows[-1]["value"], rows[-1]["posting"], rows[-1]["counted"]), (number, value, self.old, 0))
+            told = [row for row in self.store.inbox(everything=True) if row["notice"]]
+            self.assertEqual((len(told), {row["coordinator"] for row in told}), (number, {1}))
+        self.assertEqual((self.values(), self.values(self.old)), ([], []))
+        self.assertEqual(self.tick(31), "open")
+        self.assertFalse(any("可以" in notice or "不要" in notice for notice in self.notices()))
+
+    def test_an_uncounted_answer_reworded_or_deleted(self):
+        self.again(same=False)
+        self.hear(message("$a", "可以", to="$q"), edit("$a", "不要", sender=SECOND))
+        self.assertEqual(len(self.notices()), 1)
+        self.hear(edit("$a", "不要"), edit("$a", "不要"))
+        row = self.votes.db.execute("SELECT value, text FROM earlier_answers").fetchone()
+        self.assertEqual((tuple(row), len(self.notices()), self.values()), (("no", "不要"), 2, []))
+        self.hear(removal("$a"))
+        self.assertIsNone(self.votes.db.execute("SELECT 1 FROM earlier_answers").fetchone())
+
+    def test_bots_are_not_heard(self):
+        for same in (True, False):
+            with self.subTest(same=same):
+                self.setUp()
+                self.again(same)
+                self.hear(message("$a", "可以", to="$q", sender=IDS), reaction("$b", "👍", sender=BOT))
+                self.assertEqual((self.values(), self.notices()), ([], []))
+
+    def test_only_a_refusal_counts_in_the_thread(self):
+        self.again()
+        for event_id, body in (("$a", "可以"), ("$b", "不要")):
+            event = message(event_id, body)
+            event["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$q"}
+            self.hear(event)
+        self.assertEqual(self.values(), [("no", 0)])
+
+    def test_each_posting_is_compared_with_the_newest(self):
+        self.again()
+        self.again(same=False, event_id="$third")
+        self.hear(message("$a", "可以", to="$q"), message("$b", "可以", to="$new", sender=SECOND))
+        self.assertEqual((self.values(), len(self.notices())), ([], 2))
+        self.hear(message("$c", "可以", to="$third"))
+        self.assertEqual(self.values(), [("yes", 0)])
+
+    def test_a_question_that_is_over_takes_nothing(self):
+        for state in ("merged", "declined", "withdrawn", "blocked"):
+            for same in (True, False):
+                with self.subTest(state, same=same):
+                    self.setUp()
+                    self.again(same)
+                    self.votes.move(self.q, state)
+                    self.hear(message("$a", "可以", to="$q"))
+                    self.assertEqual((self.values(), self.notices()), ([], []))
+
+    def test_a_question_on_its_way_out_leaves_the_old_one_open(self):
+        self.votes.reserve(room_id=ROOM, room="中文", repo=REPO, number=7, head="b" * 40, base="main", diff="x", text="y",
+                           lang="zh-Hant", session=SESSION, tab="部首", pane="w1:p1", asked=self.now)
+        self.hear(message("$a", "不要", to="$q"))
+        self.assertEqual(self.values(), [("no", 0)])
+
+
 class Commands(Base):
     def setUp(self):
         super().setUp()
@@ -1138,6 +1261,27 @@ class Commands(Base):
         self.assertIn("來滿30天的成員，一位說可以就夠了", self.posts[0])
         self.hear(reaction("$x", "👍", to="$new"), message("$y", "可以", to="$new-picture", sender=SECOND))
         self.assertEqual(len(self.votes.votes(2)), 2)
+
+    def test_asking_again_compares_the_change(self):
+        for same, error, shown in ((True, None, "yes, as an answer to question 1, which showed the same change"),
+                                   (False, None, "yes (not counted), as an answer to question 1, whose change is not known")):
+            with self.subTest(same=same):
+                self.setUp()
+                self.github.pull = dataclasses.replace(self.github.pull, head="b" * 40, diff="context moved")
+                self.github.same = same
+                self.ask(pr=f"{REPO}#7")
+                self.hear(message("$x", "可以", to="$q"))
+                self.assertEqual(len(self.votes.votes(2)), int(same))
+                out = self.run_as(SESSION, fv.cmd_asks, argparse.Namespace(ask=2, all=False), self.cfg)
+                self.assertIn(shown, out)
+                self.assertIn("│ 可以", out)
+
+    def test_a_change_that_cannot_be_compared_is_another_one(self):
+        self.github.error = fv.NotYet("down")
+        pull = dataclasses.replace(self.github.pull, diff="other")
+        self.assertEqual(self.votes.unchanged(REPO, 7, pull), [])
+        self.assertEqual(self.votes.unchanged(REPO, 7, self.github.pull), [self.q])
+        self.assertEqual(self.votes.unchanged(REPO, 7, dataclasses.replace(self.github.pull, base="dev")), [])
 
     def test_the_languages_of_a_question(self):
         self.single = False
@@ -1379,6 +1523,39 @@ class GitHubChecks(unittest.TestCase):
             self.check()
         self.view["comments"] = [{"author": {"login": "me"}, "body": f"Independent review: Gemini, commit {HEAD[:8]}, fixed"}]
         self.check()
+
+    def test_the_same_change_on_a_newer_base(self):
+        old, new = "a" * 40, "b" * 40
+        patches = {old: "@@ -1,2 +1,2 @@\n one\n-a\n+b", new: "@@ -5,2 +5,2 @@\n uno\n-a\n+b"}
+        parents, more = [{}, {}], {}
+
+        def run(command, **_):
+            path = command[-1]
+            commits = {"total_commits": 1, "commits": [{"sha": new, "parents": parents}]}
+            if path.endswith(f"{old}...{new}"):
+                answer = {"status": "ahead", "behind_by": 0, **commits}
+            else:
+                commit = path[-40:]
+                answer = {**commits, "files": [{"filename": "a.js", "status": "modified", "sha": commit, "patch": patches[commit]},
+                                               *more.get(commit, [])]}
+            return subprocess.CompletedProcess(command, 0, json.dumps(answer), "")
+
+        def same():
+            return fv.GitHub(run).same_change(REPO, "main", old, new)
+        self.assertTrue(same())
+        parents.pop()  # a commit of its own, even with the same lines
+        self.assertFalse(same())
+        parents.append({})
+        patches[new] = "@@ -1,2 +1,2 @@\n one\n-a\n+c"
+        self.assertFalse(same())
+        patches[new] = patches[old]
+        picture = {"filename": "a.png", "status": "modified"}
+        more.update({old: [{**picture, "sha": "1"}], new: [{**picture, "sha": "1"}]})
+        self.assertTrue(same())
+        more[new] = [{**picture, "sha": "2"}]
+        self.assertFalse(same())
+        more.update({commit: [{"filename": f"{n}", "status": "added", "sha": "1"} for n in range(299)] for commit in (old, new)})
+        self.assertFalse(same())
 
     def test_a_moved_hunk_is_the_same_diff(self):
         before = self.check().diff
