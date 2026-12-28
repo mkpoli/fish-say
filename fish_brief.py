@@ -26,7 +26,7 @@ import fish_replies as fr
 ASK_KEY, ANSWER_KEY = "io.github.mkpoli.fish_say.brief", "io.github.mkpoli.fish_say.brief_answer"
 WAIT = 20.0
 HOLDS = 30 * 60_000
-LATE = 120.0  # seconds in which an answer may still come after nobody waits for it
+LATE = 120.0  # seconds after a question in which its answer may still come; the bot answers none that is older than a minute
 MAX_LINES = 58  # and two more with the mark
 
 
@@ -60,9 +60,17 @@ def _path(own: str, key: str) -> str:
     return f"/_matrix/client/v3/user/{urllib.parse.quote(own, safe='')}/account_data/{key}"
 
 
-def _empty(client: Any, own: str, folder: Path, *, answered: bool) -> None:
-    """Take question and answer out of the account. The file says that something may still stand there or come."""
-    done = answered
+def _until(folder: Path) -> float:
+    """Until when an answer that nobody waits for may come."""
+    try:
+        return float((folder / "brief.open").read_text() or 0)
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _empty(client: Any, own: str, folder: Path) -> None:
+    """Take question and answer out of the account. The file stays while something may still stand there or come."""
+    done = time.time() > _until(folder)
     for key in (ASK_KEY, ANSWER_KEY):
         try:
             done = client.api("PUT", _path(own, key), {}, allow_error=True) is not None and done
@@ -81,7 +89,7 @@ def sweep(client: Any, own: str, folder: Path) -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        _empty(client, own, folder, answered=time.time() - (folder / "brief.open").stat().st_mtime > LATE)
+        _empty(client, own, folder)
 
 
 def ask(client: Any, own: str, room_id: str, event_id: str, *, folder: Path, wait: float | None = None,
@@ -89,8 +97,8 @@ def ask(client: Any, own: str, room_id: str, event_id: str, *, folder: Path, wai
     """The bot's answer. ValueError says why there is none."""
     number = uuid.uuid4().hex
     with _alone(folder):
-        (folder / "brief.open").touch(mode=0o600)
-        answered = False
+        before = _until(folder)  # of an earlier question, whose answer this one must not forget
+        (folder / "brief.open").write_text(str(time.time() + LATE))
         try:
             if client.api("PUT", _path(own, ASK_KEY), {"id": number, "room_id": room_id, "event_id": event_id, "at": fr.now_ms()}, allow_error=True) is None:
                 raise ValueError("the chat server did not take the question")
@@ -98,7 +106,7 @@ def ask(client: Any, own: str, room_id: str, event_id: str, *, folder: Path, wai
             while clock() < end:
                 answer = client.api("GET", _path(own, ANSWER_KEY), allow_error=True)
                 if isinstance(answer, dict) and answer.get("id") == number:
-                    answered = True
+                    (folder / "brief.open").write_text(str(before))
                     if answer.get("why"):
                         raise Refused(fr.clean_line(str(answer["why"]), 200))
                     return answer
@@ -107,7 +115,7 @@ def ask(client: Any, own: str, room_id: str, event_id: str, *, folder: Path, wai
         except (OSError, http.client.HTTPException) as error:
             raise ValueError(f"the chat server cannot be reached ({type(error).__name__})") from None
         finally:
-            _empty(client, own, folder, answered=answered)
+            _empty(client, own, folder)
 
 
 def _items(answer: Mapping[str, Any], key: str) -> list[Any]:
@@ -167,21 +175,24 @@ class Marks:
     def unanswered(self, room_id: str, person: str, error: ValueError) -> str:
         """Note that the bot did not answer. The first time gives no mark; the second does, so that no member waits for this check."""
         whom = self._whom(room_id, person)
-        again = any(mark.startswith("none") and kept[0] == whom for mark, kept in self._read().items())
         with _alone(self.folder), open(self.folder / "brief.log", "a", encoding="utf-8") as log:
             os.chmod(log.fileno(), 0o600)
+            again = any(mark.startswith("none") and kept[0] == whom for mark, kept in self._read().items())
+            mark = self._keep(whom, "" if again else "none")
             log.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {'answer allowed without a brief' if again else 'no brief'}: {'the chat bot refused' if isinstance(error, Refused) else error}\n")
-        mark = self.add(room_id, person, "" if again else "none")
         return mark if again else ""
 
-    def add(self, room_id: str, person: str, start: str = "") -> str:
-        mark = start + uuid.uuid4().hex[:8]
+    def add(self, room_id: str, person: str) -> str:
         with _alone(self.folder):
-            kept = {**self._read(), mark: [self._whom(room_id, person), fr.now_ms()]}
-            new = self.path.with_suffix(".new")
-            new.touch(mode=0o600)
-            new.write_text(json.dumps(kept), encoding="utf-8")
-            os.replace(new, self.path)
+            return self._keep(self._whom(room_id, person))
+
+    def _keep(self, whom: str, start: str = "") -> str:
+        """Within the lock."""
+        mark = start + uuid.uuid4().hex[:8]
+        new = self.path.with_suffix(".new")
+        new.touch(mode=0o600)
+        new.write_text(json.dumps({**self._read(), mark: [whom, fr.now_ms()]}), encoding="utf-8")
+        os.replace(new, self.path)
         return mark
 
     def holds(self, mark: str, room_id: str, person: str) -> bool:

@@ -4,7 +4,6 @@ import concurrent.futures
 import contextlib
 import io
 import json
-import os
 import sys
 import tempfile
 import unittest
@@ -73,7 +72,7 @@ class AskTests(unittest.TestCase):
         with mock.patch.object(fb, "_empty"):  # stopped before it could empty the account
             self.ask(client)
         self.assertEqual(client.data[fb.ANSWER_KEY]["rules"], ["a"])
-        os.utime(self.folder / "brief.open", (1, 1))
+        (self.folder / "brief.open").write_text("1")
         with fb._alone(self.folder):
             fb.sweep(client, OWN, self.folder)  # another tab is asking
         self.assertTrue(client.data[fb.ANSWER_KEY])
@@ -92,9 +91,24 @@ class AskTests(unittest.TestCase):
         fb.sweep(client, OWN, self.folder)
         self.assertEqual(client.data[fb.ANSWER_KEY], {})
         self.assertTrue((self.folder / "brief.open").exists())
-        os.utime(self.folder / "brief.open", (1, 1))
+        (self.folder / "brief.open").write_text("1")
         fb.sweep(client, OWN, self.folder)
         self.assertFalse((self.folder / "brief.open").exists())
+
+    def test_a_later_question_does_not_forget_the_late_answer(self):
+        client = Client()
+        with self.assertRaises(ValueError):
+            self.ask(client)
+        client.answer = {"rules": ["b"]}
+        self.assertEqual(self.ask(client)["rules"], ["b"])
+        client.data[fb.ANSWER_KEY] = {"id": "late", "rules": ["a"]}
+        fb.sweep(client, OWN, self.folder)
+        self.assertEqual(client.data[fb.ANSWER_KEY], {})
+
+    def test_of_many_failures_at_once_only_the_first_gives_no_mark(self):
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            marks = list(pool.map(lambda _: fb.Marks(self.folder).unanswered(ROOM, "@a:example.org", ValueError("silent")), range(16)))
+        self.assertEqual(sum(not mark for mark in marks), 1)
 
     def test_several_tabs_each_get_their_own_answer(self):
         class Bot(Client):
