@@ -486,11 +486,11 @@ class Allowed:
             self._waits(row, str(error))
             return
         if row["base"]:
-            same = pull.head == row["head"] or (pull.base == row["base"] and self.github.same_change(repo, pull.base, row["head"], pull.head))
+            same = pull.head == row["head"] or (pull.base == row["base"] and self.github.carries(repo, number, pull.base, row["head"], pull.head))
         else:
             # The commit that stood there when the yes was heard, unless it came between the yes and the hearing.
             same = max(self.github.written(repo, row["head"]), self.github.replaced(repo, number)) <= row["ts"] + SAME_MOMENT_MS and (
-                pull.head == row["head"] or self.github.same_change(repo, pull.base, row["head"], pull.head))
+                pull.head == row["head"] or self.github.carries(repo, number, pull.base, row["head"], pull.head))
             with self.db:
                 self.db.execute("UPDATE allowed SET base=? WHERE id=?", (pull.base if same else "", row["id"]))
         if not same:
@@ -623,7 +623,7 @@ def check_handed(votes: fv.Votes, repo: str, number: int) -> None:
         if allowed._objected(repo, number):
             raise fv.VoteError("somebody objected")
         pull = allowed.github.check(repo, number, votes.settings)
-        if pull.head != row["head"] and not allowed.github.same_change(repo, pull.base, row["head"], pull.head):
+        if pull.head != row["head"] and not allowed.github.carries(repo, number, pull.base, row["head"], pull.head):
             raise fv.VoteError("the pull request changed after the member's yes; ask again")
     except (fv.VoteError, fv.NotYet) as error:
         fv.sys.exit(f"DO NOT MERGE: {error}")

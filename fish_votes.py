@@ -43,6 +43,8 @@ REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 PR_RE = re.compile(r"(?:https://github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/pull/|#)(\d+)/?")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REVIEW_NOTE_RE = re.compile(r"^\W*independent review\b[^\n]*?\b([0-9a-f]{7,40})\b", re.IGNORECASE | re.MULTILINE)
+# In the same note: a solved conflict changed the pull request, but nothing a member would see.
+SAME_LOOK_RE = re.compile(r"\bnothing visible changed since\W+([0-9a-f]{7,40})\b", re.IGNORECASE)
 # What must not appear in a public question.
 PRIVATE_RE = re.compile(
     r"/home/|/Users/|(?<![\w/])~/|\blocalhost\b|\b(?:127|10)(?:\.\d{1,3}){3}\b|\b192\.168\.|\b172\.(?:1[6-9]|2\d|3[01])\.|\b0\.0\.0\.0\b|\[::1\]|\.ts\.net\b|\$\s?\d|\bUSD\b"
@@ -405,6 +407,30 @@ class GitHub:
                 return False
         return True
 
+    def carries(self, repo: str, number: int, base: str, old: str, new: str) -> bool:
+        """Whether a yes to one commit still holds for a later one: only the base was merged in, and the change is the same,
+        or its own side wrote in the review note of the later one that nothing visible changed."""
+        if self.same_change(repo, base, old, new):
+            return True
+        if not self.is_merge_of_base(repo, old, new, base):
+            return False
+        found = self._json("pr", "view", str(number), "-R", repo, "--json", "author,comments,reviews")
+        author = (found["author"] or {}).get("login")
+        return any((item["author"] or {}).get("login") == author and (note := REVIEW_NOTE_RE.search(line)) and new.startswith(note[1].lower())
+                   and (same := SAME_LOOK_RE.search(line)) and old.startswith(same[1].lower())
+                   for item in [*found["comments"], *found["reviews"]] for line in (item["body"] or "").splitlines())
+
+    def _review_carries(self, repo: str, base: str, commits: list[str], head: str) -> bool:
+        """Whether one of the reviewed commits makes the same change as the head, with only the base merged in since."""
+        for commit in commits[:-6:-1]:
+            try:
+                if self.same_change(repo, base, commit, head):
+                    return True
+            except NotYet as error:
+                if not re.search(r"too many files|HTTP 404|Not Found|No commit found", str(error)):
+                    raise
+        return False
+
     def check(self, repo: str, number: int, settings: Settings) -> Pull:
         """The pull request when it may be merged by a vote. VoteError says why not."""
         listed, owner = repo in settings.repos or repo in settings.by_hand, repo.split("/")[0]
@@ -459,12 +485,12 @@ class GitHub:
         if found.get("reviewDecision") == "CHANGES_REQUESTED":
             raise OwnersOnly("a review asks for changes")
         author = (found["author"] or {}).get("login")
-        by_others = any((review["author"] or {}).get("login") not in (None, author) and review["state"] in ("APPROVED", "COMMENTED")
-                        and (review.get("commit") or {}).get("oid") == head
-                        for review in found["reviews"])
-        commits = {match[1] for item in [*found["comments"], *found["reviews"]] if (item["author"] or {}).get("login") == author
-                   for match in REVIEW_NOTE_RE.finditer(item["body"] or "")}
-        if not by_others and not any(head.startswith(commit) for commit in commits):
+        commits = [match[1].lower() for item in [*found["comments"], *found["reviews"]] if (item["author"] or {}).get("login") == author
+                   for match in REVIEW_NOTE_RE.finditer(item["body"] or "")]
+        commits += [(review.get("commit") or {}).get("oid") or "" for review in found["reviews"]
+                    if (review["author"] or {}).get("login") not in (None, author) and review["state"] in ("APPROVED", "COMMENTED")]
+        commits = [commit for commit in dict.fromkeys(commits) if commit]
+        if not any(head.startswith(commit) for commit in commits) and not self._review_carries(repo, found["baseRefName"], commits, head):
             raise VoteError("no independent review is recorded: add a pull request comment such as "
                             f"'Independent review: Gemini, commit {head[:8]}, findings fixed'")
         owner, name = repo.split("/")
@@ -1386,8 +1412,8 @@ class Votes:
         return "open", f"{len(counted)} of {self.settings.yes_needed} yes needed", first
 
     def same_version(self, ask: sqlite3.Row, pull: Pull) -> bool:
-        return pull.head == ask["head"] or (pull.diff == ask["diff"] and pull.base == ask["base"]
-                                            and self.github.is_merge_of_base(ask["repo"], ask["head"], pull.head, ask["base"]))
+        return pull.head == ask["head"] or (pull.base == ask["base"] and self.github.carries(
+            ask["repo"], ask["number"], ask["base"], ask["head"], pull.head))
 
     def ready(self, ask: sqlite3.Row) -> Pull:
         """The pull request when this question allows its merge now."""
