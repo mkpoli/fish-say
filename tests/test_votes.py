@@ -651,7 +651,11 @@ class Hearing(Base):
         self.votes.posted(fresh, "$again")
         self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "")
         self.assertEqual(self.votes.tally(self.votes.ask(fresh))[0], "open")
+        # The message also answered the version before, so an edit of it agrees to nothing. A new message does.
         self.hear(edit("$a", "可以，#7可以"))
+        self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "")
+        self.assertTrue(self.notices())
+        self.hear(message("$b", "#7可以"))
         self.assertEqual(self.votes.standing(fresh)[MEMBER][0], "yes")
 
     def test_a_refusal_edited_in_while_nobody_listened_is_found(self):
@@ -1304,6 +1308,49 @@ class EarlierPostings(Base):
         self.again(same=False)
         self.hear(message("$a", "不要，標題有錯", to="$q"), edit("$a", "不要，這會刪掉資料"), edit("$a", "不要，這會刪掉資料"))
         self.assertEqual(len(self.notices()), 2)
+
+    def test_edits_never_turn_an_earlier_answer_into_a_yes(self):
+        for first, steps in (("可以", ("#7 不要", "#7 可以")), ("可以", ("#7 可以",)), ("我想想", ("可以",)), ("不要", ("可以",))):
+            with self.subTest(first, steps=steps):
+                self.setUp()
+                self.hear(message("$a", first, to="$q"))
+                self.again(same=False)
+                self.hear(*(edit("$a", body) for body in steps))
+                self.assertNotEqual(self.verdict(), "yes")
+        self.setUp()
+        self.again(same=False)
+        self.hear(message("$a", "#7 不要", to="$q"))
+        second = self.q
+        self.again(event_id="$third")
+        self.votes.db.execute("DELETE FROM same_change WHERE old=? AND new=?", (self.votes.ask(1)["id"], self.q))
+        self.assertEqual(self.old, second)
+        self.hear(edit("$a", "可以"))
+        self.assertEqual(self.values(), [])
+
+    def test_an_objection_to_the_same_change_can_be_reworded_into_a_yes(self):
+        self.again()
+        self.hear(message("$a", "不要", to="$q"), edit("$a", "可以"))
+        self.assertEqual(self.verdict(), "yes")
+
+    def test_a_deleted_answer_stays_deleted(self):
+        self.hear(message("$a", "不要", to="$q"))
+        self.again()
+        self.hear(removal("$a"), edit("$a", "可以"), edit("$a", "不要"))
+        self.assertEqual((self.values(), self.notices()), ([], []))
+
+    def test_a_third_posting_that_comes_while_an_edit_is_read(self):
+        self.again(same=False)
+        self.hear(message("$a", "可以", to="$q"))
+        look, done = self.votes._says, []
+
+        def says(*args):
+            if not done:
+                done.append(1)
+                self.again(event_id="$third")
+            return look(*args)
+        with mock.patch.object(self.votes, "_says", says):
+            self.hear(edit("$a", "不要"))
+        self.assertEqual(self.values(), [("no", 0)])
 
     def test_an_old_answer_read_again_is_nothing_new(self):
         event = message("$a", "可以", to="$q")

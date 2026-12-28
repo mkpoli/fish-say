@@ -695,16 +695,25 @@ class Votes:
                             "so it does not count. The coordinator decides whether it matters.", coordinator=True)
         return bool(fresh) or self.ask(new["id"])["state"] != "replaced"
 
+    def _agreed_to(self, event_id: str, ask: sqlite3.Row) -> bool:
+        """Whether a message may become a yes to this question by an edit: every earlier posting it is known to have
+        answered showed the same change."""
+        postings = [row[0] for row in self.db.execute(
+            "SELECT posting FROM earlier_answers WHERE event_id=? AND ask=? UNION SELECT a.id FROM votes v JOIN asks a ON a.id=v.ask "
+            "WHERE v.event_id=? AND a.repo=? AND a.number=? AND a.id<?",
+            (event_id, ask["id"], event_id, ask["repo"], ask["number"], ask["id"]))]
+        return all(self._carries(self.ask(posting), ask) for posting in postings)
+
     def _pass_on(self, old: sqlite3.Row, vote: Mapping[str, Any] | sqlite3.Row, value: str, text: str) -> None:
-        """An answer reworded after its question was asked again is an answer to the earlier posting."""
+        """An answer reworded after its question was asked again: a refusal holds the newest question when that shows
+        the same change. A yes is only shown to the coordinator, since an edit does not say which version was read."""
         new = self._successor(old) if old["state"] == "replaced" else None
         if new is None or self.db.execute("SELECT 1 FROM votes WHERE event_id=? AND ask=?", (vote["event_id"], new["id"])).fetchone():
             return
-        if not self._carries(old, new):
-            done = self._show_earlier(old, new, vote["event_id"], vote["account"], vote["name"], value, text)
+        if value in ("no", "change") and self._carries(old, new):
+            done = self._record([new], vote["event_id"], vote["account"], vote["name"], value, text, False, old, new["id"])
         else:
-            done = value == "unclear" or self._record([new], vote["event_id"], vote["account"], vote["name"], value, text,
-                                                      bool(vote["may_agree"]), old, new["id"])
+            done = self._show_earlier(old, new, vote["event_id"], vote["account"], vote["name"], value, text)
         if not done:
             self._pass_on(old, vote, value, text)
 
@@ -716,15 +725,15 @@ class Votes:
         plain = isinstance(fresh, dict) and fresh.get("msgtype") == "m.text"
         rows = self.db.execute("SELECT * FROM earlier_answers WHERE event_id=? AND account=? AND counted=0", (target, sender)).fetchall()
         for row in rows:
-            new = self.ask(row["ask"])
-            value = self._says(body, new) if plain else "unclear"
+            value = self._says(body, self.ask(row["ask"])) if plain else "unclear"
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                new = self.ask(row["ask"])
                 self.db.execute("UPDATE earlier_answers SET value=?, text=? WHERE event_id=? AND ask=?",
                                 (value, fr.clean_text(body), target, row["ask"]))
             old = self.ask(row["posting"])
             if new["state"] == "replaced":
-                # Asked again since. A refusal reaches that question; anything else has to be said there.
-                self._pass_on(old, {**dict(row), "may_agree": 0}, "unclear" if value == "yes" else value, fr.clean_text(body))
+                self._pass_on(old, row, value, fr.clean_text(body))
             if (value, fr.clean_text(body)) != (row["value"], row["text"]) and new["state"] in ("open", "approved", "coordinator"):
                 self._tell(new, f"has a reworded answer to its earlier posting, question {row['posting']}. It does not count. "
                                 "The coordinator decides whether it matters.", coordinator=True)
@@ -1143,8 +1152,7 @@ class Votes:
             named = [ask["id"] for ask in self._named(body)[0]] if read_named(fr.split_quote(body)[1], self.settings.repos, self.names)[0] else []
             if value == "yes" and not ((vote["may_agree"] or vote["ask"] in named) and self._seen(self.ask(vote["ask"]), ts)):
                 value = "unclear"
-            if value == "yes" and self.db.execute("SELECT 1 FROM earlier_answers WHERE event_id=? AND ask=? AND counted=2",
-                                                  (target, vote["ask"])).fetchone():
+            if value == "yes" and vote["value"] != "yes" and not self._agreed_to(target, self.ask(vote["ask"])):
                 # The refusal held this question by its number; the post it replies to showed another change.
                 value = "unclear"
                 self._tell(self.ask(vote["ask"]), "had an objection, written as an answer to an earlier posting with another change, that "
@@ -1158,9 +1166,7 @@ class Votes:
                                     (value, text, self._moment(), target, vote["ask"]))
                 self.log("edited", vote["ask"], account=sender, value=value, message=target)
                 passed = self._says(fr.split_quote(body)[1], self.ask(vote["ask"])) if plain else value
-                if passed == "yes" and value != "yes" and not vote["may_agree"]:
-                    passed = "unclear"
-                if passed != vote["value"] or (passed in ("no", "change") and text != vote["text"]):
+                if vote["removed"] != 1 and (passed != vote["value"] or (passed in ("no", "change") and text != vote["text"])):
                     self._pass_on(self.ask(vote["ask"]), vote, passed, text)
         if plain and isinstance(ts, int) and all(vote["removed"] != 1 for vote in votes):
             # A refusal holds every question it names, as it does in a new message.
@@ -1169,7 +1175,7 @@ class Votes:
             taken, shown = ({row[0] for row in self.db.execute(f"SELECT ask FROM {table} WHERE event_id=?", (target,))}
                             for table in ("votes", "earlier_answers"))
             more = [ask for ask in asks if ts >= ask["asked"] and (said != "yes" or self._seen(ask, ts)) and ask["id"] not in taken
-                    and (said == "no" or ask["id"] not in shown)]
+                    and (said == "no" or (ask["id"] not in shown and self._agreed_to(target, ask)))]
             if more and said in ("yes", "no"):
                 self._record(more, target, sender, votes[0]["name"], said, text, self._sure(body))
         return "vote"
