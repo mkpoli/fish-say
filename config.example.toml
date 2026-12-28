@@ -95,3 +95,7 @@ site_hosts = ["example.org"]
 [issues]
 # Repositories in which the listener opens issues the chat bot asks for. Without this table none are opened.
 repos = ["owner/site", "owner/other-site"]
+
+[looks]
+# A headless Chromium that opens the sites listed in fish_look.py for the chat bot. Without this table no page is opened.
+browser = "/opt/chrome-headless-shell/chrome-headless-shell"
