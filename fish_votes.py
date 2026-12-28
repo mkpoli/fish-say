@@ -43,6 +43,8 @@ REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 PR_RE = re.compile(r"(?:https://github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/pull/|#)(\d+)/?")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REVIEW_NOTE_RE = re.compile(r"^\W*independent review\b[^\n]*?\b([0-9a-f]{7,40})\b", re.IGNORECASE | re.MULTILINE)
+# Jobs of a workflow that test nothing.
+NO_TEST_RE = re.compile(r"review|rabbit|copilot|claude|codex|deploy|preview|label|comment|\bbot\b", re.IGNORECASE)
 # In the same note: a solved conflict changed the pull request, but nothing a member would see.
 SAME_LOOK_RE = re.compile(r"\bnothing visible changed since\W+([0-9a-f]{7,40})\b", re.IGNORECASE)
 # What must not appear in a public question.
@@ -473,8 +475,12 @@ class GitHub:
             raise VoteError("a check has failed")
         if found["mergeable"] != "MERGEABLE" or any(c not in ("SUCCESS", "NEUTRAL", "SKIPPED") for c in checks):
             raise NotYet("GitHub is still checking the pull request")
-        if "SUCCESS" not in checks:
-            raise VoteError("no test has passed on the pull request")
+        # Only a workflow of the repository can be a test run. What a review bot reports is none.
+        runs = [str(c.get("conclusion") or "").upper() for c in found["statusCheckRollup"] or []
+                if c.get("workflowName") and not NO_TEST_RE.search(f"{c['workflowName']} {c.get('name') or ''}")]
+        if "SUCCESS" not in runs:
+            raise VoteError("no test has passed on the pull request: " + (
+                "its test run was skipped" if "SKIPPED" in runs else "there is no test run for its latest commit, and a review bot does not count as one"))
         parts = [[item["filename"], item["status"], item.get("previous_filename") or "",
                   re.sub(r"^@@ .*$", "@@", item["patch"], flags=re.MULTILINE) if item.get("patch") else item["sha"]]
                  for item in files]
