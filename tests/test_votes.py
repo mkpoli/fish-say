@@ -1263,8 +1263,8 @@ class Commands(Base):
         self.assertEqual(len(self.votes.votes(2)), 2)
 
     def test_asking_again_compares_the_change(self):
-        for same, error, shown in ((True, None, "yes, as an answer to question 1, which showed the same change"),
-                                   (False, None, "yes (not counted), as an answer to question 1, whose change is not known")):
+        for same, shown in ((True, "yes, as an answer to question 1, which showed the same change"),
+                                   (False, "yes (not counted), as an answer to question 1, whose change is not known")):
             with self.subTest(same=same):
                 self.setUp()
                 self.github.pull = dataclasses.replace(self.github.pull, head="b" * 40, diff="context moved")
