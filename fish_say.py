@@ -49,6 +49,7 @@ import fish_findings
 import fish_issues
 import fish_looks
 import fish_models
+import fish_progress
 import fish_tell
 import fish_replies
 import fish_votes
@@ -145,6 +146,8 @@ class Config:
     cards: fish_cards.Settings | None = None
     issues: fish_issues.Settings | None = None
     looks: fish_looks.Settings | None = None
+    jobs: bool = False
+    job_owners: Mapping[str, str] = dataclasses.field(default_factory=dict)  # repository: tab
     tell: fish_tell.Settings | None = None
 
 
@@ -232,6 +235,8 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         cards=fish_cards.Settings.load(raw.get("cards")),
         issues=fish_issues.Settings.load(raw.get("issues")),
         looks=fish_looks.Settings.load(raw.get("looks")),
+        jobs=raw.get("jobs", {}).get("enabled") is True,
+        job_owners={str(repo): str(tab) for repo, tab in ((raw.get("findings") or {}).get("owners") or {}).items()},
         tell=fish_tell.Settings.load(raw.get("tell")),
     )
 
@@ -1529,6 +1534,21 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--no-notify", action="store_true", help="Do not record this post or report answers to it")
     p_send.add_argument("message", nargs="*", help="Message text, or '-' / stdin")
     p_send.set_defaults(func=cmd_send)
+
+    p_job = sub.add_parser("job", help="Write one line on how far your job is; the chat bot answers members from it")
+    p_job.add_argument("job", help="Name of the job; REPO#NUMBER when it has an issue or a pull request")
+    p_job.add_argument("line", help=f"What is done, what comes next, what it waits for: up to {fish_progress.MAX_LINE} characters, in plain Chinese as to a member, without names of members")
+    p_job.add_argument("--state", choices=fish_progress.STATES, help="ready: made or merged, not yet live or sent. sent: live or handed over")
+    p_job.add_argument("--issue", metavar="REPO#N", help="Its issue or pull request")
+    p_job.add_argument("--title", help="What the job is, in a few words")
+    p_job.add_argument("--reply-to", metavar="EVENT", help="The member's message it began with")
+    p_job.add_argument("--answers", metavar="EVENT", help="The question that no job was known for")
+    p_job.set_defaults(func=fish_progress.cmd_job)
+
+    p_jobs = sub.add_parser("jobs", help="Show the jobs and their lines")
+    p_jobs.add_argument("--all", action="store_true", help="Also those that were sent or stopped")
+    p_jobs.add_argument("--json", action="store_true", help="Output JSON")
+    p_jobs.set_defaults(func=fish_progress.cmd_jobs)
 
     p_inbox = sub.add_parser("inbox", help="Read chat answers to posts made with fish-say")
     p_inbox.add_argument("ids", nargs="*", type=int, metavar="ITEM", help="Item numbers (default: unread answers for this tab)")

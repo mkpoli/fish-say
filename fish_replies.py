@@ -44,6 +44,7 @@ RECEIPT_EMOJI = "📨"
 # An event of the bot account that names a member's message and the post it goes on with, for a message
 # that is no reply to the post. It holds the two IDs only; everything else is read from the server here.
 HANDOVER_TYPE = "io.github.mkpoli.fish_say.handover"
+PROGRESS_TYPE, PROGRESS_STATE_TYPE = "io.github.mkpoli.fish_say.progress", "io.github.mkpoli.fish_say.progress_state"
 # Sent by the chat bot: an issue for a repository it cannot write to (fish_issues), and the answer.
 ISSUE_TYPE = "io.github.mkpoli.fish_say.issue"
 CHANGE_TYPE, CHANGE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_change", "io.github.mkpoli.fish_say.issue_change_state"
@@ -388,13 +389,18 @@ class Store:
 
     def tell_coordinator(self, subject: str, text: str) -> None:
         """Leave a program's own words for the coordinator tab. Nothing a member wrote belongs in them."""
+        self.tell_tab(Origin(), subject, text, coordinator=True)
+
+    def tell_tab(self, origin: Origin, subject: str, text: str, *, coordinator: bool = False) -> None:
+        """The same for the tab that is named."""
         now, post = now_ms(), f"program-{subject}"
         with self.db:
             # A notice hangs on a post. This one stands for the program and is in no room.
-            self.db.execute("INSERT OR REPLACE INTO posts VALUES(?,'','',?,'','',?,'',?,1)", (post, now, subject, f"notices about {subject}"))
+            self.db.execute("INSERT OR REPLACE INTO posts VALUES(?,'','',?,?,?,?,'',?,1)",
+                            (post, now, origin.pane, origin.session, clean_line(origin.tab) or subject, f"notices about {subject}"))
             self.db.execute("INSERT INTO replies(event_id, post_id, room_id, room, ts, seen_ts, name, platform, body, fingerprint, how, "
-                            "answers, notice, coordinator) VALUES(?,?,'','',?,?,'','','','',?,'nobody',?,1)",
-                            (f"{post}-{now}", post, now, now, subject, text))
+                            "answers, notice, coordinator) VALUES(?,?,'','',?,?,'','','','',?,'nobody',?,?)",
+                            (f"{post}-{now}", post, now, now, subject, text, int(coordinator)))
 
     def recover(self) -> None:
         """Answers a stopped listener was handing over may already be in the tab."""
@@ -622,9 +628,10 @@ class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
                  say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
                  issues: Any = None, allowed: Any = None, looks: Any = None, changes: Any = None,
-                 tell: Any = None) -> None:
+                 progress: Any = None, tell: Any = None) -> None:
         self.client = client
         self.changes = changes
+        self.progress = progress
         self.tell = tell
         self.allowed = allowed
         self.issues = issues
@@ -700,7 +707,7 @@ class Listener:
 
     def _types(self) -> list[str]:
         return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *([ISSUE_TYPE] if self.issues else []), *([CHANGE_TYPE] if self.changes else []),
-                *([LOOK_TYPE] if self.looks else []),
+                *([LOOK_TYPE] if self.looks else []), *([PROGRESS_TYPE] if self.progress else []),
                 *(["m.reaction"] if self.votes else [])]
 
     def _incomplete(self, room_id: str) -> None:
@@ -753,6 +760,10 @@ class Listener:
         if event.get("type") == LOOK_TYPE:
             if self.looks:
                 self.looks.hear(room_id, event)
+            return
+        if event.get("type") == PROGRESS_TYPE:
+            if self.progress:
+                self.progress.hear(room_id, event)
             return
         if self.votes:
             self.votes.talked(room_id, event)
@@ -1070,7 +1081,7 @@ class Listener:
         pruned = 0.0
         while True:
             try:
-                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.changes and self.changes.busy or self.looks and self.looks.busy or self.tell and self.tell.busy
+                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.changes and self.changes.busy or self.looks and self.looks.busy or self.progress and self.progress.busy or self.tell and self.tell.busy
                            else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
                 if self.votes:
@@ -1109,6 +1120,11 @@ class Listener:
                     self.say(f"looks: {error}")
                 except Exception as error:  # Votes and replies go on whatever happens to a page.
                     self.looks.give_up(error)
+            if self.progress and not once:  # A single pass keeps the questions for the next listener.
+                try:
+                    self.progress.tick()
+                except Exception as error:  # Votes and replies go on whatever happens to a job.
+                    self.say(f"jobs: {type(error).__name__}: {error}")
             if self.tell:
                 try:
                     self.tell.tick()
@@ -1267,6 +1283,16 @@ def _looks(store: Store, cfg: Any, client: Any, directory: Path, *, once: bool) 
     return fish_looks.Looks(store, cfg.looks, client, bot_id=cfg.bot_user_id, folder=directory / "looks", ignored=cfg.replies.ignored_senders, once=once)
 
 
+def _progress(store: Store, cfg: Any, client: Any) -> Any:
+    """What tells the chat bot how far each job is, or None when it is off."""
+    import fish_progress
+
+    if not cfg.jobs:
+        return None
+    return fish_progress.Progress(store, client, Herdr(), bot_id=cfg.bot_user_id, repos=cfg.issues.repos if cfg.issues else frozenset(),
+                                  excluded=cfg.exclude_text_pattern, owners=cfg.job_owners)
+
+
 def _tell(store: Store, cfg: Any, client: Any, *, once: bool) -> Any:
     """What sends the chat bot's private messages to the owner, or None when it is off."""
     import fish_tell
@@ -1299,6 +1325,7 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
             issues = _issues(store, cfg, client)
             Listener(client, store, cfg.replies, Herdr(), votes=votes, allowed=_allowed(votes),
                      issues=issues, changes=_changes(issues), looks=_looks(store, cfg, client, directory, once=args.once),
-                     findings=_findings(store, cfg, rooms), tell=_tell(store, cfg, client, once=args.once)).run(once=args.once)
+                     findings=_findings(store, cfg, rooms), progress=_progress(store, cfg, client),
+                     tell=_tell(store, cfg, client, once=args.once)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")
