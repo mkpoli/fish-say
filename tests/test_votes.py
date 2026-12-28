@@ -1810,9 +1810,10 @@ class GitHubChecks(unittest.TestCase):
             same()
 
     def test_a_yes_and_a_review_carry_over_the_main_branch(self):
-        old, new, notes = "a" * 40, "b" * 40, []
+        old, new, notes, place = "a" * 40, "b" * 40, [], "comments"
         github = fv.GitHub(lambda command, **_: subprocess.CompletedProcess(command, 0, json.dumps({
-            "author": {"login": "me"}, "comments": [{"author": {"login": who}, "body": body} for who, body in notes]}), ""))
+            "author": {"login": "me"}, place: [{"author": {"login": who}, "body": body} for who, body in notes],
+            ({"comments", "reviews"} - {place}).pop(): []}), ""))
         same, merges = False, True
         github.same_change, github.is_merge_of_base = lambda *_: same, lambda *_: merges
 
@@ -1827,6 +1828,8 @@ class GitHubChecks(unittest.TestCase):
                 notes[:] = [(who, body)]
                 self.assertFalse(carries())
         notes[:] = [("me", "Hello\n" + statement)]
+        self.assertTrue(carries())
+        place, notes[:] = "reviews", [("me", statement.replace(old[:8], "A" * 8).replace(new[:8], "B" * 8))]
         self.assertTrue(carries())
         merges = False  # another commit came as well
         self.assertFalse(carries())

@@ -414,11 +414,11 @@ class GitHub:
             return True
         if not self.is_merge_of_base(repo, old, new, base):
             return False
-        found = self._json("pr", "view", str(number), "-R", repo, "--json", "author,comments")
+        found = self._json("pr", "view", str(number), "-R", repo, "--json", "author,comments,reviews")
         author = (found["author"] or {}).get("login")
-        return any((item["author"] or {}).get("login") == author and (note := REVIEW_NOTE_RE.search(line)) and new.startswith(note[1])
-                   and (same := SAME_LOOK_RE.search(line)) and old.startswith(same[1])
-                   for item in found["comments"] for line in (item["body"] or "").splitlines())
+        return any((item["author"] or {}).get("login") == author and (note := REVIEW_NOTE_RE.search(line)) and new.startswith(note[1].lower())
+                   and (same := SAME_LOOK_RE.search(line)) and old.startswith(same[1].lower())
+                   for item in [*found["comments"], *found["reviews"]] for line in (item["body"] or "").splitlines())
 
     def _review_carries(self, repo: str, base: str, commits: list[str], head: str) -> bool:
         """Whether one of the reviewed commits makes the same change as the head, with only the base merged in since."""
@@ -485,10 +485,10 @@ class GitHub:
         if found.get("reviewDecision") == "CHANGES_REQUESTED":
             raise OwnersOnly("a review asks for changes")
         author = (found["author"] or {}).get("login")
-        commits = [(review.get("commit") or {}).get("oid") or "" for review in found["reviews"]
-                   if (review["author"] or {}).get("login") not in (None, author) and review["state"] in ("APPROVED", "COMMENTED")]
-        commits += [match[1].lower() for item in [*found["comments"], *found["reviews"]] if (item["author"] or {}).get("login") == author
-                    for match in REVIEW_NOTE_RE.finditer(item["body"] or "")]
+        commits = [match[1].lower() for item in [*found["comments"], *found["reviews"]] if (item["author"] or {}).get("login") == author
+                   for match in REVIEW_NOTE_RE.finditer(item["body"] or "")]
+        commits += [(review.get("commit") or {}).get("oid") or "" for review in found["reviews"]
+                    if (review["author"] or {}).get("login") not in (None, author) and review["state"] in ("APPROVED", "COMMENTED")]
         commits = [commit for commit in dict.fromkeys(commits) if commit]
         if not any(head.startswith(commit) for commit in commits) and not self._review_carries(repo, found["baseRefName"], commits, head):
             raise VoteError("no independent review is recorded: add a pull request comment such as "
