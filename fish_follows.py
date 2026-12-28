@@ -26,7 +26,9 @@ _WORDS = "|".join(sorted({re.escape(word.strip("↳ ：:")) for pair in OPENINGS
 _OPENING_RE = re.compile(rf"^\s*(?:↳\s*(?:{_WORDS})\s*[：:]?|(?:{_WORDS})\s*[：:])\s*", re.IGNORECASE)
 _SORRY_RE = re.compile(r"抱歉|對不起|对不起|不好意思|拍謝|すみません|申し訳|ごめん|죄송|미안|xin lỗi|\bsorry\b|\bapolog", re.IGNORECASE)
 _LINK_RE = re.compile(r"https?://[^\s\"'“”‘’「」『』<>\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+")
-_NAME_RE = re.compile(r"@[^\s，,、：:]{1,40}?(?:老師|老师|さん|님)|@[^\s，,、：:]{1,40}")
+_NUMBER_RE = re.compile(r"(?:(?<!\w)[-+])?\d+(?:[.,]\d+)*")
+_QUOTED_RE = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|\"[^\"\n]*\"|《[^》]*》")
+_NAME_RE = re.compile(r"@[a-z0-9._=/+-]+:[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?|@[^\s，,、：:]{1,40}?(?:老師|老师|さん|님)|@[^\s，,、：:]{1,40}")
 _CJK = "\u3041-\u30ff\u3400-\u9fff\uac00-\ud7af\U00020000-\U0003ffff"
 # Characters that only one of the two ways of writing Chinese has.
 _HANS = frozenset("并这没发过话说请对们吗书图页条读数据库还会时间经给认为与别写录后从来个只开关问题线级简补标误见应让现实当点")
@@ -34,35 +36,53 @@ _HANT = frozenset("並這沒發過話說請對們嗎書圖頁條讀數據庫還�
 
 
 def language(text: str) -> str:
-    """The language of a post; between the two ways of writing Chinese the more frequent characters decide."""
+    """The language of a post without its names and quotations; between the two ways of writing Chinese the more frequent
+    characters decide."""
+    own = _QUOTED_RE.sub(" ", _NAME_RE.sub(" ", _LINK_RE.sub(" ", text)))
+    text = own if re.search(r"[^\W\d_]{2}", own) else text
     found = fish_allow.language_of(text)
+    if found == "ja" and 5 * len(re.findall(r"[\u3041-\u30fa]", text)) < len(re.findall(r"[\u3400-\u9fff]", text)):
+        # A Chinese sentence may name a few kana.
+        found = fish_allow.language_of(re.sub(r"[\u3041-\u30fa]", "", text))
     if found in ("zh-Hant", "zh-Hans"):
         hans, hant = (sum(char in own - other for char in text) for own, other in ((_HANS, _HANT), (_HANT, _HANS)))
         return "zh-Hans" if hans > hant or (hans == hant and found == "zh-Hans") else "zh-Hant"
     return found
 
 
+def _plain(text: str) -> str:
+    return unicodedata.normalize("NFKC", _NAME_RE.sub(" ", _LINK_RE.sub(" ", _OPENING_RE.sub("", text)))).replace("\u2212", "-").lower()
+
+
+def _said_already(body: str, answer: str) -> bool:
+    """Whether the answer holds the same words in the same order, whatever the signs between them."""
+    own, known = (" ".join(re.findall(f"[{_CJK}]|[^\\W\\d_{_CJK}]+|{_NUMBER_RE.pattern}", _plain(text))) for text in (body, answer))
+    return f" {own} " in f" {known} "
+
+
 def _parts(text: str) -> tuple[set[str], set[str]]:
     """Pairs of neighbouring characters and words; then the numbers and links."""
     links = {link.rstrip(".,;:!?)") for link in _LINK_RE.findall(text)}
-    plain = unicodedata.normalize("NFKC", _NAME_RE.sub(" ", _LINK_RE.sub(" ", _OPENING_RE.sub("", text)))).lower()
+    plain = _plain(text)
     words: set[str] = set()
     for run in re.findall(f"[{_CJK}]+", plain):
         words.update({run} if len(run) == 1 else {run[at:at + 2] for at in range(len(run) - 1)})
-    words.update(re.findall(r"[^\W\d_]{2,}", re.sub(f"[{_CJK}]", " ", plain)))
-    return words, links | set(re.findall(r"\d+", plain))
+    words.update(re.findall(r"[^\W\d_]+", re.sub(f"[{_CJK}]", " ", plain)))
+    return words, links | set(_NUMBER_RE.findall(plain))
 
 
 def follow(body: str, kind: str, answers: Sequence[str], *, attached: bool = False) -> str:
-    """The post with its opening. ValueError when it says nothing new after `answers`, or says sorry a second time."""
+    """The post with its opening, which `news` has none of. ValueError when it says nothing new after `answers`, or says sorry a
+    second time."""
     body = _OPENING_RE.sub("", body).strip()
     if not body:
         raise ValueError("a post that goes on from an answer needs words that say what is new")
     words, facts = _parts(body)
     known, known_facts = map(set.union, *map(_parts, answers))
-    new = len(words - known)
-    if not attached and not facts - known_facts and (new == 0 or (kind == "adds" and new < NEW_PART * len(words))):
+    # A correction may lie in one sign or in a word left out, so there only the same words in a row are a repetition.
+    old = len(words - known) < max(1, NEW_PART * len(words)) if kind == "adds" else any(_said_already(body, answer) for answer in answers)
+    if old and not attached and not facts - known_facts:
         raise ValueError("it only repeats what the chat bot has said. Send the new part alone, or nothing")
     if kind == "corrects" and _SORRY_RE.search(body) and any(map(_SORRY_RE.search, answers)):
         raise ValueError("the chat bot has said sorry already. Leave the second apology out")
-    return OPENINGS[language(body)][kind] + body
+    return body if kind == "news" else OPENINGS[language(body)][kind] + body

@@ -75,6 +75,9 @@ class BotAnswerTests(unittest.TestCase):
         _, sent = self.send([said("$hers", "記下了")], "--reply-to", "$ask", "--news", "$hers", "已經上線了")
         self.assertEqual((sent[0]["body"], sent[0]["m.relates_to"]["m.in_reply_to"]["event_id"]), ("已經上線了", "$ask"))
         self.assertNotIn(fish_follows.KEY, sent[0])
+        told, sent = self.send([said("$hers", "The page is live.")], "--reply-to", "$ask", "--news", "$hers", "The page is live")
+        self.assertEqual(sent, [])
+        self.assertIn("only repeats", told)
 
     def test_a_repetition_is_refused(self) -> None:
         """Two posts of 27 December, six seconds apart."""
@@ -90,6 +93,13 @@ class BotAnswerTests(unittest.TestCase):
         self.assertEqual(sent, [])
         _, sent = self.send([first], "--reply-to", "$hers", "--corrects", "$hers", "編號其實是 #562")
         self.assertEqual((sent[0]["body"], sent[0]["m.mentions"]["user_ids"]), ("↳ 更正：編號其實是 #562", ["@someone:example.org"]))
+
+    def test_a_reply_to_a_marked_second_post_goes_on_from_the_first(self) -> None:
+        chunk = [said("$hers", "記在 #526 了"), said("$two", "↳ 補充：第36頁也有", to="$hers", **{fish_follows.KEY: {"event": "$hers", "kind": "adds"}})]
+        self.assertEqual(self.send(chunk, "--reply-to", "$two", "第36頁也有")[1], [])
+        self.assertEqual(self.send(chunk, "--reply-to", "$two", "--adds", "$two", "第36頁也有")[1], [])
+        _, sent = self.send(chunk, "--reply-to", "$two", "--adds", "$two", "圖版在第40頁")
+        self.assertEqual((sent[0]["m.relates_to"]["m.in_reply_to"]["event_id"], sent[0]["m.mentions"]["user_ids"]), ("$hers", ["@someone:example.org"]))
 
     def test_a_newer_answer_has_to_be_read_too(self) -> None:
         for second in (said("$two", "bb cc"), said("$two", "bb cc", to="$one", **{fish_follows.KEY: {"event": "$one", "kind": "adds"}})):
@@ -128,6 +138,24 @@ class FollowTests(unittest.TestCase):
             with self.subTest(body):
                 self.assertEqual(fish_follows.follow(body, "adds", ["#1"]), adds + body)
                 self.assertEqual(fish_follows.follow(body, "corrects", ["#1"]), corrects + body)
+
+    def test_names_and_quotations_do_not_decide_the_language(self) -> None:
+        for body, opening in (("@민수 The archive is searchable.", "↳ Addition: "), ("這個字的日文訓讀是「やま」。", "↳ 補充："), ("這個字在日文裏的訓讀寫作やま。", "↳ 補充："),
+                              ("「山」です", "↳ 補足："), ("「やま」", "↳ 補足：")):
+            with self.subTest(body):
+                self.assertEqual(fish_follows.follow(body, "adds", ["#1"]), opening + body)
+
+    def test_one_letter_sign_or_word_left_out_corrects(self) -> None:
+        for body, answer in (("Use B.", "Use A."), ("The value is -5.", "The value is 5."), ("The value is \u22125.", "The value is 5."),
+                             ("It is in the list.", "It is not in the list."), ("是 3.5", "是 3.6")):
+            with self.subTest(body):
+                fish_follows.follow(body, "corrects", [answer])
+
+    def test_a_mention_is_nothing_new(self) -> None:
+        for kind in ("adds", "corrects", "news"):
+            for name in ("@alice:example.org ", "@Alice, "):
+                with self.subTest(kind=kind, name=name), self.assertRaisesRegex(ValueError, "only repeats"):
+                    fish_follows.follow(name + "The page is live.", kind, ["The page is live."])
 
     def test_an_opening_written_by_hand_is_not_doubled(self) -> None:
         for own in ("補充：", "↳ 補充：", "↳補充 ", "更正："):

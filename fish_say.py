@@ -983,13 +983,16 @@ def bot_answers(client: MatrixClient, rid: str, event_id: str, own: str) -> list
 
 
 def _answered_by_bot(event: object, own: str) -> str:
-    """The message an event answers, when the event is an answer of the chat bot itself."""
+    """The message an event answers, when the event is an answer of the chat bot itself; for a marked second post the first answer."""
     if not own or not isinstance(event, dict) or event.get("sender") != own:
         return ""
     content = event.get("content") or {}
+    follows = content.get(fish_follows.KEY)
+    if isinstance(follows, dict):
+        return str(follows.get("event") or "")
     relates = content.get("m.relates_to")
     above = relates.get("m.in_reply_to") if isinstance(relates, dict) else None
-    if any(content.get(mark) is True for mark in (fish_replies.RELAY_KEY, PLACEHOLDER_KEY)) or fish_follows.KEY in content or not isinstance(above, dict):
+    if any(content.get(mark) is True for mark in (fish_replies.RELAY_KEY, PLACEHOLDER_KEY)) or not isinstance(above, dict):
         return ""
     return str(above.get("event_id") or "")
 
@@ -1358,11 +1361,13 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         if target_ev is None and not args.force:
             sys.exit(f"reply target {args.reply_to} not found in {rid} (pass --force to send anyway)")
         reply_to = args.reply_to
-        if hasattr(args, "news") and (asked := _answered_by_bot(target_ev, cfg.bot_user_id)):
-            # A reply to the bot's answer goes on from it as much as one to the message it answered.
-            above = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/event/{urllib.parse.quote(asked, safe='')}", allow_error=True)
-            if isinstance(above, dict):
-                reply_to, target_ev = asked, above
+        for _ in range(2 if hasattr(args, "news") else 0):
+            # A reply to the bot's answer, or to a second post after it, goes on from it as much as one to the message it answered.
+            asked = _answered_by_bot(target_ev, cfg.bot_user_id)
+            above = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/event/{urllib.parse.quote(asked, safe='')}", allow_error=True) if asked else None
+            if not isinstance(above, dict):
+                break
+            reply_to, target_ev = asked, above
         # Not lifted by --force: the member would get two answers. A post by another command has no such options.
         if hasattr(args, "news") and (answers := bot_answers(client, rid, reply_to, cfg.bot_user_id)):
             kind, read = next(((kind, value) for kind in ("adds", "corrects", "news") if (value := getattr(args, kind))), ("", ""))
@@ -1372,11 +1377,11 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
                          "Send only what is new; a line that you are on it would be a second answer. "
                          f"Then pass one of --adds '{newest}' (it says more), --corrects '{newest}' (the answer was wrong), "
                          f"--news '{newest}' (something that happened since, such as a page that went live)")
+            try:
+                body = fish_follows.follow(body, kind, [text for _, text in answers], attached=bool(image_paths or documents))
+            except ValueError as error:
+                sys.exit(f"not sent: {error}")
             if kind != "news":
-                try:
-                    body = fish_follows.follow(body, kind, [text for _, text in answers], attached=bool(image_paths or documents))
-                except ValueError as error:
-                    sys.exit(f"not sent: {error}")
                 follows = {"event": answers[0][0], "kind": kind}
         relates = {"m.in_reply_to": {"event_id": follows["event"] if follows else args.reply_to}}
         if isinstance(target_ev, dict):
