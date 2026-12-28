@@ -6,6 +6,7 @@ import sys
 import unittest
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 import state_folder  # noqa: F401
@@ -188,6 +189,48 @@ class Asking(Jobs):
         self.rounds()
         self.assertEqual(len(self.news()), 1)
 
+    def test_a_stop_between_two_steps_loses_no_answer(self):
+        self.write()
+        with mock.patch.object(self.progress, "_route", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.ask(job="a/site#5")
+        self.fresh()
+        self.rounds()
+        self.assertEqual([said["state"] for said in self.news()], ["answered"])
+
+    def test_a_tab_that_closes_after_the_question(self):
+        self.write()
+        self.older(line=fp.FRESH + 1)
+        self.ask(job="a/site#5")
+        del self.herdr.list[0]
+        self.progress.looked = self.progress.tabs_at = 0
+        self.rounds()
+        self.assertEqual([said["state"] for said in self.news()], ["asked", "gone"])
+        self.assertEqual([coordinator for coordinator, *_ in self.notices()], [0, 1])
+
+    def test_news_of_a_room_keep_their_order(self):
+        self.write()
+        self.older(line=fp.FRESH + 1)
+        self.client.fail = True
+        self.ask(job="a/site#5")
+        self.client.fail = False
+        self.older(question=60_000)
+        self.write(line="Done.")
+        self.rounds()
+        self.assertEqual(self.news(), [])
+        with self.store.db:
+            self.store.db.execute("UPDATE job_news SET next=0")
+        self.rounds()
+        self.assertEqual([said["state"] for said in self.news()], ["asked", "answered"])
+
+    def test_herdr_that_fails_is_left_alone_for_a_minute(self):
+        self.write()
+        self.older(line=fp.FRESH + 1)
+        self.herdr.agents = mock.Mock(side_effect=fr.HerdrError("down"))
+        for number in range(5):
+            self.ask(f"$m{number}", job="a/site#5")
+        self.assertEqual(self.herdr.agents.call_count, 1)
+        self.assertEqual({said["state"] for said in self.news()}, {"asked"})
+
 
 class Board(Jobs):
     def test_it_holds_the_lines_and_what_github_says(self):
@@ -216,6 +259,14 @@ class Board(Jobs):
         self.rounds()
         self.assertEqual([job["state"] for job in self.boards()[-1]["jobs"]], ["running"])
 
+    def test_a_title_that_may_not_be_read_out_is_left_out(self):
+        fi.make_tables(self.store.db)
+        with self.store.db:
+            self.store.db.execute("INSERT INTO issues(event_id,repo,room_id,title,body,mark,asked,state,number,opened) VALUES('$m','a/ids',?,?,'','',1,'opened',8,?)",
+                                  (ROOM, "Cost $12, check w85:pQ", fr.now_ms()))
+        self.rounds()
+        self.assertEqual([job["title"] for job in self.boards()[-1]["jobs"]], ["a/ids#8"])
+
     def test_it_has_a_size_and_drops_the_oldest(self):
         for number in range(1, 200):
             self.write(f"a/site#{number}", "字" * fp.MAX_LINE)
@@ -225,8 +276,9 @@ class Board(Jobs):
 
     def test_a_server_that_is_down_is_not_asked_all_the_time(self):
         self.client.fail = True
-        self.write()
-        self.rounds(20)
+        for number in range(5):
+            self.write(line=f"step {number}")
+            self.rounds()
         self.assertEqual(sum("board not sent" in line for line in self.lines), 1)
 
 

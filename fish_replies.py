@@ -1067,7 +1067,7 @@ class Listener:
         pruned = 0.0
         while True:
             try:
-                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.looks and self.looks.busy
+                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.looks and self.looks.busy or self.progress and self.progress.busy
                            else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
                 if self.votes:
@@ -1104,8 +1104,8 @@ class Listener:
             if self.progress:
                 try:
                     self.progress.tick()
-                except sqlite3.OperationalError as error:
-                    self.say(f"jobs: {error}")
+                except Exception as error:  # Votes and replies go on whatever happens to a job.
+                    self.say(f"jobs: {type(error).__name__}: {error}")
             if once and self.issues:
                 self.issues.finish()
             if once and self.looks:
@@ -1257,7 +1257,7 @@ def _progress(store: Store, cfg: Any, client: Any, *, once: bool) -> Any:
     if once or not cfg.jobs:
         return None
     return fish_progress.Progress(store, client, Herdr(), bot_id=cfg.bot_user_id, repos=cfg.issues.repos if cfg.issues else frozenset(),
-                                  owners=cfg.findings.owners if cfg.findings else {})
+                                  excluded=cfg.exclude_text_pattern, owners=cfg.findings.owners if cfg.findings else {})
 
 
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:

@@ -46,7 +46,7 @@ def make_tables(db: sqlite3.Connection) -> None:
             event_id TEXT NOT NULL DEFAULT '', room_id TEXT NOT NULL DEFAULT '', pane TEXT NOT NULL DEFAULT '',
             session TEXT NOT NULL DEFAULT '', tab TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS job_questions(
-            event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, job TEXT NOT NULL, asked INTEGER NOT NULL, state TEXT NOT NULL);
+            event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, job TEXT NOT NULL, ref TEXT NOT NULL, asked INTEGER NOT NULL, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS job_news(
             id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, content TEXT NOT NULL, made INTEGER NOT NULL, next INTEGER NOT NULL DEFAULT 0);
     """)
@@ -119,20 +119,27 @@ def ref_state(ref: str, run: Callable[..., Any] = subprocess.run) -> str:
 class Progress:
     """The listener's part. Whatever asks a server runs in a thread of its own, which never touches the store."""
 
-    def __init__(self, store: fr.Store, client: Any, herdr: fr.Herdr, *, bot_id: str, repos: frozenset[str],
+    def __init__(self, store: fr.Store, client: Any, herdr: fr.Herdr, *, bot_id: str, repos: frozenset[str], excluded: re.Pattern[str] | None = None,
                  owners: Mapping[str, str] | None = None, look: Callable[[str], str] = ref_state, pool: Any = None,
                  say: Callable[[str], None] = lambda line: print(line, flush=True)) -> None:
         self.store, self.db, self.client, self.herdr, self.bot_id, self.repos = store, store.db, client, herdr, bot_id, repos
+        self.excluded = excluded
         self.owners, self.look, self.say = owners or {}, look, say
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
         self.task: tuple[Callable[[Any], None], concurrent.futures.Future[Any]] | None = None
         self.agents: list[dict[str, Any]] = []
         self.labels: dict[str, str] = {}
-        self.known = False  # whether herdr has answered
+        self.known = self.fresh = False  # whether herdr has answered, and whether it did the last time
+        self.tabs_at = -1e12
         self.looked = self.sent_at = -1e12
-        self.sent = self.tried = ""
-        self.tried_at = -1e12
+        self.sent = ""
+        self.board_next = 0  # not before, after a failure
         make_tables(self.db)
+
+    @property
+    def busy(self) -> bool:
+        """Whether something waits to be sent, so that the listener does not sit in a long sync meanwhile."""
+        return self.task is not None or self._news_due(fr.now_ms()) is not None
 
     # -- questions
 
@@ -145,19 +152,23 @@ class Progress:
                 or name and not ID_RE.fullmatch(name) or ref and (not REF_RE.fullmatch(ref) or ref.partition("#")[0] not in self.repos)
                 or self.db.execute("SELECT 1 FROM job_questions WHERE event_id=?", (event_id,)).fetchone()):
             return
+        with self.db:
+            self.db.execute("INSERT INTO job_questions VALUES(?,?,?,?,?,'new')", (event_id, room_id, name, ref, min(at, fr.now_ms())))
+
+    def _route(self, question: sqlite3.Row) -> None:
+        """Answer a new question or hand it on. Stopped in the middle, it is done again from the start."""
+        event_id, room_id, name, ref = question["event_id"], question["room_id"], question["job"], question["ref"]
         row = (self.db.execute("SELECT * FROM jobs WHERE id=?", (name,)).fetchone()
                or self.db.execute("SELECT * FROM jobs WHERE ref=? AND ref<>'' ORDER BY at DESC LIMIT 1", (ref,)).fetchone()
                or (None if name or ref else self.db.execute("SELECT * FROM jobs WHERE event_id=? ORDER BY at DESC LIMIT 1", (event_id,)).fetchone()))
         job = row["id"] if row else ref
         first = not job or not self.db.execute("SELECT 1 FROM job_questions WHERE job=? AND state='open'", (job,)).fetchone()
-        with self.db:
-            self.db.execute("INSERT INTO job_questions VALUES(?,?,?,?,'open')", (event_id, room_id, job, min(at, fr.now_ms())))
         if row and row["at"] and (row["state"] in ENDED or fr.now_ms() - row["at"] < FRESH):
             self._answer(event_id, room_id, row)
             return
-        self._look_at_tabs()
+        self._look_at_tabs(5_000)
         owner = self._owner(row, ref)
-        gone = bool(row and row["session"] and owner is None and self.known)
+        gone = self._gone(row)
         what = job if not row or not row["ref"] or row["ref"] == job else f"{job} ({row['ref']})"
         write_it = (f"Write its line and post nothing yourself: fish-say job '{job}' \"what is done, what comes next\" "
                     f"--state {'|'.join(STATES)}")
@@ -172,11 +183,10 @@ class Progress:
             if owner.get("agent_status") == "blocked":
                 self.store.tell_coordinator(f"job-{job}-blocked", f"Somebody asks in the chat how far {what} is, and its tab waits on a dialog.")
         if gone:
-            self._set(event_id, "silent")
-            self._news(room_id, event_id, job, "gone")
+            self._move(event_id, "silent", room_id, job, "gone")
             return
         status = str((owner or {}).get("agent_status") or "")
-        self._news(room_id, event_id, job, "asked", owner=status if status in ("working", "blocked") else "idle")
+        self._move(event_id, "open", room_id, job, "asked", owner=status if status in ("working", "blocked") else "idle")
 
     def _owner(self, row: sqlite3.Row | None, ref: str) -> dict[str, Any] | None:
         """The live tab of a job; for one that no tab has written yet, the tab that looks after the repository."""
@@ -186,42 +196,55 @@ class Progress:
         found = fr.find_agent(tab, self.agents, lambda: self.labels) if tab else None
         return found if found and fr._session_of(found) else None
 
-    def _look_at_tabs(self) -> None:
+    def _gone(self, job: sqlite3.Row | None) -> bool:
+        return bool(job and job["session"] and self.fresh and self._owner(job, "") is None)
+
+    def _look_at_tabs(self, age: int) -> None:
+        """Ask herdr, unless its answer is younger than this. After a failure it is left alone for a minute."""
+        now = fr.now_ms()
+        if now - self.tabs_at < (age if self.fresh else MINUTE):
+            return
+        self.tabs_at = now
         try:
-            self.agents, self.labels, self.known = self.herdr.agents(), dict(self.herdr.tab_labels()), True
+            self.agents, self.labels = self.herdr.agents(), dict(self.herdr.tab_labels())
+            self.known = self.fresh = True
         except fr.HerdrError as error:
+            self.fresh = False
             self.say(f"jobs: herdr: {error}")
 
-    def _set(self, event_id: str, state: str) -> None:
+    def _move(self, event_id: str, state: str, room_id: str, job: str, news: str, **more: Any) -> None:
+        """Take a question on and leave the news of it for the bot, both or neither."""
+        content = {"event_id": event_id, **({"job": job} if job else {}), "state": news, **more}
         with self.db:
-            self.db.execute("UPDATE job_questions SET state=? WHERE event_id=?", (state, event_id))
-
-    def _news(self, room_id: str, event_id: str, job: str, state: str, **more: Any) -> None:
-        content = {"event_id": event_id, **({"job": job} if job else {}), "state": state, **more}
-        with self.db:
+            self.db.execute("UPDATE job_questions SET state=?, job=? WHERE event_id=?", (state, job, event_id))
             self.db.execute("INSERT INTO job_news(room_id,content,made) VALUES(?,?,?)", (room_id, json.dumps(content, ensure_ascii=False), fr.now_ms()))
 
     def _answer(self, event_id: str, room_id: str, row: sqlite3.Row) -> None:
-        self._set(event_id, "answered")
-        self._news(room_id, event_id, row["id"], "answered", line=row["line"], at=row["at"], job_state=row["state"])
+        self._move(event_id, "answered", room_id, row["id"], "answered", line=row["line"], at=row["at"], job_state=row["state"])
 
     # -- rounds
 
     def tick(self) -> None:
         now = fr.now_ms()
+        if now - self.looked >= MINUTE:
+            self.looked = now
+            self._gather()
+            self._look_at_tabs(MINUTE)
+        for row in self.db.execute("SELECT * FROM job_questions WHERE state='new' ORDER BY asked").fetchall():
+            self._route(row)
         for row in self.db.execute("SELECT * FROM job_questions WHERE state IN ('open','silent')").fetchall():
             job = self.db.execute("SELECT * FROM jobs WHERE id=? OR ref=? AND ref<>'' ORDER BY at DESC LIMIT 1", (row["job"], row["job"])).fetchone()
             if job and job["at"] > row["asked"]:
                 self._answer(row["event_id"], row["room_id"], job)
             elif now - row["asked"] > DAY:
-                self._set(row["event_id"], "closed")
+                with self.db:
+                    self.db.execute("UPDATE job_questions SET state='closed' WHERE event_id=?", (row["event_id"],))
+            elif row["state"] == "open" and self._gone(job):
+                self.store.tell_coordinator(f"job-{job['id']}-gone", f"Somebody asks in the chat how far {job['id']} is, and its tab was closed before it answered. "
+                                            f"Its line can be written from another tab: fish-say job '{job['id']}' \"what is done, what comes next\"")
+                self._move(row["event_id"], "silent", row["room_id"], row["job"], "gone")
             elif row["state"] == "open" and now - row["asked"] > SILENT:
-                self._set(row["event_id"], "silent")
-                self._news(row["room_id"], row["event_id"], row["job"], "silent")
-        if now - self.looked >= MINUTE:
-            self.looked = now
-            self._gather()
-            self._look_at_tabs()
+                self._move(row["event_id"], "silent", row["room_id"], row["job"], "silent")
         if self.task and self.task[1].done():
             (then, done), self.task = self.task, None
             then(done)
@@ -234,9 +257,10 @@ class Progress:
             if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='issues'").fetchone():
                 for row in self.db.execute("SELECT * FROM issues WHERE state='opened' AND number>0 AND repo NOT LIKE '%#%' AND opened>?", (fr.now_ms() - KEEP,)).fetchall():
                     ref = f"{row['repo']}#{row['number']}"
+                    title = fr.clean_line(row["title"], MAX_TITLE)
                     self.db.execute("INSERT INTO jobs(id,title,state,made,ref,event_id,room_id) SELECT ?,?,'waiting',?,?,?,? "
                                     "WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE id=? OR ref=?)",
-                                    (ref, fr.clean_line(row["title"], MAX_TITLE), row["opened"], ref, row["event_id"], row["room_id"], ref, ref))
+                                    (ref, ref if why_not(title, self.excluded) else title, row["opened"], ref, row["event_id"], row["room_id"], ref, ref))
             before = fr.now_ms() - fr.KEEP_DAYS * DAY
             self.db.execute("DELETE FROM jobs WHERE max(at,made)<? AND (at=0 OR state IN ('sent','stopped'))", (before,))
             self.db.execute("DELETE FROM job_questions WHERE asked<?", (before,))
@@ -257,8 +281,12 @@ class Progress:
             found.append(entry)
         return found
 
+    def _news_due(self, now: int) -> sqlite3.Row | None:
+        """The oldest news of a room, so that none overtakes another."""
+        return self.db.execute("SELECT * FROM job_news WHERE next<=? AND id IN (SELECT min(id) FROM job_news GROUP BY room_id) ORDER BY next, id LIMIT 1", (now,)).fetchone()
+
     def _next(self, now: int) -> None:
-        news = self.db.execute("SELECT * FROM job_news WHERE next<=? ORDER BY next, id LIMIT 1", (now,)).fetchone()
+        news = self._news_due(now)
         if news:
             data = news["content"].encode()
             # The same news sent again has the same number, so that the chat server keeps one.
@@ -266,15 +294,13 @@ class Progress:
             path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(news['room_id'], safe='')}/send/{fr.PROGRESS_STATE_TYPE}/{number}"
             self._begin(lambda done: self._told(news, done), self._put, path, data)
             return
-        if self.known:
+        if self.known and now >= self.board_next:
             jobs = self.board()
             mark = hashlib.sha256(json.dumps(jobs, ensure_ascii=False).encode()).hexdigest()
             if mark != self.sent or now - self.sent_at > SEND_EVERY:
                 path = f"/_matrix/client/v3/user/{urllib.parse.quote(self.bot_id, safe='')}/account_data/{BOARD_KEY}"
-                if now - self.tried_at >= MINUTE or mark != self.tried:
-                    self.tried, self.tried_at = mark, now
-                    self._begin(lambda done: self._given(mark, now, done), self._put, path, json.dumps({"at": now, "jobs": jobs}, ensure_ascii=False).encode())
-                    return
+                self._begin(lambda done: self._given(mark, now, done), self._put, path, json.dumps({"at": now, "jobs": jobs}, ensure_ascii=False).encode())
+                return
         row = next((row for row in sorted(self.shown(), key=lambda row: row["ref_at"]) if row["ref"] and now - row["ref_at"] >= LOOK_EVERY), None)
         if row:
             with self.db:
@@ -295,12 +321,13 @@ class Progress:
             self.say(f"jobs: news not sent: {error if isinstance(error, OSError) else type(error).__name__}")
         with self.db:
             if error and not late:
-                self.db.execute("UPDATE job_news SET next=? WHERE id=?", (fr.now_ms() + 5_000, news["id"]))
+                self.db.execute("UPDATE job_news SET next=? WHERE id=?", (fr.now_ms() + min(5 * MINUTE, max(5_000, fr.now_ms() - news["made"])), news["id"]))
             else:
                 self.db.execute("DELETE FROM job_news WHERE id=?", (news["id"],))
 
     def _given(self, mark: str, at: int, done: concurrent.futures.Future[None]) -> None:
         if error := done.exception():
+            self.board_next = fr.now_ms() + MINUTE
             self.say(f"jobs: board not sent: {error if isinstance(error, OSError) else type(error).__name__}")
         else:
             self.sent, self.sent_at = mark, at
