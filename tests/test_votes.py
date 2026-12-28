@@ -1278,6 +1278,33 @@ class EarlierPostings(Base):
             self.hear(message("$a", "不要", to="$q"))
         self.assertEqual((self.values(), self.notices()), ([("no", 0)], []))
 
+    def test_a_numbered_refusal_reworded_into_a_yes(self):
+        self.again(same=False)
+        self.hear(message("$a", "#7 不要", to="$q"))
+        self.assertEqual(self.verdict(), "no")
+        self.hear(edit("$a", "#7 可以"))
+        self.assertEqual((self.verdict(), self.values(), len(self.notices())), ("open", [("unclear", 0)], 1))
+
+    def test_the_posting_is_recorded_for_a_numbered_answer(self):
+        self.again()
+        self.hear(message("$a", "#7 可以", to="$q"))
+        self.assertEqual(self.values(), [("yes", 0)])
+        self.assertEqual(tuple(self.votes.db.execute("SELECT posting, counted FROM earlier_answers").fetchone()), (self.old, 1))
+
+    def test_an_uncounted_answer_reworded_after_a_third_posting(self):
+        self.again(same=False)
+        self.hear(message("$a", "可以", to="$q"))
+        self.again(event_id="$third")
+        self.hear(edit("$a", "還是可以"), edit("$a", "可以！"))
+        self.assertEqual(self.values(), [])
+        self.hear(edit("$a", "不要"))
+        self.assertEqual(self.values(), [("no", 0)])
+
+    def test_new_words_of_an_uncounted_objection_are_reported(self):
+        self.again(same=False)
+        self.hear(message("$a", "不要，標題有錯", to="$q"), edit("$a", "不要，這會刪掉資料"), edit("$a", "不要，這會刪掉資料"))
+        self.assertEqual(len(self.notices()), 2)
+
     def test_an_old_answer_read_again_is_nothing_new(self):
         event = message("$a", "可以", to="$q")
         self.hear(event)
@@ -1671,6 +1698,9 @@ class GitHubChecks(unittest.TestCase):
         files[new][1]["sha"] = "2"
         self.assertFalse(same())
         files[new][1]["sha"] = "1"
+        files[second].append({**picture, "sha": "3"})  # main has another picture there now
+        self.assertFalse(same())
+        files[second].pop()
         files[second][0].pop("patch")  # too large for GitHub to show
         self.assertFalse(same())
         files[second] = [{"filename": f"{n}", "status": "added", "sha": "1"} for n in range(300)]
