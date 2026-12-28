@@ -86,7 +86,7 @@ class Settings:
     held: frozenset[str] = frozenset()
     people: tuple[frozenset[str], ...] = ()
     yes_needed: int = 1
-    active_days: int = 30
+    active_days: int = 3
     objection_minutes: float = 30
     open_per_room: int = 3
     quiet_from: int = 0
