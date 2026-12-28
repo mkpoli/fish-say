@@ -105,8 +105,8 @@ def write(db: sqlite3.Connection, job: str, line: str, *, origin: fr.Origin, rep
             db.execute("UPDATE job_questions SET job=? WHERE event_id=?", (job, answers))
 
 
-def ref_state(ref: str, run: Callable[..., Any] = subprocess.run) -> str:
-    """What GitHub says of an issue or a pull request: open, closed or merged. OSError when it cannot be asked."""
+def ref_state(ref: str, run: Callable[..., Any] = subprocess.run) -> tuple[str, str]:
+    """What GitHub says of an issue or a pull request: open, closed or merged, and its title. OSError when it cannot be asked."""
     repo, _, number = ref.partition("#")
     try:
         done = run(["gh", "api", f"repos/{repo}/issues/{number}"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
@@ -117,14 +117,14 @@ def ref_state(ref: str, run: Callable[..., Any] = subprocess.run) -> str:
     if not isinstance(found, dict) or found.get("state") not in ("open", "closed"):
         raise OSError("GitHub gave no state")
     pull = found.get("pull_request")
-    return "merged" if isinstance(pull, dict) and pull.get("merged_at") else found["state"]
+    return "merged" if isinstance(pull, dict) and pull.get("merged_at") else found["state"], str(found.get("title") or "")
 
 
 class Progress:
     """The listener's part. Whatever asks a server runs in a thread of its own, which never touches the store."""
 
     def __init__(self, store: fr.Store, client: Any, herdr: fr.Herdr, *, bot_id: str, repos: frozenset[str], excluded: re.Pattern[str] | None = None,
-                 owners: Mapping[str, str] | None = None, look: Callable[[str], str] = ref_state, pool: Any = None,
+                 owners: Mapping[str, str] | None = None, look: Callable[[str], tuple[str, str]] = ref_state, pool: Any = None,
                  say: Callable[[str], None] = lambda line: print(line, flush=True)) -> None:
         self.store, self.db, self.client, self.herdr, self.bot_id, self.repos = store, store.db, client, herdr, bot_id, repos
         self.excluded = excluded
@@ -357,12 +357,16 @@ class Progress:
         else:
             self.sent, self.sent_at = mark, at
 
-    def _seen(self, row: sqlite3.Row, done: concurrent.futures.Future[str]) -> None:
+    def _seen(self, row: sqlite3.Row, done: concurrent.futures.Future[tuple[str, str]]) -> None:
         if error := done.exception():
             self.say(f"jobs: {row['ref']}: {error if isinstance(error, OSError) else type(error).__name__}")
             return
+        state, title = done.result()
+        title = fr.clean_line(title, MAX_TITLE)
         with self.db:
-            self.db.execute("UPDATE jobs SET ref_state=? WHERE id=? AND ref=?", (done.result(), row["id"], row["ref"]))
+            # A tab's own title stays. A job named by its number alone is not found by the words of a question.
+            self.db.execute("UPDATE jobs SET ref_state=?, title=CASE WHEN ?<>'' AND title IN (id,ref) THEN ? ELSE title END WHERE id=? AND ref=?",
+                            (state, "" if why_not(title, self.excluded) else title, title, row["id"], row["ref"]))
 
 
 # --- commands ------------------------------------------------------------------------------------
