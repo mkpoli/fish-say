@@ -214,8 +214,8 @@ class Progress:
         if not name or (self._owner(job, question["ref"] or name) or {}).get("agent_status") != "blocked":
             self.blocked.discard(name)
         elif name not in self.blocked:
-            self.blocked.add(name)
             self.store.tell_coordinator(f"job-{name}-blocked", f"Somebody asks in the chat how far {name} is, and its tab waits on a dialog.")
+            self.blocked.add(name)
 
     def _look_at_tabs(self, age: int) -> None:
         """Ask herdr, unless its answer is younger than this. After a failure it is left alone for a minute."""
