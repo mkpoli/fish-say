@@ -1126,6 +1126,19 @@ class Course(Base):
         self.tick()
         self.assertEqual(self.votes._unmarked, {})
 
+    def test_the_last_line_comes_after_a_restart_too(self):
+        self.client.wrote["$q"], self.client.said["$q"], self.github.now = BOT, {"msgtype": "m.text", "body": "新的頁面"}, "MERGED"
+        self.client.fail = True
+        self.tick(6)
+        self.client.fail = False
+        self.make()
+        self.tick()
+        self.assertEqual(len(self.edits()), 1)
+        self.now += 2 * fv.HOUR
+        self.make()
+        self.tick()
+        self.assertEqual(len(self.edits()), 1)
+
     def test_a_closed_question_may_be_asked_again(self):
         self.github.now = "CLOSED"
         self.assertEqual(self.tick(6), "closed")

@@ -586,7 +586,7 @@ class Votes:
         self._tried: dict[int, float] = {}
         self._early: list[tuple[int, set[str], str, dict[str, Any], Callable[..., str]]] = []
         self._polled: dict[int, float] = {}
-        self._unmarked: dict[int, float] = {}  # questions that are over, whose post does not say so yet
+        self._unmarked: dict[int, float]  # questions that are over, whose post does not say so yet
         self._last = 0
         self._started = fr.now_ms()
         self._talk: dict[str, int] = {}
@@ -621,6 +621,9 @@ class Votes:
                 say TEXT NOT NULL DEFAULT '', UNIQUE(event_id, repo, number));
         """)
         self._widen_votes()
+        # Those that ended shortly before a restart: writing the same line twice changes nothing.
+        self._unmarked = {row["id"]: time.monotonic() for row in self.db.execute(
+            "SELECT id FROM asks WHERE state IN ('merged','closed') AND decided>?", (fr.now_ms() - HOUR,))}
 
     def _widen_votes(self) -> None:
         """Let one message answer several questions, in a record made when it could answer only one."""
