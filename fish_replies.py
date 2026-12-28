@@ -731,6 +731,8 @@ class Listener:
             if self.issues:
                 self.issues.hear(room_id, event)
             return
+        if self.votes:
+            self.votes.talked(room_id, event)
         rest = left_out(split_quote(str(content.get("body") or ""))[1]) if event.get("type") == "m.room.message" and "m.new_content" not in content else None
         said = spoken(event)
         # Of a line that is to be left alone only a refusal is still taken, since a merge must not pass over it.

@@ -289,14 +289,28 @@ _WITHDRAWN = {
     "vi": "Câu hỏi này tạm rút lại rồi nên phiếu này không tính nha, có thể sẽ hỏi lại sau~ 🐳",
     "en": "This question was taken back for now, so this vote does not count. It may be asked again later~ 🐳",
 }
+# A reminder goes out once the room has been quiet for ten minutes, in a busy one three hours late at most.
+REMIND_QUIET = 10 * 60_000
+REMIND_LATEST = 3 * HOUR
+
+
+def question_name(ask: Mapping[str, Any]) -> str:
+    """The pull request and the first words of its question. The number stands first, since a bridge cuts what it quotes."""
+    text = re.sub(r"\A\s*(?:@[^，,：:\n]{1,40}[，,：:]\s*)?", "", ask["text"])
+    text = re.split(r"(?<=[。！？!?])|(?<=\.)\s|\n", text, maxsplit=1)[0].strip()
+    most = 40 if re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", text) else 80
+    short = text if len(text) <= most else text[:most].rstrip() + "…"
+    return f"{ask['repo'].split('/')[1]} #{ask['number']}" + (f": {short}" if short else "")
+
+
 _REMIND = {
-    "multi": "還在等大家的意見 · 意見을 기다립니다 · 意見を待ってるよ · Still waiting for opinions: 👍 / 👎 🐳",
-    "zh-Hant": "這一題還在等大家的意見：可以按👍，不要按👎，回覆也可以～ 🐳",
-    "zh-Hans": "这一题还在等大家的意见：可以按👍，不要按👎，回复也可以～ 🐳",
-    "ja": "この件、まだ意見を待ってるよ：よければ👍、だめなら👎、返信でも大丈夫～ 🐳",
-    "ko": "아직 의견을 기다리고 있어요: 찬성 👍, 반대 👎, 답장도 좋아요~ 🐳",
-    "vi": "Việc này vẫn đang chờ ý kiến: đồng ý 👍, không 👎, trả lời cũng được~ 🐳",
-    "en": "Still waiting for opinions on this one: 👍 for yes, 👎 for no, or a reply~ 🐳",
+    "multi": "{what}\n還在等大家的意見 · 意見을 기다립니다 · 意見を待ってるよ · Still waiting for opinions: 👍 / 👎 🐳",
+    "zh-Hant": "{what}\n這一題還在等大家的意見：可以按👍，不要按👎，回覆也可以～ 🐳",
+    "zh-Hans": "{what}\n这一题还在等大家的意见：可以按👍，不要按👎，回复也可以～ 🐳",
+    "ja": "{what}\nこの件、まだ意見を待ってるよ：よければ👍、だめなら👎、返信でも大丈夫～ 🐳",
+    "ko": "{what}\n아직 의견을 기다리고 있어요: 찬성 👍, 반대 👎, 답장도 좋아요~ 🐳",
+    "vi": "{what}\nViệc này vẫn đang chờ ý kiến: đồng ý 👍, không 👎, trả lời cũng được~ 🐳",
+    "en": "{what}\nStill waiting for opinions on this one: 👍 for yes, 👎 for no, or a reply~ 🐳",
 }
 
 
@@ -537,6 +551,8 @@ class Votes:
         self._early: list[tuple[int, set[str], str, dict[str, Any], Callable[..., str]]] = []
         self._polled: dict[int, float] = {}
         self._last = 0
+        self._started = fr.now_ms()
+        self._talk: dict[str, int] = {}
         self.caught_up = False
         self._newcomers: dict[str, float] = {}
         fr.make_tables(self.db, """
@@ -1447,6 +1463,19 @@ class Votes:
                 self._tried[ask["id"]] = time.monotonic()
                 self.say(f"question {ask['id']} waits: {error}")
 
+    def talked(self, room_id: str, event: Mapping[str, Any]) -> None:
+        """Note when somebody last wrote in a room, the bots too. An edit is no new talk."""
+        ts = event.get("origin_server_ts")
+        if event.get("type") in ("m.room.message", "m.sticker") and "m.new_content" not in event["content"] and isinstance(ts, int):
+            self._talk[room_id] = max(self._talk.get(room_id, 0), min(ts, fr.now_ms()))
+
+    def _may_remind(self, ask: sqlite3.Row, now: int) -> bool:
+        due = ask["asked"] + self.settings.remind_hours * HOUR
+        if now < due or self.settings.quiet(now):
+            return False
+        # After a start nothing is known of the talk before it, so the ten minutes begin there.
+        return now - self._talk.get(ask["room_id"], self._started) >= REMIND_QUIET or now >= due + REMIND_LATEST
+
     def _look(self, ask: sqlite3.Row) -> None:
         number, now = ask["id"], fr.now_ms()
         if time.monotonic() - self._tried.get(number, -1e9) < 120:
@@ -1489,11 +1518,11 @@ class Votes:
             return
         waited = self.settings.remind_hours * HOUR
         if not ask["reminded"]:
-            if now - ask["asked"] >= waited and not self.settings.quiet(now):
+            if self._may_remind(ask, now):
                 with self.db:
                     self.db.execute("UPDATE asks SET reminded=? WHERE id=?", (now, number))
                 if verdict == "open":
-                    posted = self._send(ask["room_id"], _REMIND[ask["lang"]], ask["event_id"], scheduled=True)
+                    posted = self._send(ask["room_id"], _REMIND[ask["lang"]].format(what=question_name(ask)), ask["event_id"], scheduled=True)
                     if posted:
                         with self.db:
                             self.db.execute("INSERT OR IGNORE INTO ask_posts VALUES(?,?,'')", (posted, number))
