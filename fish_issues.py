@@ -356,11 +356,12 @@ class Issues:
         return said
 
     def _writer(self, room_id: str, event_id: str) -> str:
-        """The account that wrote the message. A bridge that posts for many people under one account names each in a profile."""
+        """The account that wrote the message. A bridge that posts for many people under one account gives each an ID.
+        A display name alone is not used, since its owner can change it."""
         said = self._said(room_id, event_id)
         content = said.get("content") if isinstance(said.get("content"), dict) else {}
         profile = content.get("com.beeper.per_message_profile")
-        person = profile.get("id") or profile.get("displayname") if isinstance(profile, dict) else ""
+        person = profile.get("id") if isinstance(profile, dict) else ""
         return f"{said['sender']} {person}" if person else said["sender"]
 
     def _name(self, room_id: str, event_id: str) -> str:

@@ -433,6 +433,8 @@ class Opening(Base):
             self.assertEqual(self.issues._writer(ROOM, "$m"), "@z:example.org")
             said["content"]["com.beeper.per_message_profile"] = {"id": "17", "displayname": "Zoe"}
             self.assertEqual(self.issues._writer(ROOM, "$m"), "@z:example.org 17")
+            said["content"]["com.beeper.per_message_profile"].pop("id")
+            self.assertEqual(self.issues._writer(ROOM, "$m"), "@z:example.org")
 
     def test_an_answer_that_was_not_sent_is_sent_later(self):
         self.client.fail = True
