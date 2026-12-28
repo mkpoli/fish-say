@@ -1669,7 +1669,7 @@ class GitHubChecks(unittest.TestCase):
     def setUp(self):
         self.view = {"state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE", "headRefOid": HEAD, "baseRefName": "main",
                      "labels": [], "title": "feat: page", "reviewDecision": "", "changedFiles": 1, "isCrossRepository": False,
-                     "statusCheckRollup": [{"conclusion": "SUCCESS"}, {"conclusion": "NEUTRAL"}], "author": {"login": "me"},
+                     "statusCheckRollup": [{"name": "test", "workflowName": "CI", "conclusion": "SUCCESS"}, {"conclusion": "NEUTRAL"}], "author": {"login": "me"},
                      "reviews": [{"author": {"login": "reviewer"}, "state": "COMMENTED", "body": "", "commit": {"oid": HEAD}}], "comments": []}
         self.files = [{"filename": "app/page.js", "status": "modified", "patch": "@@ -1 +1 @@ x\n-a\n+b", "sha": "s"}]
         self.threads = [{"isResolved": True}]
@@ -1716,6 +1716,22 @@ class GitHubChecks(unittest.TestCase):
         self.view["statusCheckRollup"] = [{"conclusion": "FAILURE"}]
         with self.assertRaisesRegex(fv.VoteError, "check has failed"):
             github.check(REPO, 7, self.settings)
+
+    def test_what_counts_as_a_test_run(self):
+        run = {"name": "test", "workflowName": "CI", "conclusion": "SUCCESS"}
+        rabbit = {"name": "CodeRabbit", "workflowName": "", "conclusion": "SUCCESS"}
+        for checks, words in (([rabbit], "there is no test run"), ([{"context": "CodeRabbit", "state": "SUCCESS"}], "there is no test run"), ([], "there is no test run"),
+                              ([rabbit, {**run, "conclusion": "SKIPPED"}], "was skipped"), ([{**run, "name": "claude-review"}], "there is no test run"),
+                              ([{**run, "name": "analyze", "workflowName": "PR Agent"}], "there is no test run"), ([{**run, "conclusion": "NEUTRAL"}], "gave no result"),
+                              ([{**run, "name": "deploy", "workflowName": "Deploy"}], "there is no test run")):
+            with self.subTest(checks):
+                self.view["statusCheckRollup"] = checks
+                with self.assertRaisesRegex(fv.VoteError, words):
+                    self.check()
+        for workflow, job in (("CI", "test"), ("worker-tests", "test"), ("build", "build"), ("ci", "rust"), ("Test and Deploy", "unit-tests"), ("Deploy", "build")):
+            with self.subTest(workflow=workflow, job=job):
+                self.view["statusCheckRollup"] = [rabbit, {**run, "workflowName": workflow, "name": job}]
+                self.assertEqual(self.check().head, HEAD)
 
     def test_a_ready_pull_request(self):
         self.assertEqual((self.check().head, self.check().public), (HEAD, False))
