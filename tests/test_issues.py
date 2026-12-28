@@ -18,7 +18,7 @@ from test_replies import BOT, IDS, ROOM, Base, message
 
 class FakeGitHub:
     def __init__(self):
-        self.made, self.fail, self.lost = [], 0, 0
+        self.made, self.fail, self.lost, self.closed = [], 0, 0, None
 
     def find(self, repo, mark, since):
         return next((n for n, (r, _, body) in enumerate(self.made, 1) if r == repo and mark in body), 0)
@@ -27,6 +27,8 @@ class FakeGitHub:
         return self.open(place, "", body)
 
     def open(self, repo, title, body):
+        if self.closed is not None:
+            raise fi.Limited(self.closed)
         if self.fail:
             self.fail -= 1
             raise fi.GhError("HTTP 502")
@@ -50,7 +52,7 @@ class Commands(unittest.TestCase):
         return fi.GitHub(run)
 
     def test_the_issue_is_looked_at_before_the_comment(self):
-        github = self.run_with((0, '{"number": 12, "html_url": "https://github.com/A/ids/issues/12"}'), (0, '{"id": 77}'))
+        github = self.run_with((0, '{"number": 12, "html_url": "https://github.com/A/ids/issues/12"}'), (0, 'HTTP/2.0 201 Created\r\n\r\n{"id": 77}'))
         self.assertEqual(github.comment("a/ids#12", "text"), 77)
         self.assertEqual(self.calls[0][0], ["api", "repos/a/ids/issues/12"])
         self.assertIn("repos/a/ids/issues/12/comments", self.calls[1][0])
@@ -88,11 +90,8 @@ class Opening(Base):
         self.github, self.member = FakeGitHub(), "allen"
         self.issues = fi.Issues(self.store, fi.Settings(frozenset({"a/site", "a/ids"})), self.client, bot_id=BOT, github=self.github,
                                 excluded=re.compile("secret project"), name=lambda room, event: self.member,
-                                writer=lambda room, event: self.writer(event), say=self.lines.append, pool=AtOnce())
+                                say=self.lines.append, pool=AtOnce())
         self.listener.issues = self.issues
-
-    def writer(self, event_id):
-        return "@allen:example.org"
 
     def ask(self, event_id="$m", repo="a/ids", title="Card shows the wrong part", body="## Goal\n\n\nFix it.", *, sender=BOT, age=0):
         self.hear({"type": fr.ISSUE_TYPE, "event_id": "$ask", "sender": sender, "origin_server_ts": fr.now_ms() - age,
@@ -188,7 +187,7 @@ class Opening(Base):
         self.work()
         self.assertEqual(self.answers()[-1]["state"], "opened")
         self.github.fail = 99
-        self.ask("$n")
+        self.ask("$n", title="Another wish")
         for _ in range(fi.MAX_TRIES + 1):
             self.soon()
             self.work()
@@ -197,7 +196,7 @@ class Opening(Base):
     def test_an_issue_whose_answer_was_lost_is_found_again(self):
         for at, fails in enumerate((0, fi.MAX_TRIES - 1)):
             self.github.fail, self.github.lost = fails, 1
-            self.ask(f"$m{at}")
+            self.ask(f"$m{at}", title=f"wish {at}")
             for _ in range(fi.MAX_TRIES + 1):
                 self.soon()
                 self.work()
@@ -221,7 +220,7 @@ class Opening(Base):
         with self.assertRaises(KeyboardInterrupt):
             self.ask()
         again = fi.Issues(self.store, self.issues.settings, self.client, bot_id=BOT, github=self.github, name=self.issues.name,
-                          writer=self.issues.writer, pool=AtOnce())
+                          pool=AtOnce())
         for _ in range(3):
             again.tick()
         self.assertEqual((len(self.github.made), self.answers()[-1]["number"]), (1, 1))
@@ -250,7 +249,7 @@ class Opening(Base):
         self.hear({"type": fr.ISSUE_TYPE, "event_id": "$ask", "sender": BOT, "origin_server_ts": fr.now_ms(),
                    "content": {"event_id": "$m", "repo": "a/ids", "title": "t", "body": "b"}})
         self.hear({"type": fr.ISSUE_TYPE, "event_id": "$ask2", "sender": BOT, "origin_server_ts": fr.now_ms(),
-                   "content": {"event_id": "$n", "repo": "a/ids", "title": "t", "body": "b"}})
+                   "content": {"event_id": "$n", "repo": "a/ids", "title": "t", "body": "c"}})
         self.issues.tick()
         self.issues.finish()
         self.assertEqual([(answer["event_id"], answer["state"]) for answer in self.answers()], [("$m", "opened"), ("$n", "opened")])
@@ -334,164 +333,103 @@ class Opening(Base):
         self.work()
         self.assertEqual((self.issues.busy, self.answers()[-1]["number"]), (False, 7))
 
-    def test_too_many_are_held(self):
-        with mock.patch.object(fi, "PER_HOUR", 2):
-            for n in range(3):
-                self.ask(f"$m{n}")
-            self.assertEqual(len(self.github.made), 2)
-            self.assertEqual((self.answers()[-1]["state"], self.answers()[-1]["why"]), ("failed", fi.FULL))
-            said, start = len(self.answers()), fr.now_ms()
-            for minutes, made in ((30, 2), (61, 3)):
-                with mock.patch.object(fr, "now_ms", lambda: start + minutes * 60_000):
-                    self.work()
-                self.assertEqual(len(self.github.made), made)
-        # Told once that it waits, and once that it is open.
-        self.assertEqual([answer["state"] for answer in self.answers()[said:]], ["opened"])
+    def waits(self):
+        return [answer for answer in self.answers() if answer.get("waits")]
 
-    def test_newer_wishes_do_not_pass_those_that_wait(self):
-        opened = lambda: [row[0] for row in self.store.db.execute("SELECT event_id FROM issues WHERE state='opened' ORDER BY opened, id")]
-        start = fr.now_ms()
-        with mock.patch.object(fi, "PER_HOUR", 1):
-            for hour in range(4):
-                with mock.patch.object(fr, "now_ms", lambda: start + hour * 3_660_000):
-                    # Both are there before the listener looks for work.
-                    for n in range(2):
-                        self.issues.hear("!r:example.org", {"sender": BOT, "origin_server_ts": fr.now_ms(), "content": {
-                            "event_id": f"$h{hour}n{n}", "repo": "a/ids", "title": "t", "body": "b"}})
-                    for _ in range(12):
-                        self.issues.tick()
-        self.assertEqual(opened(), ["$h0n0", "$h0n1", "$h1n0", "$h1n1"])
+    def at(self, minutes):
+        return mock.patch.object(fr, "now_ms", lambda: self.start + minutes * 60_000)
 
-    def test_the_row_of_the_waiting_has_an_end(self):
-        with mock.patch.object(fi, "PER_HOUR", 1), mock.patch.object(fi, "PER_DAY", 2):
-            for n in range(4):
-                self.ask(f"$m{n}")
-        self.assertEqual([answer["state"] for answer in self.answers()], ["opened", "failed", "failed", "refused"])
+    def test_there_is_no_limit(self):
+        for n in range(150):
+            self.ask(f"$m{n}", title=f"wish {n}")
+        self.assertEqual((len(self.github.made), {answer["state"] for answer in self.answers()}), (150, {"opened"}))
 
-    def test_a_higher_limit_lets_the_waiting_go_after_a_restart(self):
-        with mock.patch.object(fi, "PER_DAY", 1):
-            self.ask("$m0")
-            self.ask("$m1")
-            self.assertEqual(len(self.github.made), 1)
-        self.work()
-        self.assertEqual(len(self.github.made), 1)
-        old = self.issues
-        self.issues = fi.Issues(self.store, old.settings, self.client, bot_id=BOT, github=self.github, name=old.name, writer=old.writer, pool=old.pool,
-                                say=lambda line: None)
-        self.work()
+    def test_a_refusal_of_github_waits_without_end_and_in_order(self):
+        self.start, self.github.closed = fr.now_ms(), 0
+        for n in range(3):
+            self.ask(f"$m{n}", title=f"wish {n}")
+        for minutes in range(1, 3 * 24 * 60, 13):
+            with self.at(minutes):
+                self.work()
+        self.assertEqual((self.github.made, {answer["state"] for answer in self.answers()}), ([], {"failed"}))
+        self.github.closed = None
+        with self.at(4 * 24 * 60):
+            for _ in range(3):
+                self.work()
+        self.assertEqual([title for _, title, _ in self.github.made], ["wish 0", "wish 1", "wish 2"])
+        self.assertEqual([answer["event_id"] for answer in self.answers() if answer["state"] == "opened"], ["$m0", "$m1", "$m2"])
+
+    def test_the_room_hears_of_waiting_after_ten_minutes_and_once_an_hour(self):
+        self.start, self.github.closed = fr.now_ms(), 7200
+        self.ask("$m0", title="wish 0")
+        self.ask("$m1", title="wish 1")
+        for minutes, told in ((9, 0), (11, 2), (30, 2)):
+            with self.at(minutes):
+                self.work()
+            self.assertEqual(len(self.waits()), told, minutes)
+        self.assertEqual([(a["state"], a["limit"], a["first"], a["why"]) for a in self.waits()], [("failed", "github", True, fi.FULL), ("failed", "github", False, fi.FULL)])
+        self.assertLess(abs(self.waits()[0]["until"] - self.start - 7_200_000), 60_000)
+        with self.at(90):
+            self.ask("$m2", title="wish 2")
+        with self.at(101):
+            self.work()
+        self.assertTrue(self.waits()[-1]["first"])
+
+    def test_a_short_wait_is_not_mentioned(self):
+        self.start, self.github.closed = fr.now_ms(), 60
+        self.ask()
+        self.github.closed = None
+        with self.at(2):
+            self.work()
+        self.assertEqual([answer["state"] for answer in self.answers()], ["opened"])
+
+    def test_nothing_is_asked_before_the_time_github_named(self):
+        self.start, self.github.closed = fr.now_ms(), 600
+        self.ask("$m0", title="wish 0")
+        self.github.closed = None
+        self.ask("$m1", title="wish 1")
+        with self.at(9):
+            self.work()
+        self.assertEqual(self.github.made, [])
+        with self.at(10.1):
+            self.work()
         self.assertEqual(len(self.github.made), 2)
 
-    def test_the_coordinator_hears_once_a_day_that_room_runs_out(self):
-        told = lambda: [row for row in self.store.inbox(everything=True) if row["notice"]]
-        start = fr.now_ms()
-        with mock.patch.object(fi, "TELL_AT", 2):
-            for n, (hours, notices) in enumerate(((0, 0), (1, 1), (2, 1), (26, 1), (27, 2))):
-                with mock.patch.object(fr, "now_ms", lambda: start + hours * 3_600_000):
-                    self.ask(f"$m{n}", title="secret words")
-                    self.assertEqual(len(told()), notices)
-        self.assertEqual({row["coordinator"] for row in told()}, {1})
-        self.assertIn("2 of 100", told()[0]["notice"])
-        self.assertNotIn("secret", told()[0]["notice"])
-
-    def test_one_member_cannot_fill_the_day(self):
-        self.writer = lambda event: "@b:example.org" if "b" in event else "@a:example.org"
-        start = fr.now_ms()
-        with mock.patch.object(fi, "MEMBER_DAY", 2):
-            for event in ("$a1", "$a2", "$a3", "$b1"):
-                self.ask(event, title=event[1:])
-            self.assertEqual([title for _, title, _ in self.github.made], ["a1", "a2", "b1"])
-            self.assertEqual([answer["state"] for answer in self.answers()], ["opened", "opened", "failed", "opened"])
-            self.ask("$a4")
-            self.ask("$a5")
-            self.assertIn("this member", self.answers()[-1]["why"])
-            self.ask("$b2", title="b2")
-            self.assertEqual(self.github.made[-1][1], "b2")
-            with mock.patch.object(fr, "now_ms", lambda: start + fi.DAY + 60_000):
+    def test_the_coordinator_hears_of_it_once(self):
+        self.start, self.github.closed = fr.now_ms(), 0
+        self.ask(title="secret words")
+        for minutes in range(1, 300, 7):
+            with self.at(minutes):
                 self.work()
-            self.assertIn("a3", [title for _, title, _ in self.github.made])
+        (told,) = [row for row in self.store.inbox(everything=True) if row["notice"]]
+        self.assertEqual(told["coordinator"], 1)
+        self.assertNotIn("secret", told["notice"])
 
-    def test_one_member_cannot_fill_the_hour(self):
-        self.writer = lambda event: "@b:example.org" if "b" in event else "@a:example.org"
-        start = fr.now_ms()
-        with mock.patch.object(fi, "MEMBER_HOUR", 2):
-            for event in ("$a1", "$a2", "$a3", "$a4", "$b1"):
-                self.ask(event, title=event[1:])
-            self.assertEqual([title for _, title, _ in self.github.made], ["a1", "a2", "b1"])
-            waits = [answer for answer in self.answers() if answer.get("waits")]
-            self.assertEqual([(a["event_id"], a["state"], a["limit"], a["first"]) for a in waits],
-                             [("$a3", "failed", "member-hour", True), ("$a4", "failed", "member-hour", False)])
-            self.assertLess(abs(waits[0]["until"] - start - fi.HOUR), 60_000)
-            self.assertNotIn("@a", str(waits))
-            with mock.patch.object(fr, "now_ms", lambda: start + fi.HOUR + 60_000):
+    def test_the_same_text_in_the_same_place_is_written_once(self):
+        self.ask("$m0")
+        self.ask("$m1")
+        self.ask("$m2", repo="a/site")
+        self.assertEqual([repo for repo, _, _ in self.github.made], ["a/ids", "a/site"])
+        self.assertEqual([(answer["event_id"], answer["number"]) for answer in self.answers()], [("$m0", 1), ("$m1", 1), ("$m2", 2)])
+
+    def test_the_same_text_waits_for_the_first(self):
+        self.start, self.github.closed = fr.now_ms(), 60
+        self.ask("$m0")
+        self.ask("$m1")
+        self.github.closed = None
+        for minutes in (2, 3):
+            with self.at(minutes):
                 self.work()
-                self.work()
-            self.assertEqual([title for _, title, _ in self.github.made], ["a1", "a2", "b1", "a3", "a4"])
+        self.assertEqual((len(self.github.made), [answer["number"] for answer in self.answers()]), (1, [1, 1]))
 
-    def test_a_limit_is_marked_first_until_an_answer_arrives(self):
-        with mock.patch.object(fi, "MEMBER_HOUR", 1):
-            self.ask("$m0")
-            request, self.client.request = self.client.request, lambda *_, **__: (403, b"{}")
-            self.ask("$m1")
-            self.client.request = request
-            self.ask("$m2")
-            self.ask("$m2")  # asked again: the answer is repeated, the news is not
-            self.soon()
-            self.work()
-        waits = [(answer["event_id"], answer["first"]) for answer in self.answers() if answer.get("waits")]
-        self.assertEqual(waits, [("$m2", True), ("$m2", False), ("$m1", False)])
-        self.assertTrue(all(answer["until"] > fr.now_ms() for answer in self.answers() if answer.get("waits")))
-
-    def test_an_answer_after_a_restart_still_carries_the_time(self):
-        with mock.patch.object(fi, "PER_HOUR", 1):
-            for n in range(3):
-                self.ask(f"$m{n}")
-            with self.store.db:
-                self.store.db.execute("UPDATE issues SET told=0, tell=0, next=0 WHERE state='late'")
-            sent = len(self.answers())
-            self.issues.tick()
-        self.assertGreater(self.answers()[sent]["until"], fr.now_ms())
-
-    def test_a_stop_does_not_lose_the_line_to_the_coordinator(self):
-        with mock.patch.object(fi, "PER_HOUR", 1):
-            self.ask("$m0")
-            with mock.patch.object(self.store, "tell_coordinator", side_effect=RuntimeError), self.assertRaises(RuntimeError):
-                self.ask("$m1")
-            self.work()
-        self.assertEqual(len([row for row in self.store.inbox(everything=True) if row["notice"]]), 1)
-
-    def test_the_coordinator_hears_of_a_limit_once_while_it_runs(self):
-        told = lambda: [row["notice"] for row in self.store.inbox(everything=True) if row["notice"]]
-        self.writer = lambda event: f"@{event[1]}:example.org"
-        start = fr.now_ms()
-        with mock.patch.object(fi, "PER_HOUR", 2):
-            # The two pieces of room come back at different times.
-            for n, (minutes, event) in enumerate(((0, "$a1"), (20, "$a2"), (21, "$a3"), (22, "$b1"), (61, "$c1"), (62, "$a4"), (90, "$a5"))):
-                with mock.patch.object(fr, "now_ms", lambda: start + minutes * 60_000):
-                    self.ask(event)
-                    self.work()
-                self.assertEqual(len(told()), 0 if n < 2 else 1 if n < 6 else 2, event)
-        self.assertIn("2 an hour", told()[0])
-        self.assertNotIn("@", told()[0])
-        first = {answer["event_id"]: answer["first"] for answer in self.answers() if answer.get("waits")}
-        # Each member reads it once in the hour.
-        self.assertEqual(first, {"$a3": True, "$b1": True, "$c1": True, "$a4": False, "$a5": True})
-
-    def test_a_writer_that_cannot_be_looked_up_now_is_asked_again(self):
-        def fails(event):
-            raise fi.GhError("chat server: HTTP 502")
-        self.writer = fails
-        self.ask()
-        self.assertEqual((self.github.made, self.answers()), ([], []))
-        del self.writer
-        self.soon()
-        self.work()
-        self.assertEqual(len(self.github.made), 1)
-
-        def missing(event):
-            raise fi.Refused("the member's message is not in this room")
-        self.writer = missing
-        self.ask("$other")
-        self.assertEqual((len(self.github.made), self.answers()[-1]["state"]), (1, "refused"))
+    def test_a_program_that_goes_round_is_stopped(self):
+        for n in range(fi.LOOP + 5):
+            self.ask("$m", repo=f"a/ids#{n + 1}", title="Comment", body=f"text {n}")
+        self.assertEqual(len(self.github.made), fi.LOOP)
+        self.assertEqual([answer["state"] for answer in self.answers()[-5:]], ["refused"] * 5)
+        self.assertEqual(len([row for row in self.store.inbox(everything=True) if "is stopped" in (row["notice"] or "")]), 1)
+        self.ask("$another", title="a member's next wish")
+        self.assertEqual(len(self.github.made), fi.LOOP + 1)
 
     def test_the_writer_is_an_account(self):
         said = message("$m", "x", sender="@z:example.org")
@@ -522,16 +460,35 @@ class Opening(Base):
 
 
 class Command(unittest.TestCase):
-    def test_the_text_is_no_argument(self):
-        ran = []
+    def answers(self, code, out, error=""):
+        self.ran = []
 
         def run(command, **more):
-            ran.append((command, more["input"]))
-            return subprocess.CompletedProcess(command, 0, "https://github.com/a/ids/issues/12\n", "")
-        self.assertEqual(fi.GitHub(run).open("a/ids", "--web", "body"), 12)
-        self.assertEqual(ran[0][1], "body")
-        self.assertEqual(ran[0][0][:5], ["gh", "issue", "create", "-R", "a/ids"])
-        self.assertIn("--title=--web", ran[0][0])
+            self.ran.append((command, more["input"]))
+            return subprocess.CompletedProcess(command, code, out, error)
+        return fi.GitHub(run)
+
+    def test_the_text_is_no_argument(self):
+        self.assertEqual(self.answers(0, 'HTTP/2.0 201 Created\r\nX: 1\r\n\r\n{"number": 12}').open("a/ids", "--web", "body"), 12)
+        self.assertEqual(json.loads(self.ran[0][1]), {"title": "--web", "body": "body"})
+        self.assertEqual(self.ran[0][0], ["gh", "api", "--include", "--method", "POST", "repos/a/ids/issues", "--input", "-"])
+
+    def test_a_refusal_names_its_end(self):
+        reset = fr.now_ms() // 1000 + 900
+        for head, body, wait in (("HTTP/2.0 403 Forbidden\r\nRetry-After: 120", "{}", 120), ("HTTP/2.0 429 Too Many Requests\r\nretry-after: 7", "{}", 7),
+                                 (f"HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: {reset}", "{}", 900),
+                                 ("HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 80", '{"message": "You have exceeded a secondary rate limit"}', 0)):
+            with self.subTest(head), self.assertRaises(fi.Limited) as caught:
+                self.answers(1, f"{head}\r\n\r\n{body}", "gh: HTTP 403").open("a/ids", "t", "b")
+            self.assertAlmostEqual(caught.exception.wait, wait, delta=2)
+        with self.assertRaises(fi.Limited):
+            self.answers(1, "", "gh: API rate limit exceeded (HTTP 403)").find("a/ids", "x", 0)
+
+    def test_another_refusal_is_no_limit(self):
+        for head in ("HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 80", "HTTP/2.0 502 Bad Gateway"):
+            with self.subTest(head), self.assertRaises(fi.GhError) as caught:
+                self.answers(1, head + '\r\n\r\n{"message": "Resource not accessible"}', "gh: HTTP 403").open("a/ids", "t", "b")
+            self.assertNotIsInstance(caught.exception, fi.Limited)
 
     def test_settings(self):
         self.assertIsNone(fi.Settings.load(None))
