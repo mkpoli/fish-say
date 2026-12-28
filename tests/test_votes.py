@@ -1327,6 +1327,17 @@ class EarlierPostings(Base):
         self.hear(edit("$a", "可以"))
         self.assertEqual(self.values(), [])
 
+    def test_the_first_posting_is_remembered_through_a_third(self):
+        self.again(same=False)
+        self.hear(message("$a", "#7 不要", to="$q"))
+        second = self.q
+        self.again(same=False, event_id="$third")
+        self.votes.db.execute("INSERT INTO same_change VALUES(?,?)", (second, self.q))
+        self.hear(edit("$a", "不要，頁尾有錯"))
+        self.assertEqual(self.verdict(), "no")
+        self.hear(edit("$a", "#7 可以"))
+        self.assertEqual(self.verdict(), "open")
+
     def test_an_objection_to_the_same_change_can_be_reworded_into_a_yes(self):
         self.again()
         self.hear(message("$a", "不要", to="$q"), edit("$a", "可以"))

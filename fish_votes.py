@@ -699,9 +699,10 @@ class Votes:
         """Whether a message may become a yes to this question by an edit: every earlier posting it is known to have
         answered showed the same change."""
         postings = [row[0] for row in self.db.execute(
-            "SELECT posting FROM earlier_answers WHERE event_id=? AND ask=? UNION SELECT a.id FROM votes v JOIN asks a ON a.id=v.ask "
-            "WHERE v.event_id=? AND a.repo=? AND a.number=? AND a.id<?",
-            (event_id, ask["id"], event_id, ask["repo"], ask["number"], ask["id"]))]
+            "SELECT e.posting FROM earlier_answers e JOIN asks a ON a.id=e.posting WHERE e.event_id=:event AND a.repo=:repo "
+            "AND a.number=:number AND a.id<:ask UNION SELECT a.id FROM votes v JOIN asks a ON a.id=v.ask WHERE v.event_id=:event "
+            "AND a.repo=:repo AND a.number=:number AND a.id<:ask",
+            {"event": event_id, "repo": ask["repo"], "number": ask["number"], "ask": ask["id"]})]
         return all(self._carries(self.ask(posting), ask) for posting in postings)
 
     def _pass_on(self, old: sqlite3.Row, vote: Mapping[str, Any] | sqlite3.Row, value: str, text: str) -> None:
