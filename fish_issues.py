@@ -236,7 +236,6 @@ class Issues:
         self.job: tuple[int, concurrent.futures.Future[Any]] | None = None
         # GitHub takes nothing before this, and how often in a row it said so. Both outlast a restart.
         self.closed_until, self.closed_times = (int(store.setting(name) or 0) for name in ("github_closed_until", "github_closed_times"))
-        self.mentioned: dict[str, int] = {}  # when a room was last told that something waits
         make_tables(self.db)
 
     def hear(self, room_id: str, event: Mapping[str, Any]) -> None:
@@ -322,7 +321,8 @@ class Issues:
         try:
             opened = done.result()
         except Refused as error:
-            self._set(row, state="refused", why=str(error), told=0, next=0)
+            # Nothing was written, now or in an earlier try, which is looked for first. Better words begin anew.
+            self._set(row, state="refused", why=str(error), tries=0, told=0, next=0)
         except ChatDown as error:
             # The name of the member could not be looked up, so this was no try either.
             self.say(f"issue for {row['repo']} waits: {error}")
@@ -369,7 +369,7 @@ class Issues:
             return f"the text holds {found}"
         if self.excluded and any(self.excluded.search(read) for read in fr.readings(text)):
             return "the text names a project that is kept apart"
-        if not row["tries"] and self.db.execute("SELECT count(*) FROM issues WHERE event_id=? AND id<? AND state<>'refused'",
+        if not row["tries"] and self.db.execute("SELECT count(*) FROM issues WHERE event_id=? AND (state='opened' OR id<? AND state<>'refused')",
                                                 (row["event_id"], row["id"])).fetchone()[0] >= LOOP:
             if self.store.setting("issue_loop") != row["event_id"]:
                 self.store.set(issue_loop=row["event_id"])
@@ -405,7 +405,7 @@ class Issues:
         if waits:
             # `first` marks the one answer in an hour in which the room reads that GitHub takes nothing.
             content |= {"waits": True, "until": max(self.closed_until, fr.now_ms()), "limit": "github",
-                        "first": fr.now_ms() - self.mentioned.get(row["room_id"], -HOUR) >= HOUR}
+                        "first": fr.now_ms() - int(self.store.setting(f"github_said {row['room_id']}") or 0) >= HOUR}
         path = f"/_matrix/client/v3/rooms/{urllib.parse.quote(row['room_id'], safe='')}/send/{fr.ISSUE_STATE_TYPE}/{uuid.uuid4().hex}"
         try:
             status, _ = self.client.request("PUT", path, data=json.dumps(content).encode(), content_type="application/json", timeout=3.0)
@@ -419,4 +419,4 @@ class Issues:
             return
         self._set(row, told=1)
         if waits and content["first"]:
-            self.mentioned[row["room_id"]] = fr.now_ms()
+            self.store.set(**{f"github_said {row['room_id']}": str(fr.now_ms())})
