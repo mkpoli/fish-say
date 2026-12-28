@@ -36,9 +36,12 @@ class Settings:
         try:
             if set(raw) != {"browser"}:
                 raise ValueError
-            return cls(fu.folder_path(raw["browser"]))
+            browser = fu.folder_path(raw["browser"])
+            if Path.home().resolve().is_relative_to(browser.parent):
+                raise ValueError  # The unit sees the browser's folder.
+            return cls(browser)
         except ValueError:
-            raise ValueError("[looks] takes browser, the absolute path of a headless Chromium") from None
+            raise ValueError("[looks] takes browser, the absolute path of a headless Chromium in a folder of its own") from None
 
 
 class Looks(fu.Work):
@@ -88,7 +91,7 @@ class Looks(fu.Work):
             text, links = str(seen["text"]), [[str(name)[:80], str(href)[:300]] for name, href in seen["links"]][:80]
         except (ValueError, KeyError, TypeError):
             raise fu.Failed("tool") from None
-        if not fish_look.readable(answer["page"].split("#")[0]):
+        if not fish_look.readable(answer["page"]):
             raise fu.Failed("invalid")
 
         def size(value: Any) -> int:
@@ -97,11 +100,14 @@ class Looks(fu.Work):
         while links and size(links) > MAX_ANSWER // 4:
             links.pop()
         room = MAX_ANSWER - size(links) - size(answer)
-        kept = json.dumps(text, ensure_ascii=False).encode()[1:-1][:room].decode(errors="ignore")
-        if len(kept.encode()) >= room - 4:
-            # Cut at a line, which never ends within an escape.
-            kept, answer["whole"] = kept[:kept.rfind("\\n") if "\\n" in kept else 0], False
-        answer.update(text=json.loads(f'"{kept}"'), links=links, chars=len(text))
+        kept, used = [], 0
+        for line in text.split("\n"):
+            used += size(line)  # with its two quotation marks, which is what the end of a line takes
+            if used > room:
+                answer["whole"] = False
+                break
+            kept.append(line)
+        answer.update(text="\n".join(kept), links=links, chars=len(text))
         if not request["picture"]:
             return answer, None
         png = fu.read_file(folder / "look.png", MAX_BYTES)

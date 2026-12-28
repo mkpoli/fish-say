@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import concurrent.futures
 import contextlib
 import ipaddress
 import json
@@ -23,6 +22,7 @@ import signal
 import socket
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -42,7 +42,9 @@ MAX_URL = 1000
 CACHE_BYTES = 400 * 1024 * 1024
 MAX_TEXT, MAX_LINKS = 200_000, 200
 # Parts of a site that need a sign-in, belong to its keepers or answer programs. A page may read data there; it is not opened itself.
-_CLOSED_RE = re.compile(r"/(?:admin|account|login|log-in|signin|sign-in|logout|auth|oauth|settings|drafts?|inbox|moderation|api)(?:/|$)", re.IGNORECASE)
+_CLOSED_RE = re.compile(r"/(?:admin|account|login|log-in|signin|sign-in|logout|auth|oauth|settings|drafts?|inbox|moderation|api)(?:[/.;\s]|$)", re.IGNORECASE)
+
+_ODD_RE = re.compile(r"[\x00-\x20\x7f\\]")
 
 # What a visitor sees, line by line: hidden parts are left out, a drawn character is given by its label, and the state of
 # buttons and fields is written beside them, since that is where the filters of an address show.
@@ -106,6 +108,10 @@ class Failed(Exception):
         self.code = code
 
 
+class Rejected(Failed):
+    """The browser refused one command."""
+
+
 def readable(url: str) -> bool:
     """Whether this is an open page of a listed site."""
     try:
@@ -113,25 +119,32 @@ def readable(url: str) -> bool:
         port = parts.port
     except ValueError:
         return False
-    path = urllib.parse.unquote(parts.path)
+    path = parts.path + (f"/{parts.fragment}" if parts.fragment.startswith(("/", "!")) else "")
+    while (plain := urllib.parse.unquote(path)) != path:
+        path = plain
     return (parts.scheme == SCHEME and parts.hostname in HOSTS and port in (None, PORT) and "@" not in parts.netloc and len(url) <= MAX_URL
-            and not re.search(r"[\s\x00-\x1f\x7f\\]", url) and not _CLOSED_RE.search(path))
+            and not _ODD_RE.search(url) and not re.search(r"[\x00-\x1f\x7f\\]", path) and not _CLOSED_RE.search(path))
 
 
 def public_addresses() -> dict[str, str]:
     """Each listed host with the address it has now. One that is not on the open internet is left out."""
-    def look_up(host: str) -> str:
+    def look_up(host: str) -> None:
         with contextlib.suppress(OSError, ValueError):
             for *_, found in socket.getaddrinfo(host, PORT, socket.AF_INET, socket.SOCK_STREAM):
-                if ipaddress.ip_address(found[0]).is_global:
-                    return found[0]
-        return ""
+                address = ipaddress.ip_address(found[0])
+                if address.is_global and not address.is_multicast:
+                    known[host] = found[0]
+                    return
 
-    pool = concurrent.futures.ThreadPoolExecutor(len(HOSTS))
-    asked = {host: pool.submit(look_up, host) for host in sorted(HOSTS)}
-    concurrent.futures.wait(asked.values(), timeout=8)
-    pool.shutdown(wait=False, cancel_futures=True)
-    return {host: address for host, work in asked.items() if work.done() and (address := work.result())}
+    known: dict[str, str] = {}
+    # A name server that does not answer must not hold the program at its end.
+    asked = [threading.Thread(target=look_up, args=(host,), daemon=True) for host in sorted(HOSTS)]
+    for one in asked:
+        one.start()
+    until = time.monotonic() + 8
+    for one in asked:
+        one.join(max(0.0, until - time.monotonic()))
+    return dict(known)
 
 
 def allowed(method: str, url: str) -> bool:
@@ -140,7 +153,7 @@ def allowed(method: str, url: str) -> bool:
         return True
     try:
         parts = urllib.parse.urlsplit(url)
-        return method in ("GET", "HEAD") and parts.scheme == SCHEME and parts.hostname in HOSTS and parts.port in (None, PORT)
+        return method in ("GET", "HEAD") and not _ODD_RE.search(url) and "@" not in parts.netloc and parts.scheme == SCHEME and parts.hostname in HOSTS and parts.port in (None, PORT)
     except ValueError:
         return False
 
@@ -189,11 +202,12 @@ class Browser:
     """One Chromium, spoken to over two pipes, so that no port is open."""
 
     def __init__(self, line: list[str], until: float) -> None:
-        self.until, self.number, self.rest, self.answers = until, 0, b"", {}
-        self.open: set[str] = set()
+        self.until, self.number, self.rest = until, 0, b""
+        self.asked, self.answers = 0, {}  # the one command whose answer is waited for
+        self.open: dict[str, str | None] = {}  # what the text can wait for, with the session it belongs to
         self.frame = ""  # the page's main frame, which bears the number of its target
         self.status = 0
-        self.refused: list[str] = []
+        self.refused: set[str] = set()
         self.gone = False
         theirs_in, self.out = os.pipe()
         self.inn, theirs_out = os.pipe()
@@ -205,6 +219,8 @@ class Browser:
         try:
             self.pid = os.posix_spawn(line[0], line, dict(os.environ), file_actions=actions, setpgroup=0)
         except OSError as error:
+            os.close(self.inn)
+            os.close(self.out)
             raise Failed(4, f"the browser did not start: {type(error).__name__}") from None
         finally:
             for fd in (theirs_in, theirs_out, null, *high):
@@ -230,12 +246,13 @@ class Browser:
         return self.number
 
     def ask(self, method: str, params: dict[str, Any] | None = None, session: str | None = None) -> dict[str, Any]:
-        number = self.say(method, params, session)
+        self.asked = number = self.number + 1
+        self.say(method, params, session)
         while number not in self.answers:
             self.listen(1.0)
         answer = self.answers.pop(number)
         if "error" in answer:
-            raise Failed(4, f"{method}: {str(answer['error'].get('message'))[:200]}")
+            raise Rejected(4, f"{method}: {str(answer['error'].get('message'))[:200]}")
         return answer.get("result") or {}
 
     def listen(self, seconds: float) -> None:
@@ -252,20 +269,29 @@ class Browser:
         for line in lines:
             self._hear(json.loads(line))
 
+    def _refuse(self, what: str) -> None:
+        if len(self.refused) < 100:
+            self.refused.add(what)
+
     def _hear(self, said: dict[str, Any]) -> None:
         if "id" in said:
-            self.answers[said["id"]] = said
+            if said["id"] == self.asked:
+                self.answers[said["id"]] = said
             return
         method, params, session = said.get("method"), said.get("params") or {}, said.get("sessionId")
         if method == "Fetch.requestPaused":
             request = params["request"]
             top = params.get("resourceType") == "Document" and params.get("frameId") == self.frame
-            if allowed(request["method"], request["url"]) and (not top or request["url"] == "about:blank" or readable(request["url"].split("#")[0])):
-                self.say("Fetch.continueRequest", {"requestId": params["requestId"]}, session)
+            page = params.get("resourceType") == "Document"
+            if allowed(request["method"], request["url"]) and (not page or request["url"].startswith("about:") or readable(request["url"])):
+                # Files may come from the cache; the page itself is asked for anew.
+                fresh = {"headers": [*({"name": name, "value": value} for name, value in request["headers"].items() if name.lower() != "cache-control"),
+                                     {"name": "Cache-Control", "value": "no-cache"}]} if page else {}
+                self.say("Fetch.continueRequest", {"requestId": params["requestId"], **fresh}, session)
             else:
                 if top:
                     self.gone = True
-                self.refused.append(f"{request['method']} {(urllib.parse.urlsplit(request['url']).hostname or '')[:100]}")
+                self._refuse(f"{request['method']} {(urllib.parse.urlsplit(request['url']).hostname or '')[:100]}")
                 self.say("Fetch.failRequest", {"requestId": params["requestId"], "errorReason": "BlockedByClient"}, session)
         elif method == "Target.attachedToTarget":
             # A worker or an inner page begins only when its requests are looked at too. What outlives a page never begins.
@@ -274,7 +300,7 @@ class Browser:
                 self.say("Runtime.runIfWaitingForDebugger", {}, inner)
                 return
             if kind not in ("iframe", "worker"):
-                self.refused.append(kind[:40])
+                self._refuse(kind[:40])
                 self.say("Target.closeTarget", {"targetId": target})
                 return
             for name, more in GUARDS:
@@ -287,17 +313,29 @@ class Browser:
             self.say("Runtime.runIfWaitingForDebugger", {}, inner)
         elif method == "Network.requestWillBeSent":
             if params.get("type") in WEIGHTY:
-                self.open.add(params["requestId"])
+                self.open[params["requestId"]] = session
         elif method == "Network.webSocketCreated":
-            self.refused.append("websocket")
+            self._refuse("websocket")
         elif method in ("Network.loadingFinished", "Network.loadingFailed"):
-            self.open.discard(params["requestId"])
+            self.open.pop(params["requestId"], None)
+        elif method == "Target.detachedFromTarget":
+            self.open = {number: of for number, of in self.open.items() if of != params.get("sessionId")}
         elif method == "Network.responseReceived" and params.get("type") == "Document" and params.get("frameId") == self.frame:
             self.status = int(params["response"]["status"])
         elif method in ("Inspector.targetCrashed", "Target.targetCrashed"):
             raise Failed(4, "the page used too much memory")
         elif method == "Page.javascriptDialogOpening":
             self.say("Page.handleJavaScriptDialog", {"accept": False}, session)
+
+
+def read(browser: Browser, page: str) -> dict[str, Any] | None:
+    """What stands on the page now. It is read in a world of its own, which the page's scripts cannot change."""
+    with contextlib.suppress(Rejected):
+        world = browser.ask("Page.createIsolatedWorld", {"frameId": browser.frame, "worldName": "reader"}, page)["executionContextId"]
+        value = (browser.ask("Runtime.evaluate", {"expression": _READ, "contextId": world, "returnByValue": True}, page).get("result") or {}).get("value")
+        if isinstance(value, str):
+            return json.loads(value)
+    return None  # The page changed at that moment.
 
 
 def look(browser: Browser, url: str, picture: bool, seconds: float = SECONDS) -> tuple[dict[str, Any], bytes]:
@@ -320,24 +358,26 @@ def look(browser: Browser, url: str, picture: bool, seconds: float = SECONDS) ->
         raise Failed(4, f"the page did not open: {gone}")
     last, since, seen = "", time.monotonic(), {}
     while True:
-        browser.listen(0.25)
-        found = browser.ask("Runtime.evaluate", {"expression": _READ, "returnByValue": True}, page)
+        pause = time.monotonic() + 0.25
+        while time.monotonic() < pause:
+            browser.listen(pause - time.monotonic())
+        found = read(browser, page)
         if browser.gone:
             raise Failed(2, "the page leads to an address that is not read")
         now = time.monotonic()
-        if isinstance(value := (found.get("result") or {}).get("value"), str):
-            seen = json.loads(value)
+        if found:
+            seen = found
             if seen["text"] != last or browser.open or not seen["ready"]:
                 last, since = seen["text"], now
             elif now - since >= STILL and seen["text"]:
                 break
         if now - begun >= seconds:
             break
-    if not seen or not readable(seen["url"].split("#")[0]):
+    if not seen or not readable(seen["url"]):
         raise Failed(2 if seen else 4, "the page leads to an address that is not read" if seen else "the page could not be read")
     answer = {"url": seen["url"], "status": browser.status, "title": seen["title"][:300], "text": seen["text"][:MAX_TEXT],
               "whole": now - begun < seconds and len(seen["text"]) <= MAX_TEXT, "links": seen["links"][:MAX_LINKS],
-              "refused": sorted(set(browser.refused))[:20], "seconds": round(now - begun, 1)}
+              "refused": sorted(browser.refused)[:20], "seconds": round(now - begun, 1)}
     png = b""
     if picture:
         png = base64.b64decode(browser.ask("Page.captureScreenshot", {"format": "png"}, page)["data"])

@@ -50,6 +50,9 @@ class Program:
         self.line, self.stdin, self.code = line, io.BytesIO(), None
         self.out = Path(line[line.index("--out") + 1])
 
+    def wait(self, _):
+        return self.code
+
     def poll(self):
         return self.code
 
@@ -333,7 +336,7 @@ class Setting(unittest.TestCase):
     def test_it_is_off_without_a_table_and_strict_with_one(self):
         self.assertIsNone(fl.Settings.load(None))
         self.assertEqual(fl.Settings.load({"browser": "/opt/chrome/chrome"}).browser, Path("/opt/chrome/chrome"))
-        for wrong in ({}, {"browser": "chrome"}, {"browser": "/opt/a:b"}, {"browser": 5}, {"browser": "/opt/chrome", "hosts": ["example.org"]}):
+        for wrong in ({}, {"browser": "chrome"}, {"browser": "/opt/a:b"}, {"browser": 5}, {"browser": str(Path.home() / "chrome")}, {"browser": "/chrome"}, {"browser": "/opt/chrome", "hosts": ["example.org"]}):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 fl.Settings.load(wrong)
 
@@ -341,13 +344,20 @@ class Setting(unittest.TestCase):
 class Rules(unittest.TestCase):
     def test_a_request_goes_out_only_as_get_to_a_listed_host(self):
         for method, url in (("POST", LIST), ("DELETE", LIST), ("GET", "https://example.org/"), ("GET", "http://han.mkpo.li/"), ("GET", "https://han.mkpo.li:444/"),
-                            ("GET", "https://192.168.1.1/"), ("GET", "file:///etc/passwd"), ("GET", "chrome://version"), ("GET", "https://han.mkpo.li:x/"), ("OPTIONS", LIST)):
+                            ("GET", "https://192.168.1.1/"), ("GET", "file:///etc/passwd"), ("GET", "chrome://version"), ("GET", "https://han.mkpo.li:x/"), ("OPTIONS", LIST),
+                            ("GET", "https://evil.example\\@han.mkpo.li/"), ("GET", "https://a:b@han.mkpo.li/")):
             self.assertFalse(fish_look.allowed(method, url), (method, url))
         for method, url in (("GET", LIST), ("HEAD", LIST), ("GET", "https://rare.glyphatlas.org/api/export?format=index"), ("GET", "data:image/png,x")):
             self.assertTrue(fish_look.allowed(method, url), (method, url))
 
+    def test_a_closed_part_stays_closed_however_it_is_written(self):
+        for path in ("admin", "admin/", "Admin%20", "admin%09", "admin%00", "%2561dmin", "admin.json", "api;v=1", "zh-Hant/login", "#/admin", "a%5Cb", "zh-Hant/account?x=1"):
+            self.assertFalse(fish_look.readable(f"https://han.mkpo.li/{path}"), path)
+        for path in ("", "abbreviations?lang=zh-Hant&c=4EBA", "taboo?q=%E7%8E%84", "apiary", "a%20b", "zh-Hant/R+0A19#top"):
+            self.assertTrue(fish_look.readable(f"https://han.mkpo.li/{path}"), path)
+
     def test_a_host_with_an_inner_address_is_left_out(self):
-        inner = {"glyphatlas.org": "10.0.0.5", "han.mkpo.li": "127.0.0.1", "ids.mkpo.li": "100.100.1.2", "moji.mkpo.li": "169.254.1.1", "rare.glyphatlas.org": "1.1.1.1"}
+        inner = {"glyphatlas.org": "10.0.0.5", "han.mkpo.li": "127.0.0.1", "ids.mkpo.li": "100.100.1.2", "moji.mkpo.li": "169.254.1.1", "tangut.mkpo.li": "224.0.0.1", "rare.glyphatlas.org": "1.1.1.1"}
 
         def look_up(host, port, *_):
             if host not in inner:
@@ -403,13 +413,17 @@ class Server(http.server.BaseHTTPRequestHandler):
             Server.cookies.append(self.path)
         port, kind, status, more = str(self.server.server_port), "text/html; charset=utf-8", 200, {}
         body = {"/list?q=人": HOSTILE, "/data": "[1,2,3]", "/shared.js": "fetch('/from-shared')", "/service.js": "fetch('/from-service')", "/frame": "<script>fetch('/frame-post',{method:'POST'})</script>",
-                "/plain": "<p>plain</p>"}.get(urllib.parse.unquote(self.path), "")
+                "/plain": "<p>plain</p>", "/version": f"<main>version {len(Server.seen)}</main>",
+                "/changes": "<main>true words</main><script>JSON.stringify = () => 'false words'; Node.prototype.checkVisibility = () => false; Object.defineProperty(document, 'title', { value: 'x' })</script>",
+                "/moves": "<main>words</main><script>history.replaceState({}, '', '/admin')</script>"}.get(urllib.parse.unquote(self.path), "")
         if self.path.endswith(".js"):
             kind = "text/javascript"
         if self.path in ("/redirect", "/leaves"):
             status, more = 302, {"Location": f"http://other.example:{port}/after-redirect"}
         if self.path == "/to-admin":
             status, more = 302, {"Location": "/admin"}
+        if self.path == "/version":
+            more = {"Cache-Control": "max-age=3600"}
         if self.path == "/slow":
             body = "<main><p>Loading</p></main>"
         raw = body.replace("PORT", port).encode()
@@ -471,6 +485,15 @@ class RealBrowser(unittest.TestCase):
             self.assertNotRegex(path, "socket|from-s|after-redirect")
         self.assertEqual([path for path in Server.cookies if path.startswith("/list")], [], "no cookie reaches the next visit")
 
+    def test_the_page_itself_is_always_the_one_of_now(self):
+        self.assertNotEqual(self.look("/version")[0]["text"], self.look("/version")[0]["text"])
+
+    def test_a_page_cannot_change_how_it_is_read(self):
+        answer, _ = self.look("/changes")
+        self.assertEqual((answer["text"], answer["whole"]), ("true words", True))
+        with self.assertRaises(fish_look.Failed):
+            self.look("/moves")
+
     def test_a_page_that_leads_away_or_to_a_closed_part_is_not_read(self):
         for path in ("/leaves", "/to-admin"):
             with self.assertRaises(fish_look.Failed) as caught:
@@ -497,6 +520,7 @@ see('home', lambda: sorted(p.name for p in pathlib.Path('HOMEFOLDER').iterdir())
 see('run', lambda: sorted(os.listdir('/run/user/%d' % os.getuid())))
 see('mnt', lambda: os.listdir('/mnt'))
 see('bus', lambda: os.listdir('/run/dbus'))
+see('tailnet', lambda: os.listdir('/run/tailscale'))
 see('code', lambda: pathlib.Path(__file__).write_text('x'))
 (at / 'look.json').write_text(json.dumps({'env': sorted(os.environ), 'tried': tried}))
 """
@@ -518,7 +542,8 @@ class Unit(unittest.TestCase):
             self.assertEqual((seen["tried"]["home"], seen["tried"]["code"], seen["tried"]["mnt"]), ("['.cache']", "OSError", seen["tried"]["mnt"]))
             self.assertNotIn("'c'", seen["tried"]["mnt"])
             self.assertIn(seen["tried"]["run"], ("[]", "FileNotFoundError", "PermissionError"))
-            self.assertIn(seen["tried"]["bus"], ("FileNotFoundError", "PermissionError"))
+            for name in ("bus", "tailnet"):
+                self.assertIn(seen["tried"][name], ("FileNotFoundError", "PermissionError"))
 
 
 if __name__ == "__main__":

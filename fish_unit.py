@@ -55,7 +55,7 @@ def unit_line(name: str, what: str, folder: Path, program: Sequence[str], *, sec
     limits = {
         **({} if network else {"PrivateNetwork": "yes"}), "RestrictAddressFamilies": "AF_INET AF_INET6 AF_UNIX AF_NETLINK" if network else "AF_NETLINK",
         "NoNewPrivileges": "yes", "ProtectSystem": "strict", "ProtectHome": "tmpfs", "PrivateTmp": "yes",
-        "TemporaryFileSystem": "/mnt:ro", "InaccessiblePaths": "-/run/docker.sock -/run/dbus -/run/WSL", "MemoryMax": memory, "MemorySwapMax": "0", "TasksMax": str(tasks),
+        "TemporaryFileSystem": "/mnt:ro", "InaccessiblePaths": "-/run/docker.sock -/run/dbus -/run/WSL -/run/tailscale -/run/podman -/run/containerd", "MemoryMax": memory, "MemorySwapMax": "0", "TasksMax": str(tasks),
         "RuntimeMaxSec": str(seconds), "TimeoutStopSec": "2", "WorkingDirectory": str(folder),
     }
     return ["systemd-run", "--user", "--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no", f"--unit={name}", f"--description={what}",
@@ -268,6 +268,8 @@ class Work:
         if self.process is not None:
             if self.process.poll() is None:
                 self.stop()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.process.wait(1)
             self.process = None
         if self.folder != self.parent:
             shutil.rmtree(self.folder, ignore_errors=True)
