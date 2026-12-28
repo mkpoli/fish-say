@@ -116,7 +116,7 @@ class Room:
                     return found[::-1]
                 found.append(event)
             end = page.get("end") or ""
-            if not end or not events:
+            if not end:  # A page in between may be empty.
                 return found[::-1]
             if end == start:
                 raise Trouble("the list of events goes round in a circle")
@@ -315,7 +315,12 @@ class Relay:
 
     def _type(self, spec: str, agents: list[dict[str, Any]], what: str, rows: list[sqlite3.Row]) -> bool:
         agent = self._agent(spec, agents)
-        if not agent or agent.get("agent_status") not in fr.READY | {"working"} or not self.herdr.composer_empty(agent):
+        if not agent or agent.get("agent_status") not in fr.READY | {"working"}:
+            return False
+        try:
+            if not self.herdr.composer_empty(agent):
+                return False
+        except fr.HerdrError:  # Another tab may still be readable.
             return False
         numbers = " ".join(str(row["n"]) for row in rows)
         # `unknown` may have arrived; the item is offered again unless an agent opens it.

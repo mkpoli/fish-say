@@ -181,6 +181,33 @@ class RelayTests(unittest.TestCase):
         self.later(0)
         self.assertEqual(self.world.messages["say:a"]["body"], "new")
 
+    def test_an_empty_page_in_between(self):
+        self.begin(event(0))
+        self.world.events += [event(1), event(2), event(3)]
+        real = self.world.ask
+
+        def ask(url, *rest):
+            if "/messages" in url and "from=" not in url:
+                return {"chunk": [], "end": "0"}
+            return real(url, *rest)
+        self.relay.room.ask = ask
+        self.later(1)
+        self.assertEqual(list(self.world.messages), ["$e1", "$e2", "$e3"])
+
+    def test_a_tab_that_cannot_be_read(self):
+        self.begin()
+        self.world.events.append(event(1))
+
+        def composer_empty(agent):
+            if agent["name"] == "keeper":
+                raise fr.HerdrError("TimeoutExpired")
+            return True
+        self.world.composer_empty = composer_empty
+        self.later(1)
+        self.assertEqual(self.world.typed, [])
+        self.later(10)
+        self.assertEqual([pane for pane, _ in self.world.typed], ["boss"])
+
     def test_other_senders_and_items_taken_back(self):
         self.begin()
         self.world.events += [event(1, sender="@person:example.org"), event(2, "")]
