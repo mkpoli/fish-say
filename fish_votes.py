@@ -559,12 +559,16 @@ class Votes:
     def objections(self, ask: int) -> list[str]:
         return sorted(v["event_id"] for v in self.votes(ask) if v["value"] in ("no", "change") and not v["removed"])
 
-    def move(self, ask: int, state: str, result: str = "", **more: Any) -> None:
+    def move(self, ask: int, state: str, result: str = "", **more: Any) -> bool:
+        """False when the question was asked again in another process meanwhile; it then stays `replaced`."""
         with self.db:
-            self.db.execute("UPDATE asks SET state=?, result=?, decided=? WHERE id=?", (state, result, fr.now_ms(), ask))
+            if not self.db.execute("UPDATE asks SET state=?, result=?, decided=? WHERE id=? AND state<>'replaced'",
+                                   (state, result, fr.now_ms(), ask)).rowcount:
+                return False
         row = self.ask(ask)
         self.log(state, ask, repo=row["repo"], number=row["number"], commit=row["head"], result=result, votes=[
             [v["account"], v["value"], bool(v["removed"])] for v in self.votes(ask)], **more)
+        return True
 
     def reserve(self, **values: Any) -> int:
         """Take one of the room's places for a question that is about to be posted."""
@@ -1195,8 +1199,8 @@ class Votes:
             return True
         ask = self.db.execute("SELECT * FROM asks WHERE event_id=? AND state IN ('open','approved')", (target,)).fetchone()
         if ask is not None:
-            self.move(ask["id"], "coordinator", "the question was deleted in the room")
-            self._tell(ask, "was deleted in the room, so the vote is over and nothing may be merged on it.", coordinator=True)
+            if self.move(ask["id"], "coordinator", "the question was deleted in the room"):
+                self._tell(ask, "was deleted in the room, so the vote is over and nothing may be merged on it.", coordinator=True)
         return ask is not None
 
     def _send(self, room_id: str, body: str, reply_to: str, mention: str = "", *, scheduled: bool = False) -> str:
@@ -1365,16 +1369,16 @@ class Votes:
         verdict, why, first = self.tally(ask)
         if ask["state"] == "approved":
             if verdict == "no" or (verdict == "open" and ask["result"] != "settled by the coordinator"):
-                self.move(number, "open", why)
-                self._tell(ask, f"is no longer approved ({why}). Do not merge it.")
+                if self.move(number, "open", why):
+                    self._tell(ask, f"is no longer approved ({why}). Do not merge it.")
             elif time.monotonic() - self._polled.get(number, -1e9) > 600:
                 self._polled[number] = time.monotonic()
                 if self.github.state(ask["repo"], ask["number"]) == "MERGED":
                     self.move(number, "merged", ask["result"])
             return
         if verdict == "no" and why == "the owner decided":
-            self.move(number, "declined", why)
-            self._tell(ask, "was declined by the owner. Do not merge it.")
+            if self.move(number, "declined", why):
+                self._tell(ask, "was declined by the owner. Do not merge it.")
             return
         if verdict == "no":
             mark = ",".join(f"{v['event_id']}:{v['ts']}" for v in self.votes(number) if v["event_id"] in self.objections(number))
@@ -1389,13 +1393,13 @@ class Votes:
             except VoteError as error:
                 if self.stopped():
                     return
-                self.move(number, "blocked", str(error))
-                self._tell(ask, "has enough yes votes, but the pull request may not be merged as it stands. Do not merge it.")
+                if self.move(number, "blocked", str(error)):
+                    self._tell(ask, "has enough yes votes, but the pull request may not be merged as it stands. Do not merge it.")
                 return
-            self.move(number, "approved", why)
-            self._tell(ask, "is approved by the members' vote under the owner's rules. "
-                            f"Run fish-say merge-check {number} and merge exactly the commit it names, then deploy, check "
-                            "the live site, report with a screenshot as a reply to the question, clean up and take your next item.")
+            if self.move(number, "approved", why):
+                self._tell(ask, "is approved by the members' vote under the owner's rules. "
+                                f"Run fish-say merge-check {number} and merge exactly the commit it names, then deploy, check "
+                                "the live site, report with a screenshot as a reply to the question, clean up and take your next item.")
             return
         waited = self.settings.remind_hours * HOUR
         if not ask["reminded"]:
@@ -1408,8 +1412,8 @@ class Votes:
                         with self.db:
                             self.db.execute("INSERT OR IGNORE INTO ask_posts VALUES(?,?,'')", (posted, number))
         elif now - ask["reminded"] >= waited and verdict != "yes":
-            self.move(number, "coordinator", f"not settled by the vote: {why}")
-            self._tell(ask, "was not settled by the vote. The coordinator decides with fish-say settle.", coordinator=True)
+            if self.move(number, "coordinator", f"not settled by the vote: {why}"):
+                self._tell(ask, "was not settled by the vote. The coordinator decides with fish-say settle.", coordinator=True)
 
     def _tell(self, ask: sqlite3.Row, what: str, *, coordinator: bool = False) -> None:
         """Leave a notice for the asking tab or the coordinator. Only this program's words and the validated
@@ -1427,9 +1431,9 @@ class Votes:
         """Part of a room's messages could not be read, so an objection to any question may be missing."""
         if room_id in self._rooms():
             for ask in self.asks("open", "approved"):
-                self.move(ask["id"], "coordinator", "some messages in the room could not be read")
-                self._tell(ask, "cannot be counted, because some messages could not be read. Do not merge on it. "
-                                "The coordinator decides with fish-say settle.", coordinator=True)
+                if self.move(ask["id"], "coordinator", "some messages in the room could not be read"):
+                    self._tell(ask, "cannot be counted, because some messages could not be read. Do not merge on it. "
+                                    "The coordinator decides with fish-say settle.", coordinator=True)
 
 
 # --- commands ------------------------------------------------------------------------------------
@@ -1584,13 +1588,15 @@ def cmd_settle(args: argparse.Namespace, cfg: Any, client: Any) -> None:
         # Objections known to the coordinator are overruled; a later one stops the merge again.
         with votes.db:
             votes.db.executemany("UPDATE votes SET removed=2 WHERE event_id=? AND ask=?", [(vote, ask["id"]) for vote in seen])
-        votes.move(ask["id"], "approved", "settled by the coordinator")
+        if not votes.move(ask["id"], "approved", "settled by the coordinator"):
+            sys.exit(f"not settled: question {args.ask} was asked again meanwhile")
         votes._tell(ask, f"was approved by the coordinator. Run fish-say merge-check {ask['id']} and merge exactly the commit it names, "
                          "then deploy, check the live site and report with a screenshot as a reply to the question.")
     elif args.answer == "withdraw":
         votes._tell(ask, "was withdrawn by the coordinator without an answer. Do not merge on it. The same version may be asked about again later.")
     else:
-        votes.move(ask["id"], "declined", "settled by the coordinator")
+        if not votes.move(ask["id"], "declined", "settled by the coordinator"):
+            sys.exit(f"not settled: question {args.ask} was asked again meanwhile")
         votes._tell(ask, "was declined by the coordinator. Do not merge it.")
 
 

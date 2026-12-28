@@ -1338,6 +1338,22 @@ class EarlierPostings(Base):
         self.hear(edit("$a", "#7 可以"))
         self.assertEqual(self.verdict(), "open")
 
+    def test_a_replaced_question_stays_replaced_after_a_slow_check(self):
+        self.hear(message("$y", "可以", to="$q"))
+        check, first = self.github.check, self.q
+
+        def slow(*args):
+            if self.q == first:
+                self.again()
+                raise fv.VoteError("the pull request changed")
+            return check(*args)
+        with mock.patch.object(self.github, "check", slow):
+            self.now += 31 * MINUTE
+            self.votes.tick()
+        self.assertEqual((self.votes.ask(first)["state"], self.notices()), ("replaced", []))
+        self.hear(reaction("$n", "👎"))
+        self.assertEqual(self.verdict(), "no")
+
     def test_an_objection_to_the_same_change_can_be_reworded_into_a_yes(self):
         self.again()
         self.hear(message("$a", "不要", to="$q"), edit("$a", "可以"))
