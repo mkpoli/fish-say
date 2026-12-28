@@ -56,6 +56,8 @@ DEFAULT_MAX_LENGTH = 1800
 ANSWER_PAGES = 5
 # Set by the chat bot on a line that only holds the place of somebody else's answer.
 PLACEHOLDER_KEY = "io.github.mkpoli.fish_bot.placeholder"
+# The chat bot varies the written forms of its lines for fun, and carries the plain line under this key.
+PLAIN_KEY = "io.github.mkpoli.fish_bot.plain"
 
 _URL_RE = re.compile(r"https?://\S+")
 _QUOTED_CHAR_RE = re.compile(r"[「『\"'`].?[」』\"'`]")
@@ -956,9 +958,15 @@ def bot_answer(client: MatrixClient, rid: str, event_id: str, own: str) -> tuple
                 above = relates.get("m.in_reply_to") if isinstance(relates, dict) else None
                 if (event.get("type") == "m.room.message" and event.get("sender") == own and not any(content.get(mark) is True for mark in (fish_replies.RELAY_KEY, PLACEHOLDER_KEY))
                         and isinstance(above, dict) and above.get("event_id") == event_id and "m.new_content" not in content):
-                    newest = (str(event.get("event_id") or ""), str(content.get("body") or "")[:300])
+                    newest = (str(event.get("event_id") or ""), _said(content, own, own)[:300])
             token = page.get("end")
     return newest
+
+
+def _said(content: dict, sender: str, bot_id: str) -> str:
+    """What a message says: of the bot's own the plain line, which alone is worth reading by a program."""
+    plain = content.get(PLAIN_KEY) if bot_id and sender == bot_id else None
+    return plain if isinstance(plain, str) else str(content.get("body") or "")
 
 
 def _fetch_room_messages(
@@ -1006,11 +1014,11 @@ def _fetch_room_messages(
             sender = ev.get("sender", "")
             dname = names.get(sender, sender)
             content = ev.get("content") or {}
-            body = str(content.get("body") or "")
+            body, shown = _said(content, sender, client.cfg.bot_user_id), str(content.get("body") or "")
             filename = str(content.get("filename") or "")
             if sender_q and sender_q not in sender.casefold() and sender_q not in dname.casefold():
                 continue
-            if match_q and match_q not in body.casefold() and match_q not in filename.casefold():
+            if match_q and match_q not in body.casefold() and match_q not in shown.casefold() and match_q not in filename.casefold():
                 continue
             relates = content.get("m.relates_to") or {}
             reply_to = (relates.get("m.in_reply_to") or {}).get("event_id") if isinstance(relates, dict) else None
@@ -1024,6 +1032,7 @@ def _fetch_room_messages(
                     "display_name": dname,
                     "body": body,
                     "reply_to": reply_to,
+                    **({"shown": shown} if shown != body else {}),
                 }
             )
         if hit_cutoff or (since_ms is None and scanned >= limit):
@@ -1247,7 +1256,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         if yuxi_hits:
             sys.exit(
                 f"refusing to send 語系/语系 for locale/language ({', '.join(yuxi_hits)}) — "
-                "語系 means language family (e.g. 漢藏語系); use 語言/語種/介面語言/語言版本 instead, or pass --allow-yuxi"
+                "語系 means language family (e.g. 漢藏語系); use 語言/語種/界面語言/語言版本 instead, or pass --allow-yuxi"
             )
     if cfg.require_multilingual_announcements and body and not args.reply_to and not args.single_lang and not args.force:
         if not client.is_single_lang_room(args.room, rid):

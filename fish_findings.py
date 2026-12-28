@@ -357,7 +357,9 @@ def unanswered(rows: Iterable[Mapping[str, Any]], since: int, until: int, bot_id
         direct.setdefault(str(reply["reply_to"]), reply["ts_ms"])
     by_id = {row["event_id"]: row for row in ordered}
     us = {bot_id, *answered_by}
-    our_words = [(row["room_id"], row["ts_ms"], re.sub(r"\s+", "", fr.split_quote(str(row["body"]))[1])) for row in ordered if row["sender"] in us]
+    # A quote repeats the words as they were shown.
+    our_words = [(row["room_id"], row["ts_ms"], re.sub(r"\s+", "", fr.split_quote(str(row.get("shown") or row["body"]))[1]))
+                 for row in ordered if row["sender"] in us]
     calls: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     for row in ordered:
         if _to_us(fr.split_quote(str(row["body"]))[1]):
