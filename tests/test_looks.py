@@ -153,6 +153,18 @@ class Looking(Base):
             self.rounds()
             self.assertEqual(self.whys()[-1], "tool")
 
+    def test_the_tables_of_a_page_on_one_sheet(self):
+        self.ask(picture=True, tables=True, lang="zh-Hans")
+        self.assertEqual(self.programs[0].line[-6:], ["--picture", "--tables", "--lang", "zh-Hans", "--", LIST])
+        self.programs[0].reads(picture=png(), tables=4)
+        self.rounds()
+        self.assertEqual((self.answers()[-1]["state"], self.answers()[-1]["tables"], self.uploads), ("done", 4, [png()]))
+        for number, wrong in enumerate(({"tables": True}, {"picture": True, "tables": 1}, {"picture": True, "lang": "xx"}, {"picture": True, "lang": "--out"}, {"lang": 5}), 2):
+            self.ask(number, **wrong)
+            self.rounds()
+            self.assertEqual(self.whys()[-1], "invalid", wrong)
+        self.assertEqual(len(self.programs), 1)
+
     def test_a_long_page_fits_an_event_and_says_that_it_is_cut(self):
         for number, text in enumerate(("漢字\n" * 40_000, 'a"\\\n' * 40_000, "𠀀" * 40_000, "x\n" + "\\\x01" * 20_000), 1):
             self.ask(number)
@@ -412,6 +424,10 @@ class Rules(unittest.TestCase):
         for path in ("", "abbreviations?lang=zh-Hant&c=4EBA", "taboo?q=%E7%8E%84", "apiary", "a%20b", "zh-Hant/R+0A19#top"):
             self.assertTrue(fish_look.readable(f"https://han.mkpo.li/{path}"), path)
 
+    def test_a_page_may_take_files_from_our_servers_but_these_are_no_pages(self):
+        self.assertTrue(fish_look.allowed("GET", "https://composer.glyphatlas.org/x"))
+        self.assertFalse(fish_look.readable("https://composer.glyphatlas.org/x") or fish_look.allowed("POST", "https://composer.glyphatlas.org/x"))
+
     def test_a_host_with_an_inner_address_is_left_out(self):
         inner = {"glyphatlas.org": "10.0.0.5", "han.mkpo.li": "127.0.0.1", "ids.mkpo.li": "100.100.1.2", "moji.mkpo.li": "169.254.1.1", "tangut.mkpo.li": "224.0.0.1", "rare.glyphatlas.org": "1.1.1.1"}
 
@@ -459,6 +475,13 @@ setTimeout(() => fetch('/data').then(r => r.json()).then(rows => { const m = doc
 </script>"""
 
 
+# Two tables in a box that scrolls, one character that is drawn late, and a language that comes from the browser.
+TABLES = """<!doctype html><title>Tables</title><style>body{margin:0;height:100vh;overflow:hidden;background:#f00}main{height:100vh;overflow:auto}td{background:#0f0;padding:0;height:300px;width:400px}
+table{border-spacing:0}h1,h2{color:#000}</style><main><h1>Sheet</h1><h2>One</h2><div style="overflow:auto;width:200px"><table><tr><td id=late>⿰亻1</td></tr></table></div><div style="height:3000px"></div>
+<h2>Two</h2><table><tr><td>second</td></tr></table></main><script>document.title = navigator.language
+setTimeout(() => { late.innerHTML = '<b>drawn</b>' }, 3500)</script>"""
+
+
 class Server(http.server.BaseHTTPRequestHandler):
     seen: list[str] = []
     cookies: list[str] = []
@@ -469,7 +492,7 @@ class Server(http.server.BaseHTTPRequestHandler):
             Server.cookies.append(self.path)
         port, kind, status, more = str(self.server.server_port), "text/html; charset=utf-8", 200, {}
         body = {"/list?q=人": HOSTILE, "/data": "[1,2,3]", "/shared.js": "fetch('/from-shared')", "/service.js": "fetch('/from-service')", "/frame": "<script>fetch('/frame-post',{method:'POST'})</script>",
-                "/plain": "<p>plain</p>", "/version": f"<main>version {len(Server.seen)}</main>",
+                "/plain": "<p>plain</p>", "/tables": TABLES, "/wide": "<main><h1>Wide</h1><table><tr>" + "<td style='min-width:900px'>x</td>" * 20 + "</tr></table></main>", "/version": f"<main>version {len(Server.seen)}</main>",
                 "/changes": "<main>true words</main><script>JSON.stringify = () => 'false words'; Node.prototype.checkVisibility = () => false; Object.defineProperty(document, 'title', { value: 'x' })</script>",
                 "/moves": "<main>words</main><script>history.replaceState({}, '', '/admin')</script>"}.get(urllib.parse.unquote(self.path), "")
         if self.path.endswith(".js"):
@@ -513,12 +536,12 @@ class RealBrowser(unittest.TestCase):
             change.start()
             self.addCleanup(change.stop)
 
-    def look(self, path, picture=False, seconds=15):
+    def look(self, path, picture=False, seconds=15, **more):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
             line = fish_look.command(_browser(), profile, f"{self.folder}/cache", {"ours.example": "127.0.0.1"})
             browser = fish_look.Browser(line, time.monotonic() + seconds + 10)
             try:
-                return fish_look.look(browser, f"http://ours.example:{self.port}{path}", picture, seconds)
+                return fish_look.look(browser, f"http://ours.example:{self.port}{path}", picture, seconds, **more)
             finally:
                 browser.close()
 
@@ -540,6 +563,19 @@ class RealBrowser(unittest.TestCase):
         for path in asked:
             self.assertNotRegex(path, "socket|from-s|after-redirect")
         self.assertEqual([path for path in Server.cookies if path.startswith("/list")], [], "no cookie reaches the next visit")
+
+    def test_all_tables_come_on_one_sheet(self):
+        answer, picture = self.look("/tables", picture=True, tables=True, lang="ja")
+        self.assertEqual((answer["tables"], answer["title"]), (2, "ja-JP"))
+        width, height = struct.unpack(">II", picture[16:24])
+        # Both stand beside or under each other, without the 3000 pixels between them, at twice their size.
+        self.assertTrue(800 < width < 2200 and 700 < height < 1900, (width, height))
+        self.assertLessEqual(width * height, fish_look.TABLES_PIXELS)
+
+    def test_without_a_table_or_with_one_too_large_the_window_is_shown(self):
+        for path in ("/plain", "/wide"):
+            answer, picture = self.look(path, picture=True, tables=True)
+            self.assertEqual((answer["tables"], struct.unpack(">II", picture[16:24])), (0, (fish_look.WIDTH, fish_look.HEIGHT)), path)
 
     def test_the_page_itself_is_always_the_one_of_now(self):
         self.assertNotEqual(self.look("/version")[0]["text"], self.look("/version")[0]["text"])

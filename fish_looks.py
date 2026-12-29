@@ -58,10 +58,11 @@ class Looks(fu.Work):
         super().__init__(store, client, folder=folder, **more)
 
     def request_of(self, content: Mapping[str, Any]) -> dict[str, Any] | None:
-        url, picture = content.get("url"), content.get("picture", False)
-        if set(content) - {"url", "picture"} or not isinstance(url, str) or not isinstance(picture, bool) or not fish_look.readable(url):
+        url, picture, tables, lang = content.get("url"), content.get("picture", False), content.get("tables", False), content.get("lang", "")
+        if (set(content) - {"url", "picture", "tables", "lang"} or not isinstance(url, str) or not isinstance(picture, bool) or not isinstance(tables, bool)
+                or not isinstance(lang, str) or lang and lang not in fish_look.LANGS or tables and not picture or not fish_look.readable(url)):
             return None
-        return {"url": url, "picture": picture}
+        return {"url": url, "picture": picture, "tables": tables, "lang": lang}
 
     def command_line(self, request: Mapping[str, Any], folder: Path) -> list[str]:
         # The browser keeps the files of our sites here between two pages. Cookies and storage are in its profile, which is thrown away.
@@ -69,7 +70,8 @@ class Looks(fu.Work):
         program = Path(fish_look.__file__).resolve()
         return fu.unit_line(self.unit_name(folder), "A page of ours for the chat bot", folder,
                             ["/usr/bin/python3", "-I", str(program), "--browser", str(self.settings.browser), "--out", str(folder), "--cache", str(self.cache),
-                             *(["--picture"] if request["picture"] else []), "--", request["url"]],
+                             *(["--picture"] if request["picture"] else []), *(["--tables"] if request.get("tables") else []),
+                             *(["--lang", request["lang"]] if request.get("lang") else []), "--", request["url"]],
                             seconds=self.seconds + 5, memory=MEMORY, tasks=256, network=True, awaited=True, reads=(program, self.settings.browser.parent), writes=(self.cache,))
 
     def look_at(self, said: Mapping[str, Any]) -> None:
@@ -94,6 +96,8 @@ class Looks(fu.Work):
             seen = json.loads(fu.read_file(folder / "look.json", 4 * 1024 * 1024))
             answer = {"page": str(seen["url"])[:fish_look.MAX_URL], "status": int(seen["status"]), "title": str(seen["title"])[:300],
                       "whole": bool(seen["whole"]), "seconds": round(seen["seconds"]), "text": "", "links": []}
+            if request.get("tables"):
+                answer["tables"] = int(seen["tables"])
             text, links = str(seen["text"]), [[str(name)[:80], str(href)] for name, href in seen["links"] if len(str(href)) <= fish_look.MAX_URL][:80]
         except (ValueError, KeyError, TypeError):
             raise fu.Failed("tool") from None
