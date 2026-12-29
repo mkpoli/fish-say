@@ -44,6 +44,7 @@ WIDTH, HEIGHT = 1280, 1600
 # Many pages draw a character only once it is in the window, so for a picture of the tables the window is tall.
 TABLES_WIDTH, TABLES_HEIGHT = 1700, 8000
 TABLES_PIXELS, TABLES_SIDE = 7_800_000, 8000  # of the sheet; the chats take no larger picture
+TABLES_SECONDS = 15  # kept back for the late characters and the picture
 TABLES_SMALLEST = 0.75  # a sheet that must be made smaller than this cannot be read
 LANGS = {"zh-Hans": "zh-CN", "zh-Hant": "zh-TW", "ja": "ja-JP", "ko": "ko-KR", "vi": "vi-VN", "en": "en-US"}
 MAX_URL = 1000
@@ -122,10 +123,16 @@ _SHEET = r"""
   const described = () => tables.some(table => /[\u2ff0-\u2fff\u31ef]/.test(table.innerText))
   for (let n = 0; n < 32 && described(); n++) await new Promise(done => setTimeout(done, 250))
   const make = (style, text = '') => { const box = document.createElement('div'); box.style.cssText = style; box.textContent = text; return box }
+  let address = location.host + location.pathname
+  try { address = decodeURI(address) } catch {}
   const marks = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,table')], named = new Set()
   const heading = table => { const before = marks[marks.indexOf(table) - 1]; return before && /^H[2-6]$/.test(before.nodeName) && !named.has(before) && named.add(before) ? before.innerText.trim().slice(0, 80) : '' }
-  const base = getComputedStyle(tables[0].parentElement)
-  const sheet = make(`all:initial;display:block;position:absolute;left:0;top:0;z-index:2147483647;box-sizing:border-box;width:max-content;padding:28px;background:#fff;color:${base.color};font:${base.font}`)
+  const base = getComputedStyle(tables[0].parentElement), light = (base.color.match(/[\d.]+/g) || []).slice(0, 3).reduce((sum, part) => sum + +part, 0) > 382
+  let ground = '#fff'
+  // Light letters keep the ground they have on the page.
+  if (light) for (let node = tables[0]; node; node = node.parentElement) { const own = getComputedStyle(node).backgroundColor; if (!/^rgba\(.*, 0\)$|^transparent$/.test(own)) { ground = own; break } }
+  const sheet = make(`all:initial;display:block;position:absolute;left:0;top:0;z-index:2147483647;box-sizing:border-box;width:max-content;padding:28px;background:${ground};color:${base.color};font:${base.font}`)
+  sheet.id = 'look-sheet'
   const title = document.querySelector('h1')?.innerText.trim() || document.title
   sheet.append(make('font-size:26px;font-weight:600;line-height:1.4;margin:0 0 16px', title.slice(0, 120)))
   const parts = tables.map(table => {
@@ -140,7 +147,7 @@ _SHEET = r"""
     around.append(copy); box.append(around)
     return { box }
   })
-  for (const node of [document.documentElement, document.body]) node.style.cssText += ';overflow:visible;transform:none;contain:none;position:static'
+  for (const node of [document.documentElement, document.body]) { node.dataset.lookStyle = node.style.cssText; node.style.cssText += ';overflow:visible;transform:none;contain:none;position:static' }
   const row = make('display:flex;gap:36px;align-items:flex-start')
   row.append(...parts.map(part => part.box)); sheet.append(row); document.body.append(sheet)
   for (const part of parts) { part.wide = part.box.offsetWidth; part.tall = part.box.offsetHeight + 24 }
@@ -154,11 +161,17 @@ _SHEET = r"""
   }
   const best = cuts.reduce((least, cut) => side(cut) < side(least) ? cut : least)
   for (const column of columns(best)) { const box = make('display:flex;flex-direction:column;gap:24px'); box.append(...column.map(part => part.box)); row.append(box) }
-  sheet.append(make('margin:18px 0 0;font-size:14px;opacity:.75', location.host + decodeURI(location.pathname)))
+  sheet.append(make('margin:18px 0 0;font-size:14px;opacity:.75', address))
   await new Promise(done => setTimeout(done, 300))
   const { left, top, width, height } = sheet.getBoundingClientRect()
   return { x: left + scrollX, y: top + scrollY, width: Math.floor(width), height: Math.floor(height) - 4, tables: tables.length }
 })()
+"""
+
+# Takes the sheet away again, so that the window shows the page.
+_NO_SHEET = """
+document.getElementById('look-sheet')?.remove()
+for (const node of [document.documentElement, document.body]) if ('lookStyle' in node.dataset) { node.style.cssText = node.dataset.lookStyle; delete node.dataset.lookStyle }
 """
 
 
@@ -436,6 +449,7 @@ def look(browser: Browser, url: str, picture: bool, seconds: float = SECONDS, *,
                            ("Page.setPrerenderingAllowed", {"isAllowed": False})):
         browser.ask(method, params, page)
     if tables:
+        seconds = min(seconds, SECONDS - TABLES_SECONDS)
         browser.ask("Emulation.setDeviceMetricsOverride", {"width": TABLES_WIDTH, "height": TABLES_HEIGHT, "deviceScaleFactor": 1, "mobile": False}, page)
     if lang:
         browser.ask("Emulation.setUserAgentOverride", {"userAgent": USER_AGENT, "acceptLanguage": LANGS[lang]}, page)
@@ -472,6 +486,8 @@ def look(browser: Browser, url: str, picture: bool, seconds: float = SECONDS, *,
     if tables:
         png, answer["tables"] = sheet(browser, page)
     if tables and not png:
+        with contextlib.suppress(Rejected):
+            browser.ask("Runtime.evaluate", {"expression": _NO_SHEET}, page)
         browser.ask("Emulation.setDeviceMetricsOverride", {"width": WIDTH, "height": HEIGHT, "deviceScaleFactor": 1, "mobile": False}, page)
     if picture and not png:
         png = base64.b64decode(browser.ask("Page.captureScreenshot", {"format": "png"}, page)["data"])

@@ -14,6 +14,7 @@ import time
 import tomllib
 import unittest
 import urllib.parse
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -492,7 +493,8 @@ class Server(http.server.BaseHTTPRequestHandler):
             Server.cookies.append(self.path)
         port, kind, status, more = str(self.server.server_port), "text/html; charset=utf-8", 200, {}
         body = {"/list?q=人": HOSTILE, "/data": "[1,2,3]", "/shared.js": "fetch('/from-shared')", "/service.js": "fetch('/from-service')", "/frame": "<script>fetch('/frame-post',{method:'POST'})</script>",
-                "/plain": "<p>plain</p>", "/tables": TABLES, "/wide": "<main><h1>Wide</h1><table><tr>" + "<td style='min-width:900px'>x</td>" * 20 + "</tr></table></main>", "/version": f"<main>version {len(Server.seen)}</main>",
+                "/plain": "<p>plain</p>", "/tables%ZZ": "<main><table><tr><td style='width:300px;height:200px'>x</td></tr></table></main>", "/tables": TABLES, "/dark": "<body style='background:#123;color:#fff;margin:0'><main><table><tr><td style='width:300px;height:200px'>x</td></tr></table></main>",
+                "/wide": "<style>body{margin:0;background:#00f}</style><main><h1>Wide</h1><table><tr>" + "<td style='min-width:900px'>x</td>" * 20 + "</tr></table></main>", "/version": f"<main>version {len(Server.seen)}</main>",
                 "/changes": "<main>true words</main><script>JSON.stringify = () => 'false words'; Node.prototype.checkVisibility = () => false; Object.defineProperty(document, 'title', { value: 'x' })</script>",
                 "/moves": "<main>words</main><script>history.replaceState({}, '', '/admin')</script>"}.get(urllib.parse.unquote(self.path), "")
         if self.path.endswith(".js"):
@@ -571,6 +573,23 @@ class RealBrowser(unittest.TestCase):
         # Both stand beside or under each other, without the 3000 pixels between them, at twice their size.
         self.assertTrue(800 < width < 2200 and 700 < height < 1900, (width, height))
         self.assertLessEqual(width * height, fish_look.TABLES_PIXELS)
+
+    def test_light_letters_keep_their_ground_and_a_page_after_a_failed_sheet_is_itself(self):
+        def corner(picture):
+            # The first pixel of a picture without interlacing, whose first line has no line before it.
+            data = b"".join(picture[at + 8:at + 8 + size] for at, size in chunks(picture) if picture[at + 4:at + 8] == b"IDAT")
+            return tuple(zlib.decompress(data)[1:4])
+
+        def chunks(picture, at=8):
+            while at < len(picture):
+                size, = struct.unpack(">I", picture[at:at + 4])
+                yield at, size
+                at += size + 12
+
+        self.assertEqual(corner(self.look("/dark", picture=True, tables=True)[1]), (0x11, 0x22, 0x33))
+        self.assertEqual(corner(self.look("/wide", picture=True, tables=True)[1]), (0, 0, 255))
+        self.assertEqual(corner(self.look("/tables", picture=True, tables=True)[1]), (255, 255, 255))
+        self.assertEqual(self.look("/tables%ZZ", picture=True, tables=True)[0]["tables"], 1)
 
     def test_without_a_table_or_with_one_too_large_the_window_is_shown(self):
         for path in ("/plain", "/wide"):
