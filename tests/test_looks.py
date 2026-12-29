@@ -493,7 +493,7 @@ class Server(http.server.BaseHTTPRequestHandler):
             Server.cookies.append(self.path)
         port, kind, status, more = str(self.server.server_port), "text/html; charset=utf-8", 200, {}
         body = {"/list?q=人": HOSTILE, "/data": "[1,2,3]", "/shared.js": "fetch('/from-shared')", "/service.js": "fetch('/from-service')", "/frame": "<script>fetch('/frame-post',{method:'POST'})</script>",
-                "/plain": "<p>plain</p>", "/tables%ZZ": "<main><table><tr><td style='width:300px;height:200px'>x</td></tr></table></main>", "/tables": TABLES, "/dark": "<body style='background:#123;color:#fff;margin:0'><main><table><tr><td style='width:300px;height:200px'>x</td></tr></table></main>",
+                "/plain": "<p>plain</p>", "/tables%ZZ": "<main><table><tr><td style='width:300px;height:200px'>x</td></tr></table></main>", "/tables": TABLES, "/dark": "<body style='background:color(srgb 0.0667 0.1333 0.2);color:oklch(1 0 0);margin:0'><main style='min-height:100vh;background:oklch(0.5 0 0 / 0)'><table><tr><td style='width:300px;height:200px'>x</td></tr></table></main>",
                 "/wide": "<style>body{margin:0;background:#00f}</style><main><h1>Wide</h1><table><tr>" + "<td style='min-width:900px'>x</td>" * 20 + "</tr></table></main>", "/version": f"<main>version {len(Server.seen)}</main>",
                 "/changes": "<main>true words</main><script>JSON.stringify = () => 'false words'; Node.prototype.checkVisibility = () => false; Object.defineProperty(document, 'title', { value: 'x' })</script>",
                 "/moves": "<main>words</main><script>history.replaceState({}, '', '/admin')</script>"}.get(urllib.parse.unquote(self.path), "")

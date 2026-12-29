@@ -127,10 +127,14 @@ _SHEET = r"""
   try { address = decodeURI(address) } catch {}
   const marks = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,table')], named = new Set()
   const heading = table => { const before = marks[marks.indexOf(table) - 1]; return before && /^H[2-6]$/.test(before.nodeName) && !named.has(before) && named.add(before) ? before.innerText.trim().slice(0, 80) : '' }
-  const base = getComputedStyle(tables[0].parentElement), light = (base.color.match(/[\d.]+/g) || []).slice(0, 3).reduce((sum, part) => sum + +part, 0) > 382
+  const base = getComputedStyle(tables[0].parentElement)
+  // Whatever way a color is written, a painted point says what it is.
+  const point = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true })
+  const painted = color => { point.clearRect(0, 0, 1, 1); point.fillStyle = '#000'; point.fillStyle = color; point.fillRect(0, 0, 1, 1); return point.getImageData(0, 0, 1, 1).data }
+  const [red, green, blue] = painted(base.color), light = red + green + blue > 382
   let ground = '#fff'
   // Light letters keep the ground they have on the page.
-  if (light) for (let node = tables[0]; node; node = node.parentElement) { const own = getComputedStyle(node).backgroundColor; if (!/^rgba\(.*, 0\)$|^transparent$/.test(own)) { ground = own; break } }
+  if (light) for (let node = tables[0]; node; node = node.parentElement) { const own = getComputedStyle(node).backgroundColor; if (painted(own)[3] > 127) { ground = own; break } }
   const sheet = make(`all:initial;display:block;position:absolute;left:0;top:0;z-index:2147483647;box-sizing:border-box;width:max-content;padding:28px;background:${ground};color:${base.color};font:${base.font}`)
   sheet.id = 'look-sheet'
   const title = document.querySelector('h1')?.innerText.trim() || document.title
@@ -138,7 +142,7 @@ _SHEET = r"""
   const parts = tables.map(table => {
     const box = make(''), name = heading(table), around = table.parentElement.cloneNode(false), copy = table.cloneNode(true)
     around.removeAttribute('id')
-    around.style.cssText = 'display:block;position:static;overflow:visible;width:max-content;height:auto;max-height:none;margin:0;padding:0;border:0'
+    around.style.cssText = 'display:block;position:static;overflow:visible;width:max-content;min-width:0;height:auto;min-height:0;max-height:none;margin:0;padding:0;border:0'
     around.style.maxWidth = Math.max(1200, table.offsetWidth) + 'px'
     copy.style.margin = 0
     const from = table.querySelectorAll('th,td,thead,tr'), to = copy.querySelectorAll('th,td,thead,tr')
