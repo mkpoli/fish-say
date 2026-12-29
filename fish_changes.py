@@ -31,6 +31,8 @@ _FOOT = r"(?:---\n)?From the Matrix discussion in \[#[^\n]*\d{4}-\d\d-\d\d\.[^\n
 _MARK = r"<!-- from-chat (?:[0-9a-f]+ )?-->"
 # What stands under a text of the bot. Older ones have no mark.
 _FOOT_RE = re.compile(rf"(?:^|(?<=\n))((?:{_FOOT}(?:\n+{_MARK})?|{_MARK}))\s*\Z")
+# The line a text of the bot opens with. A second one shows that the old text was left in beside the new.
+_OPENING_RE = re.compile(r"^[ \t]*\*\*From 大肥魚, the bot of the chat\b", re.M)
 _REFUSES_RE = re.compile(r"HTTP 4(?:00|04|10|22)\b")
 
 
@@ -241,6 +243,8 @@ class Changes:
                 return f"the {'title' if key == 'title' else 'text'} is empty"
             if key in wanted and len(wanted[key]) > limit:
                 return "the text is too long"
+        if len(_OPENING_RE.findall(_cleaned(str(wanted.get("body", ""))))) > 1:
+            return "the text opens twice; send the whole new text once, without the old one"
         if why := self._private(wanted):
             return why
         if self.db.execute("SELECT count(*) FROM issue_changes WHERE event_id=? AND state<>'refused'", (event_id,)).fetchone()[0] >= fi.LOOP:
