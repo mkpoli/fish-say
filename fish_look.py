@@ -1,9 +1,10 @@
 """Reads one public page of ours in a headless browser and writes down what a visitor sees there.
 
-    fish_look.py --browser <chromium> --out <folder> [--cache <folder>] [--picture] <address>
+    fish_look.py --browser <chromium> --out <folder> [--cache <folder>] [--picture [--tables] [--lang <tag>]] <address>
 
-It writes look.json, and look.png when a picture is asked for. Every request of the page is looked at first: only GET and
-HEAD go out, only to the hosts listed here, and only to the public address each of them had when it was looked up at the start.
+It writes look.json, and look.png when a picture is asked for: what the window shows, or with --tables all tables of the page
+on one sheet. Every request of the page is looked at first: only GET and
+HEAD go out, only to the hosts and servers listed here, and only to the public address each of them had when it was looked up at the start.
 Cookies and storage are thrown away after each page, so nobody is ever signed in.
 Exit codes: 0 read, 2 not an address that is read, 3 out of time, 4 the page or the browser failed.
 """
@@ -32,12 +33,20 @@ HOSTS = frozenset({
     "glyphatlas.org", "rare.glyphatlas.org", "hans.glyphatlas.org", "han.mkpo.li", "ids.mkpo.li", "tangut.mkpo.li", "khitan.mkpo.li",
     "jurchen.mkpo.li", "moji.mkpo.li", "writing-fails.mkpo.li", "sinolog.mkpo.li", "decompose.mkpo.li", "hangul.mkpo.li",
 })
+# Our own servers a page takes files or data from, without a page of their own that is read.
+SERVERS = frozenset({"composer.glyphatlas.org"})
 SCHEME, PORT = "https", 443
 USER_AGENT = "glyph-atlas-fish-bot/1 (+https://glyphatlas.org)"
 SECONDS = 40.0  # until what is there is taken as it is
 STILL = 1.5  # without a change of the text while no script or data is on its way
 WEIGHTY = frozenset({"Document", "Script", "XHR", "Fetch", "Stylesheet"})  # what the text can wait for; pictures and fonts are not
 WIDTH, HEIGHT = 1280, 1600
+# Many pages draw a character only once it is in the window, so for a picture of the tables the window is tall.
+TABLES_WIDTH, TABLES_HEIGHT = 1700, 8000
+TABLES_PIXELS, TABLES_SIDE = 7_800_000, 8000  # of the sheet; the chats take no larger picture
+TABLES_SECONDS = 15  # kept back for the late characters and the picture
+TABLES_SMALLEST = 0.75  # a sheet that must be made smaller than this cannot be read
+LANGS = {"zh-Hans": "zh-CN", "zh-Hant": "zh-TW", "ja": "ja-JP", "ko": "ko-KR", "vi": "vi-VN", "en": "en-US"}
 MAX_URL = 1000
 CACHE_BYTES = 400 * 1024 * 1024
 MAX_TEXT, MAX_LINKS = 200_000, 200
@@ -102,6 +111,73 @@ _READ = r"""
 })()
 """
 
+# Copies of all tables on one white sheet beside nothing else, each under the heading it stands under on the page. They keep their
+# order and stand in one to three columns, whichever makes the sheet most like a square.
+_SHEET = r"""
+(async () => {
+  await document.fonts.ready
+  const seen = node => node.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && node.offsetWidth > 40 && node.offsetHeight > 20
+  const tables = [...(document.querySelector('main') || document.body).querySelectorAll('table')].filter(table => seen(table) && !table.parentElement.closest('table'))
+  if (!tables.length || tables.length > 24) return null
+  // A character without a code point stands there as its description until it is drawn. Some pages mean the description, so the wait ends.
+  const described = () => tables.some(table => /[\u2ff0-\u2fff\u31ef]/.test(table.innerText))
+  for (let n = 0; n < 32 && described(); n++) await new Promise(done => setTimeout(done, 250))
+  const make = (style, text = '') => { const box = document.createElement('div'); box.style.cssText = style; box.textContent = text; return box }
+  let address = location.host + location.pathname
+  try { address = decodeURI(address) } catch {}
+  const marks = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,table')], named = new Set()
+  const heading = table => { const before = marks[marks.indexOf(table) - 1]; return before && /^H[2-6]$/.test(before.nodeName) && !named.has(before) && named.add(before) ? before.innerText.trim().slice(0, 80) : '' }
+  const base = getComputedStyle(tables[0].parentElement)
+  // Whatever way a color is written, a painted point says what it is.
+  const point = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true })
+  const painted = color => { point.clearRect(0, 0, 1, 1); point.fillStyle = '#000'; point.fillStyle = color; point.fillRect(0, 0, 1, 1); return point.getImageData(0, 0, 1, 1).data }
+  const [red, green, blue] = painted(base.color), light = red + green + blue > 382
+  let ground = '#fff'
+  // Light letters keep the ground they have on the page.
+  if (light) for (let node = tables[0]; node; node = node.parentElement) { const own = getComputedStyle(node).backgroundColor; if (painted(own)[3] > 127) { ground = own; break } }
+  const sheet = make(`all:initial;display:block;position:absolute;left:0;top:0;z-index:2147483647;box-sizing:border-box;width:max-content;padding:28px;background:${ground};color:${base.color};font:${base.font}`)
+  sheet.id = 'look-sheet'
+  const title = document.querySelector('h1')?.innerText.trim() || document.title
+  sheet.append(make('font-size:26px;font-weight:600;line-height:1.4;margin:0 0 16px', title.slice(0, 120)))
+  const parts = tables.map(table => {
+    const box = make(''), name = heading(table), around = table.parentElement.cloneNode(false), copy = table.cloneNode(true)
+    around.removeAttribute('id')
+    around.style.cssText = 'display:block;position:static;overflow:visible;width:max-content;min-width:0;height:auto;min-height:0;max-height:none;margin:0;padding:0;border:0'
+    around.style.maxWidth = Math.max(1200, table.offsetWidth) + 'px'
+    copy.style.margin = 0
+    const from = table.querySelectorAll('th,td,thead,tr'), to = copy.querySelectorAll('th,td,thead,tr')
+    from.forEach((cell, n) => { if (getComputedStyle(cell).position === 'sticky') to[n].style.position = 'static' })
+    if (name) box.append(make('font-weight:700;margin:0 0 6px', name))
+    around.append(copy); box.append(around)
+    return { box }
+  })
+  for (const node of [document.documentElement, document.body]) { node.dataset.lookStyle = node.style.cssText; node.style.cssText += ';overflow:visible;transform:none;contain:none;position:static' }
+  const row = make('display:flex;gap:36px;align-items:flex-start')
+  row.append(...parts.map(part => part.box)); sheet.append(row); document.body.append(sheet)
+  for (const part of parts) { part.wide = part.box.offsetWidth; part.tall = part.box.offsetHeight + 24 }
+  const cuts = [[]]
+  for (let a = 1; a < parts.length; a++) { cuts.push([a]); for (let b = a + 1; b < parts.length; b++) cuts.push([a, b]) }
+  const columns = cut => [0, ...cut].map((from, n) => parts.slice(from, cut[n] ?? parts.length))
+  const side = cut => {
+    const all = columns(cut), wide = all.reduce((sum, column) => sum + Math.max(...column.map(part => part.wide)) + 36, 0)
+    const tall = Math.max(...all.map(column => column.reduce((sum, part) => sum + part.tall, 0)))
+    return Math.max(wide, tall) + Math.min(wide, tall) / 2
+  }
+  const best = cuts.reduce((least, cut) => side(cut) < side(least) ? cut : least)
+  for (const column of columns(best)) { const box = make('display:flex;flex-direction:column;gap:24px'); box.append(...column.map(part => part.box)); row.append(box) }
+  sheet.append(make('margin:18px 0 0;font-size:14px;opacity:.75', address))
+  await new Promise(done => setTimeout(done, 300))
+  const { left, top, width, height } = sheet.getBoundingClientRect()
+  return { x: left + scrollX, y: top + scrollY, width: Math.floor(width), height: Math.floor(height) - 4, tables: tables.length }
+})()
+"""
+
+# Takes the sheet away again, so that the window shows the page.
+_NO_SHEET = """
+document.getElementById('look-sheet')?.remove()
+for (const node of [document.documentElement, document.body]) if ('lookStyle' in node.dataset) { node.style.cssText = node.dataset.lookStyle; delete node.dataset.lookStyle }
+"""
+
 
 class Failed(Exception):
     def __init__(self, code: int, why: str) -> None:
@@ -142,7 +218,7 @@ def public_addresses() -> dict[str, str]:
 
     known: dict[str, str] = {}
     # A name server that does not answer must not hold the program at its end.
-    asked = [threading.Thread(target=look_up, args=(host,), daemon=True) for host in sorted(HOSTS)]
+    asked = [threading.Thread(target=look_up, args=(host,), daemon=True) for host in sorted(HOSTS | SERVERS)]
     for one in asked:
         one.start()
     until = time.monotonic() + 8
@@ -157,7 +233,7 @@ def allowed(method: str, url: str) -> bool:
         return True
     try:
         parts = urllib.parse.urlsplit(url)
-        return method in ("GET", "HEAD") and not _ODD_RE.search(url) and "@" not in parts.netloc and parts.scheme == SCHEME and parts.hostname in HOSTS and parts.port in (None, PORT)
+        return method in ("GET", "HEAD") and not _ODD_RE.search(url) and "@" not in parts.netloc and parts.scheme == SCHEME and parts.hostname in HOSTS | SERVERS and parts.port in (None, PORT)
     except ValueError:
         return False
 
@@ -351,7 +427,21 @@ def read(browser: Browser, page: str) -> dict[str, Any] | None:
     return None  # The page changed at that moment.
 
 
-def look(browser: Browser, url: str, picture: bool, seconds: float = SECONDS) -> tuple[dict[str, Any], bytes]:
+def sheet(browser: Browser, page: str) -> tuple[bytes, int]:
+    """All tables of the page on one picture, and how many they are. Nothing when there is none, or when they are too large to be read on one."""
+    with contextlib.suppress(Rejected):
+        world = browser.ask("Page.createIsolatedWorld", {"frameId": browser.frame, "worldName": "reader"}, page)["executionContextId"]
+        found = (browser.ask("Runtime.evaluate", {"expression": _SHEET, "contextId": world, "returnByValue": True, "awaitPromise": True}, page).get("result") or {}).get("value")
+        if isinstance(found, dict):
+            width, height = float(found["width"]), float(found["height"])
+            scale = min(2.0, (TABLES_PIXELS / (width * height)) ** 0.5, TABLES_SIDE / max(width, height))
+            if scale >= TABLES_SMALLEST:
+                clip = {"x": found["x"], "y": found["y"], "width": width, "height": height, "scale": scale}
+                return base64.b64decode(browser.ask("Page.captureScreenshot", {"format": "png", "clip": clip, "captureBeyondViewport": True}, page)["data"]), int(found["tables"])
+    return b"", 0
+
+
+def look(browser: Browser, url: str, picture: bool, seconds: float = SECONDS, *, tables: bool = False, lang: str = "") -> tuple[dict[str, Any], bytes]:
     # Another window and shared and service workers belong to the browser and not to the page.
     browser.ask("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True,
                                          "filter": [{"type": "browser", "exclude": True}, {"type": "tab", "exclude": True}, {}]})
@@ -362,6 +452,11 @@ def look(browser: Browser, url: str, picture: bool, seconds: float = SECONDS) ->
     for method, params in (("Page.enable", {}), ("Page.addScriptToEvaluateOnNewDocument", {"source": _TAKE_AWAY}), *GUARDS, ("Network.setBypassServiceWorker", {"bypass": True}),
                            ("Page.setPrerenderingAllowed", {"isAllowed": False})):
         browser.ask(method, params, page)
+    if tables:
+        seconds = min(seconds, SECONDS - TABLES_SECONDS)
+        browser.ask("Emulation.setDeviceMetricsOverride", {"width": TABLES_WIDTH, "height": TABLES_HEIGHT, "deviceScaleFactor": 1, "mobile": False}, page)
+    if lang:
+        browser.ask("Emulation.setUserAgentOverride", {"userAgent": USER_AGENT, "acceptLanguage": LANGS[lang]}, page)
     browser.open.clear()
     begun = time.monotonic()
     gone = browser.ask("Page.navigate", {"url": url}, page).get("errorText")
@@ -392,7 +487,13 @@ def look(browser: Browser, url: str, picture: bool, seconds: float = SECONDS) ->
               "whole": now - begun < seconds and len(seen["text"]) <= MAX_TEXT, "links": seen["links"][:MAX_LINKS],
               "refused": sorted(browser.refused)[:20], "seconds": round(now - begun, 1)}
     png = b""
-    if picture:
+    if tables:
+        png, answer["tables"] = sheet(browser, page)
+    if tables and not png:
+        with contextlib.suppress(Rejected):
+            browser.ask("Runtime.evaluate", {"expression": _NO_SHEET}, page)
+        browser.ask("Emulation.setDeviceMetricsOverride", {"width": WIDTH, "height": HEIGHT, "deviceScaleFactor": 1, "mobile": False}, page)
+    if picture and not png:
         png = base64.b64decode(browser.ask("Page.captureScreenshot", {"format": "png"}, page)["data"])
     return answer, png
 
@@ -404,6 +505,8 @@ def main() -> int:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--cache", help="where files are kept between two pages")
     parser.add_argument("--picture", action="store_true")
+    parser.add_argument("--tables", action="store_true", help="the picture is a sheet with all tables of the page")
+    parser.add_argument("--lang", choices=LANGS, default="", help="the language the page is asked for")
     args = parser.parse_args()
     if not readable(args.address):
         print("not an address that is read", file=sys.stderr)
@@ -412,7 +515,7 @@ def main() -> int:
         browser = None
         try:
             browser = Browser(command(args.browser, profile, args.cache or f"{profile}/cache", public_addresses()), time.monotonic() + SECONDS + 10)
-            answer, png = look(browser, args.address, args.picture)
+            answer, png = look(browser, args.address, args.picture or args.tables, tables=args.tables, lang=args.lang)
         except Failed as error:
             print(error, file=sys.stderr)
             return error.code
