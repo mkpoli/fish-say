@@ -1,6 +1,9 @@
 """How far a job is: the lines, the question to a tab and the way back."""
 
+import argparse
 import concurrent.futures
+import contextlib
+import io
 import json
 import re
 import sys
@@ -371,6 +374,24 @@ class Writing(Jobs):
         self.write(line="Live tomorrow.", origin=fr.Origin("w9:p9", "s2", "coord"))
         row = self.store.db.execute("SELECT * FROM jobs").fetchone()
         self.assertEqual((row["title"], row["state"], row["line"], row["session"], row["ref"]), ("Table", "ready", "Live tomorrow.", "s2", "a/site#5"))
+
+
+
+class Listing(Jobs):
+    def listed(self, **more):
+        out = io.StringIO()
+        with mock.patch.object(fr, "Store", return_value=self.store), contextlib.redirect_stdout(out):
+            fp.cmd_jobs(argparse.Namespace(**{"all": False, "json": False, **more}), None)
+        return out.getvalue()
+
+    def test_a_job_without_a_line_ends_with_its_issue(self):
+        self.write("a/site#1")
+        with self.store.db:
+            for number, state in ((2, "closed"), (3, "open"), (4, "merged"), (1, "closed")):
+                self.store.db.execute("INSERT OR IGNORE INTO jobs(id,title,state,made,ref) VALUES(?,'x','waiting',1,?)", (f"a/site#{number}",) * 2)
+                self.store.db.execute("UPDATE jobs SET ref_state=? WHERE id=?", (state, f"a/site#{number}"))
+        self.assertEqual(re.findall(r"#(\d) · (\w+)", self.listed()), [("1", "running"), ("3", "waiting")])
+        self.assertEqual(dict(re.findall(r"#(\d) · (\w+)", self.listed(all=True))), {"1": "running", "2": "closed", "3": "waiting", "4": "closed"})
 
 
 if __name__ == "__main__":

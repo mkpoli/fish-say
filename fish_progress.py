@@ -386,10 +386,12 @@ def cmd_job(args: Any, cfg: Any) -> None:
 def cmd_jobs(args: Any, cfg: Any) -> None:
     db = fr.Store(fr.state_dir() / "replies.db").db
     make_tables(db)
-    rows = db.execute("SELECT * FROM jobs WHERE ? OR state NOT IN ('sent','stopped') ORDER BY at=0, at DESC, made DESC", (args.all,)).fetchall()
+    # A job that no tab wrote a line for ends with its issue.
+    rows = db.execute("SELECT *, at=0 AND ref_state IN ('closed','merged') AS over FROM jobs WHERE ? OR state NOT IN ('sent','stopped') AND NOT over "
+                      "ORDER BY at=0, at DESC, made DESC", (args.all,)).fetchall()
     if args.json:
         print(json.dumps([dict(row) for row in rows], ensure_ascii=False, indent=2))
         return
     for row in rows:
         when = time.strftime("%m-%d %H:%M", time.localtime(row["at"] / 1000)) if row["at"] else "no line yet"
-        print(f"{row['id']} · {row['state']}{' · GitHub: ' + row['ref_state'] if row['ref_state'] else ''} · {when} · {row['tab'] or 'no tab'}\n    {row['line'] or row['title']}")
+        print(f"{row['id']} · {'closed' if row['over'] else row['state']}{' · GitHub: ' + row['ref_state'] if row['ref_state'] else ''} · {when} · {row['tab'] or 'no tab'}\n    {row['line'] or row['title']}")

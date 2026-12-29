@@ -1543,7 +1543,7 @@ def main(argv: list[str] | None = None) -> None:
     p_job.set_defaults(func=fish_progress.cmd_job)
 
     p_jobs = sub.add_parser("jobs", help="Show the jobs and their lines")
-    p_jobs.add_argument("--all", action="store_true", help="Also those that were sent or stopped")
+    p_jobs.add_argument("--all", action="store_true", help="Also those that were sent or stopped, and those whose issue was closed")
     p_jobs.add_argument("--json", action="store_true", help="Output JSON")
     p_jobs.set_defaults(func=fish_progress.cmd_jobs)
 
