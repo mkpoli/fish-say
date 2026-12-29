@@ -153,6 +153,17 @@ class Changing(Base):
         self.ask("edit_comment", comment=99, body="better")
         self.assertEqual([a["state"] for a in self.answers()[-2:]], ["refused", "refused"])
 
+    def test_a_text_with_the_old_one_left_in_is_refused(self):
+        opening = "**From 大肥魚, the bot of the chat, for a member there:**"
+        twice = f"{opening}\n\nold points\n\n{opening}\n\nnew points"
+        self.ask("edit_comment", comment=50, body=twice)
+        self.ask("edit", body=twice)
+        self.assertEqual((self.github.writes, [a["state"] for a in self.answers()]), ([], ["refused"] * 2))
+        self.assertIn("the text opens twice", self.answers()[-1]["why"])
+        once = f"{opening}\n\nThe line \"{opening}\" stood there twice."
+        self.ask("edit_comment", comment=50, body=once)
+        self.assertEqual(self.github.writes[0][2]["body"], f"{once}\n\n{FOOT}")
+
     def test_places_that_are_refused(self):
         for place in ("x/private#1", "a/site", "a/site#7", "a/site#8", "a/site#9", "a/site#404", "a/site#5/../6"):
             self.ask("close", place)
