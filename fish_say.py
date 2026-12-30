@@ -50,6 +50,7 @@ import fish_issues
 import fish_jobs
 import fish_looks
 import fish_models
+import fish_pages
 import fish_progress
 import fish_replies
 import fish_votes
@@ -145,6 +146,7 @@ class Config:
     findings: fish_findings.Settings | None = None
     cards: fish_cards.Settings | None = None
     issues: fish_issues.Settings | None = None
+    pages: fish_pages.Settings | None = None
     looks: fish_looks.Settings | None = None
     jobs: bool = False
     job_owners: Mapping[str, str] = dataclasses.field(default_factory=dict)  # repository: tab
@@ -234,6 +236,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         findings=fish_findings.Settings.load(raw["findings"], merged_emojis.values()) if isinstance(raw.get("findings"), dict) else None,
         cards=fish_cards.Settings.load(raw.get("cards")),
         issues=fish_issues.Settings.load(raw.get("issues")),
+        pages=fish_pages.Settings.load(raw.get("pages")),
         looks=fish_looks.Settings.load(raw.get("looks")),
         jobs=raw.get("jobs", {}).get("enabled") is True,
         job_owners={str(repo): str(tab) for repo, tab in ((raw.get("findings") or {}).get("owners") or {}).items()},

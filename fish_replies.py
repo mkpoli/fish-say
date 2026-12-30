@@ -53,6 +53,9 @@ CHANGE_TYPE, CHANGE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_change", "io.g
 ISSUE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_state"
 # How the last line of a text begins that is written on GitHub for a member. It stands there under the owner's account.
 CHAT_MARK = "<!-- from-chat"
+# Sent by the chat bot: a text to be drawn as a picture (fish_pages), and the answers.
+PAGE_TYPE = "io.github.mkpoli.fish_say.page"
+PAGE_STATE_TYPE = "io.github.mkpoli.fish_say.page_state"
 # Sent by the chat bot: a page of ours to be read as a visitor sees it (fish_looks), and the answers.
 LOOK_TYPE = "io.github.mkpoli.fish_say.look"
 LOOK_STATE_TYPE = "io.github.mkpoli.fish_say.look_state"
@@ -630,13 +633,14 @@ class Settings:
 class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
                  say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
-                 issues: Any = None, allowed: Any = None, looks: Any = None, changes: Any = None,
+                 issues: Any = None, allowed: Any = None, pages: Any = None, looks: Any = None, changes: Any = None,
                  progress: Any = None, jobs: Any = None) -> None:
         self.client = client
         self.changes = changes
         self.progress = progress
         self.allowed = allowed
         self.issues = issues
+        self.pages = pages
         self.jobs = jobs
         self.looks = looks
         self.votes = votes
@@ -706,7 +710,7 @@ class Listener:
 
     def _types(self) -> list[str]:
         return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *([ISSUE_TYPE] if self.issues else []), *([CHANGE_TYPE] if self.changes else []),
-                *([LOOK_TYPE] if self.looks else []), *([PROGRESS_TYPE] if self.progress else []), *([WORK_TYPE] if self.jobs else []),
+                *([PAGE_TYPE] if self.pages else []), *([LOOK_TYPE] if self.looks else []), *([PROGRESS_TYPE] if self.progress else []), *([WORK_TYPE] if self.jobs else []),
                 *(["m.reaction"] if self.votes else [])]
 
     def _incomplete(self, room_id: str) -> None:
@@ -755,6 +759,10 @@ class Listener:
         if event.get("type") == ISSUE_TYPE:
             if self.issues:
                 self.issues.hear(room_id, event)
+            return
+        if event.get("type") == PAGE_TYPE:
+            if self.pages:
+                self.pages.hear(room_id, event)
             return
         if event.get("type") == WORK_TYPE:
             if self.jobs:
@@ -1098,7 +1106,7 @@ class Listener:
         pruned = 0.0
         while True:
             try:
-                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.changes and self.changes.busy or self.looks and self.looks.busy or self.progress and self.progress.busy
+                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.changes and self.changes.busy or self.pages and self.pages.busy or self.looks and self.looks.busy or self.progress and self.progress.busy
                            else SYNC_WORK_MS if self.jobs and self.jobs.sessions()
                            else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
@@ -1131,6 +1139,13 @@ class Listener:
                     self.changes.tick()
                 except sqlite3.OperationalError as error:
                     self.say(f"changes: {error}")
+            if self.pages:
+                try:
+                    self.pages.tick()
+                except sqlite3.OperationalError as error:
+                    self.say(f"pages: {error}")
+                except Exception as error:  # Votes and replies go on whatever happens to a drawing.
+                    self.pages.give_up(error)
             if self.looks:
                 try:
                     self.looks.tick()
@@ -1152,6 +1167,8 @@ class Listener:
                     self.say(f"member_jobs: {error}")
             if once and self.changes:
                 self.changes.finish()
+            if once and self.pages:
+                self.pages.finish()
             if once and self.looks:
                 self.looks.finish()
             if once:
@@ -1289,6 +1306,15 @@ def _issues(store: Store, cfg: Any, client: Any) -> Any:
     return fish_issues.Issues(store, cfg.issues, client, bot_id=cfg.bot_user_id, excluded=cfg.exclude_text_pattern)
 
 
+def _pages(store: Store, cfg: Any, client: Any, directory: Path, *, once: bool) -> Any:
+    """What draws texts for the chat bot, or None when it is off."""
+    import fish_pages
+
+    if cfg.pages is None:
+        return None
+    return fish_pages.Pages(store, cfg.pages, client, bot_id=cfg.bot_user_id, folder=directory / "pages", ignored=cfg.replies.ignored_senders, once=once)
+
+
 def _jobs(store: Store, cfg: Any, client: Any, votes: Any) -> Any:
     """The work members ask for, or None when it is off."""
     import fish_jobs
@@ -1356,7 +1382,8 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
             votes = _votes(store, cfg, client, directory)
             issues = _issues(store, cfg, client)
             Listener(client, store, cfg.replies, Herdr(), votes=votes, allowed=_allowed(votes),
-                     issues=issues, changes=_changes(issues), looks=_looks(store, cfg, client, directory, once=args.once),
+                     issues=issues, changes=_changes(issues), pages=_pages(store, cfg, client, directory, once=args.once),
+                     looks=_looks(store, cfg, client, directory, once=args.once),
                      findings=_findings(store, cfg, rooms), progress=_progress(store, cfg, client),
                      jobs=_jobs(store, cfg, client, votes)).run(once=args.once)
         except ListenError as error:
