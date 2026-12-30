@@ -558,6 +558,55 @@ def find_locale_yuxi(text: str) -> list[str]:
     return list(dict.fromkeys(hits))
 
 
+_GLYPHOTHECA_NAME_RE = re.compile(r"集字[淵渊][藪薮]|Glyphotheca", re.IGNORECASE)
+_GLYPHOTHECA_DIRECT_SITE_RE = re.compile(
+    r"(?:集字[淵渊][藪薮]|Glyphotheca)\s*(?:"
+    r"\]?\s*[（(]\s*(?:https?://)?han\.mkpo\.li(?![.a-zA-Z0-9_-])"
+    r"|(?:的|の|의)?\s*(?:訓讀頁|训读页|訓読ページ|韻書頁|韵书页|二重[語语形]|避[諱讳]字表?|清化[觀观観][風风]|"
+    r"度量衡頁|方言字頁|喃字頁|[釋释釈]文頁|IVD|[異异][體体]字序列|站|網[站页頁]|主[頁页]|專[頁页]|[頁页]面|ページ)"
+    r"|\s+(?:website|site)\b"
+    r")",
+    re.IGNORECASE,
+)
+_GLYPHOTHECA_HAN_INPUT_SIGNAL_RE = re.compile(
+    r"han\.mkpo\.li(?![.a-zA-Z0-9_-])|\bhan[- ]?input\b|漢字苑|汉字苑|字苑[網网]?|漢字檢索|汉字检索|漢字検索|"
+    r"訓讀頁|训读页|訓読ページ|朝鮮韻書|朝鲜韵书|清化[觀观観][風风]|避[諱讳]字表?|二重[語语形]|"
+    r"/(?:hun|kr-rhymes|shiwen|doublets|thanh-hoa|taboo|variation|units|nom)\b",
+    re.IGNORECASE,
+)
+_GLYPHOTHECA_DISAMBIG_RE = re.compile(
+    r"(?:不是|並非|并非|勿[將把稱称呼]?|不要[將把稱称呼]|別[將把稱称呼]|别[將把稱称呼]|切勿|僅為|仅为|只是|只[作是]為|"
+    r"\b(?:never|do not|don't|not)\b[^.!?\n]{0,30}(?:call|name|refer|han\.mkpo\.li|han[- ]?input|glyphotheca))|"
+    r"(?:集字[淵渊][藪薮]|Glyphotheca)[^。！？!?\n]{0,24}(?:是|為|为|僅為|仅为|は|는|\bis\b)[^。！？!?\n]{0,24}"
+    r"(?:大?群|社群|社區|社区|空間|空间|コミュニティ|커뮤니티|\b(?:community|space|group)\b)",
+    re.IGNORECASE,
+)
+_GLYPHOTHECA_GROUP_ONLY_RE = re.compile(
+    r"(?:集字[淵渊][藪薮]|Glyphotheca)[^。！？!?\n]{0,16}(?:大?群|社群|社區|社区|空間|空间|コミュニティ|커뮤니티|\b(?:community|space|group)\b)",
+    re.IGNORECASE,
+)
+
+
+def find_glyphotheca_site_misuse(text: str) -> list[str]:
+    """Flag calling han.mkpo.li (or its pages) 集字淵藪/Glyphotheca instead of 漢字苑 / Han Input."""
+    if not text or not _GLYPHOTHECA_NAME_RE.search(text):
+        return []
+    hits: list[str] = []
+    for sentence in re.split(r"[\n。！？!?]+", text):
+        if not sentence or not _GLYPHOTHECA_NAME_RE.search(sentence):
+            continue
+        if _GLYPHOTHECA_DISAMBIG_RE.search(sentence):
+            continue
+        direct = [m.group(0) for m in _GLYPHOTHECA_DIRECT_SITE_RE.finditer(sentence)]
+        if direct:
+            hits.extend(direct)
+        elif _GLYPHOTHECA_HAN_INPUT_SIGNAL_RE.search(sentence) and not _GLYPHOTHECA_GROUP_ONLY_RE.search(sentence):
+            m = _GLYPHOTHECA_NAME_RE.search(sentence)
+            if m:
+                hits.append(m.group(0))
+    return list(dict.fromkeys(hits))
+
+
 def check_chinese_reply_courtesy(text: str, target_names: list[str]) -> list[str]:
     """Require @ mention, an honorific instead of bare name, and 您 instead of 你/妳 in Chinese replies."""
     cleaned = _URL_RE.sub(" ", text)
@@ -1294,6 +1343,15 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
             sys.exit(
                 f"refusing to send 語系/语系 for locale/language ({', '.join(yuxi_hits)}) — "
                 "語系 means language family (e.g. 漢藏語系); use 語言/語種/界面語言/語言版本 instead, or pass --allow-yuxi"
+            )
+    # Not lifted by --force: 集字淵藪｜Glyphotheca is strictly the community space name, never han.mkpo.li.
+    if body and not args.allow_terms:
+        glyphotheca_hits = find_glyphotheca_site_misuse(body)
+        if glyphotheca_hits:
+            sys.exit(
+                f"refusing to send 集字淵藪/Glyphotheca as a site name ({', '.join(glyphotheca_hits)}) — "
+                "集字淵藪｜Glyphotheca is ONLY the community group/space name, NEVER han.mkpo.li; "
+                "use 漢字苑/汉字苑 (略稱「字苑」、俗稱「字苑網」) / Han Input / han.mkpo.li, or pass --allow-terms"
             )
     if cfg.require_multilingual_announcements and body and not args.reply_to and not args.single_lang and not args.force:
         if not client.is_single_lang_room(args.room, rid):
