@@ -35,6 +35,10 @@ from typing import Any
 # Content keys on the bot account's own events. The first asks a chat bot sharing the account to leave
 # direct replies to the agent; the second, on a reaction, says that one reply has been taken.
 RELAY_KEY = "io.github.mkpoli.fish_say.relay"
+# On a post that comes by timer, such as a reminder or a daily report. The bridges do not translate it.
+SCHEDULED_KEY = "org.glyphatlas.scheduled"
+# On every message out of a chat record that somebody forwarded; `own` holds the words in front of it.
+FORWARDED_KEY = "org.glyphatlas.forwarded"
 RECEIPT_KEY = "io.github.mkpoli.fish_say.receipt"
 RECEIPT_EMOJI = "📨"
 # An event of the bot account that names a member's message and the post it goes on with, for a message
@@ -42,9 +46,16 @@ RECEIPT_EMOJI = "📨"
 HANDOVER_TYPE = "io.github.mkpoli.fish_say.handover"
 # Sent by the chat bot: a member's message asks for work on this computer (fish_jobs).
 WORK_TYPE = "io.github.mkpoli.fish_say.work"
+PROGRESS_TYPE, PROGRESS_STATE_TYPE = "io.github.mkpoli.fish_say.progress", "io.github.mkpoli.fish_say.progress_state"
 # Sent by the chat bot: an issue for a repository it cannot write to (fish_issues), and the answer.
 ISSUE_TYPE = "io.github.mkpoli.fish_say.issue"
+CHANGE_TYPE, CHANGE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_change", "io.github.mkpoli.fish_say.issue_change_state"
 ISSUE_STATE_TYPE = "io.github.mkpoli.fish_say.issue_state"
+# How the last line of a text begins that is written on GitHub for a member. It stands there under the owner's account.
+CHAT_MARK = "<!-- from-chat"
+# Sent by the chat bot: a page of ours to be read as a visitor sees it (fish_looks), and the answers.
+LOOK_TYPE = "io.github.mkpoli.fish_say.look"
+LOOK_STATE_TYPE = "io.github.mkpoli.fish_say.look_state"
 
 SYNC_IDLE_MS = 30_000
 SYNC_QUEUED_MS = 10_000
@@ -162,6 +173,37 @@ def split_quote(body: str) -> tuple[str, str]:
         quoted.append(lines.pop(0)[1:].strip())
     rest = "\n".join(lines).strip()
     return ("\n".join(quoted), rest) if quoted and rest else ("", body.strip())
+
+
+# 「（鱼不用看这条）」: the writer wants the line left alone. Only as a note in brackets or as the whole line, since 「我说了鱼不用看这条，
+# 但鱼还是在传递」 is meant for her. The note speaks of the line itself: 「鱼不用管这个了」 and 「鱼不用看这本书」 tell a tab what to do.
+_LEAVE = (r"(?:大?[肥笨傻]?[鱼魚鯨鲸]|大肥)(?:姐姐|妹妹|们|們)?[，, ]?(?:你|您)?(?:就|都)?(?:不用|不必|不需要|[无無]需|不要|[别別]|勿)(?:再)?"
+          r"(?:(?:看|[读讀])(?:我)?(?:[这這此上下][一两兩几幾]?(?:[条條则則句段]|消息|[讯訊]息|信息|[话話]))?|(?:理|管|回[复復覆]?)(?:我)?[这這此上下][一两兩几幾]?(?:[条條则則句段]|消息|[讯訊]息|信息|[话話]))"
+          r"(?:了|啦|哦|喔|哈|的|就好|就行)?")
+_LEFT_OUT_RE = re.compile(rf"[（(【\[]\s*{_LEAVE}[。！!～~]*\s*[）)】\]]|\A\s*{_LEAVE}[。！!～~]*\s*\Z", re.IGNORECASE)
+
+
+def spoken(event: dict[str, Any]) -> dict[str, Any]:
+    """A message without the chat record it forwards: that was said elsewhere, to others. What the member wrote in front stays."""
+    def own(content: Any) -> Any:
+        record = content.get(FORWARDED_KEY) if isinstance(content, dict) else None
+        if record is None:
+            return content
+        words = record.get("own") if isinstance(record, dict) else None
+        return {**content, "body": words if isinstance(words, str) else ""}
+    content = own(event.get("content"))
+    if isinstance(content, dict) and "m.new_content" in content:
+        fresh = own(content["m.new_content"])
+        if FORWARDED_KEY in content and isinstance(fresh, dict) and FORWARDED_KEY not in fresh:
+            fresh = {**fresh, "body": ""}
+        content = {**content, "m.new_content": fresh}
+    return {**event, "content": content}
+
+
+def left_out(text: str) -> str | None:
+    """What a line says besides the note that the fish need not read it, or None without such a note."""
+    rest, notes = _LEFT_OUT_RE.subn(" ", text)
+    return rest.strip() if notes else None
 
 
 def _plain(text: str) -> str:
@@ -347,6 +389,21 @@ class Store:
     def add_notice(self, receiver: str) -> None:
         with self.db:
             self.db.execute("INSERT INTO notices VALUES(?,?)", (receiver, now_ms()))
+
+    def tell_coordinator(self, subject: str, text: str) -> None:
+        """Leave a program's own words for the coordinator tab. Nothing a member wrote belongs in them."""
+        self.tell_tab(Origin(), subject, text, coordinator=True)
+
+    def tell_tab(self, origin: Origin, subject: str, text: str, *, coordinator: bool = False) -> None:
+        """The same for the tab that is named."""
+        now, post = now_ms(), f"program-{subject}"
+        with self.db:
+            # A notice hangs on a post. This one stands for the program and is in no room.
+            self.db.execute("INSERT OR REPLACE INTO posts VALUES(?,'','',?,?,?,?,'',?,1)",
+                            (post, now, origin.pane, origin.session, clean_line(origin.tab) or subject, f"notices about {subject}"))
+            self.db.execute("INSERT INTO replies(event_id, post_id, room_id, room, ts, seen_ts, name, platform, body, fingerprint, how, "
+                            "answers, notice, coordinator) VALUES(?,?,'','',?,?,'','','','',?,'nobody',?,?)",
+                            (f"{post}-{now}", post, now, now, subject, text, int(coordinator)))
 
     def recover(self) -> None:
         """Answers a stopped listener was handing over may already be in the tab."""
@@ -573,10 +630,15 @@ class Settings:
 class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
                  say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
-                 issues: Any = None, jobs: Any = None) -> None:
+                 issues: Any = None, allowed: Any = None, looks: Any = None, changes: Any = None,
+                 progress: Any = None, jobs: Any = None) -> None:
         self.client = client
+        self.changes = changes
+        self.progress = progress
+        self.allowed = allowed
         self.issues = issues
         self.jobs = jobs
+        self.looks = looks
         self.votes = votes
         self.findings = findings
         self.store = store
@@ -643,13 +705,15 @@ class Listener:
                        voting="1" if self.votes and self.votes.caught_up else "0", read_to=str(read_to))
 
     def _types(self) -> list[str]:
-        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE,
-                *([ISSUE_TYPE] if self.issues else []), *([WORK_TYPE] if self.jobs else []),
+        return ["m.room.message", "m.sticker", "m.room.redaction", HANDOVER_TYPE, *([ISSUE_TYPE] if self.issues else []), *([CHANGE_TYPE] if self.changes else []),
+                *([LOOK_TYPE] if self.looks else []), *([PROGRESS_TYPE] if self.progress else []), *([WORK_TYPE] if self.jobs else []),
                 *(["m.reaction"] if self.votes else [])]
 
     def _incomplete(self, room_id: str) -> None:
         if self.votes:
             self.votes.gap(room_id)
+        if self.allowed:
+            self.allowed.gap()
 
     def _gap(self, room_id: str, start: str) -> list[dict[str, Any]]:
         """Messages a long pause left out of the sync, oldest first. A passing failure is raised, so the
@@ -684,6 +748,10 @@ class Listener:
         if event.get("type") == HANDOVER_TYPE:
             self._handed_over(room_id, event)
             return
+        if event.get("type") == CHANGE_TYPE:
+            if self.changes:
+                self.changes.hear(room_id, event)
+            return
         if event.get("type") == ISSUE_TYPE:
             if self.issues:
                 self.issues.hear(room_id, event)
@@ -692,11 +760,35 @@ class Listener:
             if self.jobs:
                 self.jobs.hear(room_id, event)
             return
+        if event.get("type") == LOOK_TYPE:
+            if self.looks:
+                self.looks.hear(room_id, event)
+            return
+        if event.get("type") == PROGRESS_TYPE:
+            if self.progress:
+                self.progress.hear(room_id, event)
+            return
         if self.jobs and event.get("type") == "m.room.redaction":
             self.jobs.removed(room_id, str(event.get("redacts") or content.get("redacts") or ""))
         if self.jobs and event.get("type") == "m.room.message":
             self.jobs.heard(room_id, event)
-        if self.votes and self.votes.hear(room_id, event, self._name) == "vote":
+        if self.votes:
+            self.votes.talked(room_id, event)
+        rest = left_out(split_quote(str(content.get("body") or ""))[1]) if event.get("type") == "m.room.message" and "m.new_content" not in content else None
+        said = spoken(event)
+        # Of a line that is to be left alone only a refusal is still taken, since a merge must not pass over it.
+        counted = bool(self.votes) and (rest is None or self.votes.refuses(rest)) and self.votes.hear(room_id, said, self._name) == "vote"
+        if counted and event.get("type") != "m.room.redaction" and isinstance(event.get("origin_server_ts"), int):
+            changed = content.get("m.relates_to") if "m.new_content" in content else None
+            with self.store.db:
+                self.store.db.execute("INSERT OR REPLACE INTO sent_at VALUES(?,?)", (
+                    str((changed or {}).get("event_id") or event["event_id"]), event["origin_server_ts"]))
+        if self.allowed and rest is None:
+            counted = self.allowed.hear(room_id, said, self._name) == "vote" or counted
+        elif self.allowed:
+            words = left_out(split_quote(str(said["content"].get("body") or ""))[1])
+            self.allowed.hear(room_id, {**said, "content": {**said["content"], "body": words or ""}}, self._name, refusal_only=True)
+        if counted:
             ts = event.get("origin_server_ts")
             if (event.get("type") == "m.room.message" and "m.new_content" not in content and self.settings.receipts
                     and isinstance(ts, int) and self._age(event, ts) <= RECEIPT_MAX_AGE_MS):
@@ -729,6 +821,11 @@ class Listener:
                                 relay=sender == self.user_id and content.get(RELAY_KEY) is True)
             return
         quoted, text = split_quote(body)
+        if rest is not None:
+            if thread:
+                # What others answer to it still belongs to the post.
+                self.store.link(event_id, thread[0]["event_id"], bot=False, relay=False)
+            return
         direct = to_relay = False
         if thread:
             post, direct, to_relay = thread
@@ -782,7 +879,8 @@ class Listener:
         above = relates.get("m.in_reply_to")
         named = [value for value in (relates.get("event_id"), above.get("event_id") if isinstance(above, dict) else None)
                  if isinstance(value, str)]
-        if "m.new_content" in words or relates.get("rel_type") == "m.replace" or self.store.in_a_vote(*named):
+        if ("m.new_content" in words or relates.get("rel_type") == "m.replace" or self.store.in_a_vote(*named)
+                or left_out(split_quote(words["body"])[1]) is not None):
             return
         if kept is None and not self.store.seen(event_id):
             self._keep(room_id, said, post, "handed", split_quote(words["body"])[1], direct=True, to_relay=True, handover=event)
@@ -840,13 +938,12 @@ class Listener:
         return max(now_ms() - ts, (age if isinstance(age, int) else 0) + since_sync)
 
     def _receipt(self, room_id: str, event_id: str) -> bool:
-        """React to a reply so that people and the chat bot both see an agent has it."""
+        """Send a silent custom receipt event so the chat bot knows an agent took the message without noisy reactions."""
         if self.dry_run:
-            self.say("would react with a receipt")
+            self.say("would send a silent receipt")
             return True
-        content = {"m.relates_to": {"rel_type": "m.annotation", "event_id": event_id, "key": RECEIPT_EMOJI},
-                   RECEIPT_KEY: True}
-        path = (f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/send/m.reaction/{uuid.uuid4().hex}")
+        content = {"event_id": event_id, RECEIPT_KEY: True}
+        path = (f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/send/{urllib.parse.quote(RECEIPT_KEY, safe='')}/{uuid.uuid4().hex}")
         try:
             status, _ = self.client.request("PUT", path, data=json.dumps(content).encode(),
                                             content_type="application/json", timeout=RECEIPT_TIMEOUT)
@@ -861,7 +958,7 @@ class Listener:
         wanted = _plain(quoted).rstrip("….")
         if len(wanted) < QUOTE_MATCH:
             return None
-        found = [post for post in self.store.db.execute("SELECT * FROM posts ORDER BY ts DESC LIMIT 500")
+        found = [post for post in self.store.db.execute("SELECT * FROM posts WHERE room_id<>'' ORDER BY ts DESC LIMIT 500")
                  if _plain(post["body"]) and (_plain(post["body"]).startswith(wanted[:200]))]
         return next((post for post in found if post["room_id"] == room_id), found[0] if found else None)
 
@@ -1001,7 +1098,7 @@ class Listener:
         pruned = 0.0
         while True:
             try:
-                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy
+                self.cycle(0 if once else SYNC_ISSUE_MS if self.issues and self.issues.busy or self.changes and self.changes.busy or self.looks and self.looks.busy or self.progress and self.progress.busy
                            else SYNC_WORK_MS if self.jobs and self.jobs.sessions()
                            else SYNC_QUEUED_MS if self.store.waiting() else SYNC_IDLE_MS)
                 failures = 0
@@ -1009,6 +1106,8 @@ class Listener:
                     # Only after a sync that succeeded, so a late objection has been read.
                     if self.votes.caught_up or self.votes.catch_up(self._name):
                         self.votes.tick()
+                        if self.allowed:
+                            self.allowed.tick()
             except (ListenError, sqlite3.OperationalError) as error:
                 if once or getattr(error, "status", 0) in (401, 403):
                     raise
@@ -1027,13 +1126,34 @@ class Listener:
                     self.issues.tick()
                 except sqlite3.OperationalError as error:
                     self.say(f"issues: {error}")
+            if self.changes:
+                try:
+                    self.changes.tick()
+                except sqlite3.OperationalError as error:
+                    self.say(f"changes: {error}")
+            if self.looks:
+                try:
+                    self.looks.tick()
+                except sqlite3.OperationalError as error:
+                    self.say(f"looks: {error}")
+                except Exception as error:  # Votes and replies go on whatever happens to a page.
+                    self.looks.give_up(error)
+            if self.progress and not once:  # A single pass keeps the questions for the next listener.
+                try:
+                    self.progress.tick()
+                except Exception as error:  # Votes and replies go on whatever happens to a job.
+                    self.say(f"jobs: {type(error).__name__}: {error}")
             if once and self.issues:
                 self.issues.finish()
             if self.jobs:
                 try:
                     self.jobs.tick()
                 except sqlite3.OperationalError as error:
-                    self.say(f"jobs: {error}")
+                    self.say(f"member_jobs: {error}")
+            if once and self.changes:
+                self.changes.finish()
+            if once and self.looks:
+                self.looks.finish()
             if once:
                 return
             if self.findings:
@@ -1052,7 +1172,7 @@ def notice_text(rows: list[sqlite3.Row], session: str) -> str:
     decided = [row["notice"] for row in rows if row["notice"]]
     rows = [row for row in rows if not row["notice"]]
     if decided:
-        more = " More: fish-say asks ." if len(decided) > 3 else ""
+        more = " More: fish-say inbox ." if len(decided) > 3 else ""
         head = "[fish-say] Automatic notice, written by a program and not by the user: " + " ".join(decided[:3]) + more
         return head + (" " + notice_text(rows, session) if rows else "")
     count = len(rows)
@@ -1142,6 +1262,15 @@ def _votes(store: Store, cfg: Any, client: Any, folder: Path | None) -> Any:
                             ignored=cfg.replies.ignored_senders, bot_id=cfg.bot_user_id, names=cfg.replies.bot_names)
 
 
+def _allowed(votes: Any) -> Any:
+    """The part that merges what a member allows unasked, or None when voting is off or names no accounts."""
+    import fish_allow
+
+    if votes is None or not votes.settings.accounts:
+        return None
+    return fish_allow.Allowed(votes, fish_allow.GitHub(), Herdr())
+
+
 def _findings(store: Store, cfg: Any, rooms: Callable[[int], list[Any]] | None) -> Any:
     """The failure finder, or None when it is off."""
     import fish_findings
@@ -1165,7 +1294,7 @@ def _jobs(store: Store, cfg: Any, client: Any, votes: Any) -> Any:
     import fish_jobs
     import fish_votes
 
-    if cfg.jobs is None:
+    if cfg.member_jobs is None:
         return None
 
     def member(account: str) -> bool:
@@ -1173,8 +1302,34 @@ def _jobs(store: Store, cfg: Any, client: Any, votes: Any) -> Any:
             return votes is not None and votes.settled_member(account)
         except fish_votes.NotYet as error:
             raise fish_jobs.JobError(str(error)) from None
-    return fish_jobs.Jobs(store, cfg.jobs, client, Herdr(), member=member, bot_id=cfg.bot_user_id, tz=cfg.tz,
+    return fish_jobs.Jobs(store, cfg.member_jobs, client, Herdr(), member=member, bot_id=cfg.bot_user_id, tz=cfg.tz,
                           coordinator=cfg.replies.coordinator, ignored=cfg.replies.ignored_senders)
+
+
+def _changes(issues: Any) -> Any:
+    """What changes issues for the chat bot, or None when it is off."""
+    import fish_changes
+
+    return None if issues is None else fish_changes.Changes(issues)
+
+
+def _looks(store: Store, cfg: Any, client: Any, directory: Path, *, once: bool) -> Any:
+    """What reads our own pages for the chat bot, or None when it is off."""
+    import fish_looks
+
+    if cfg.looks is None:
+        return None
+    return fish_looks.Looks(store, cfg.looks, client, bot_id=cfg.bot_user_id, folder=directory / "looks", ignored=cfg.replies.ignored_senders, once=once)
+
+
+def _progress(store: Store, cfg: Any, client: Any) -> Any:
+    """What tells the chat bot how far each job is, or None when it is off."""
+    import fish_progress
+
+    if not cfg.jobs:
+        return None
+    return fish_progress.Progress(store, client, Herdr(), bot_id=cfg.bot_user_id, repos=cfg.issues.repos if cfg.issues else frozenset(),
+                                  excluded=cfg.exclude_text_pattern, owners=cfg.job_owners)
 
 
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:
@@ -1184,7 +1339,8 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
     store = Store(directory / "replies.db")
     if args.dry_run:
         copy = store.snapshot()
-        listener = Listener(client, copy, cfg.replies, Herdr(), dry_run=True, votes=_votes(copy, cfg, client, None))
+        votes = _votes(copy, cfg, client, None)
+        listener = Listener(client, copy, cfg.replies, Herdr(), dry_run=True, votes=votes, allowed=_allowed(votes))
         listener.cycle(0)
         for _ in range(2):
             listener.deliver()
@@ -1198,7 +1354,10 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
             sys.exit("another fish-say listen is running")
         try:
             votes = _votes(store, cfg, client, directory)
-            Listener(client, store, cfg.replies, Herdr(), votes=votes, issues=_issues(store, cfg, client),
-                     jobs=_jobs(store, cfg, client, votes), findings=_findings(store, cfg, rooms)).run(once=args.once)
+            issues = _issues(store, cfg, client)
+            Listener(client, store, cfg.replies, Herdr(), votes=votes, allowed=_allowed(votes),
+                     issues=issues, changes=_changes(issues), looks=_looks(store, cfg, client, directory, once=args.once),
+                     findings=_findings(store, cfg, rooms), progress=_progress(store, cfg, client),
+                     jobs=_jobs(store, cfg, client, votes)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")

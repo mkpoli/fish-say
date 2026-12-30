@@ -22,9 +22,10 @@ classifiers = [
 
 [project.scripts]
 fish-say = "fish_say:main"
+inbox-relay = "fish_inbox:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["fish_say.py", "fish_replies.py", "fish_votes.py", "fish_findings.py", "fish_issues.py", "fish_cards.py", "fish_files.py", "fish_jobs.py"]
+packages = ["fish_say.py", "fish_replies.py", "fish_votes.py", "fish_allow.py", "fish_findings.py", "fish_issues.py", "fish_changes.py", "fish_progress.py", "fish_unit.py", "fish_look.py", "fish_looks.py", "fish_cards.py", "fish_files.py", "fish_models.py", "fish_inbox.py", "fish_jobs.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

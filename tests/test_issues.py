@@ -18,12 +18,17 @@ from test_replies import BOT, IDS, ROOM, Base, message
 
 class FakeGitHub:
     def __init__(self):
-        self.made, self.fail, self.lost = [], 0, 0
+        self.made, self.fail, self.lost, self.closed = [], 0, 0, None
 
     def find(self, repo, mark, since):
         return next((n for n, (r, _, body) in enumerate(self.made, 1) if r == repo and mark in body), 0)
 
+    def comment(self, place, body):
+        return self.open(place, "", body)
+
     def open(self, repo, title, body):
+        if self.closed is not None:
+            raise fi.Limited(self.closed)
         if self.fail:
             self.fail -= 1
             raise fi.GhError("HTTP 502")
@@ -32,6 +37,49 @@ class FakeGitHub:
             self.lost -= 1
             raise fi.GhError("TimeoutExpired")
         return len(self.made)
+
+
+class Commands(unittest.TestCase):
+    """What is asked of `gh` for a comment."""
+
+    def run_with(self, *answers):
+        self.calls, answers = [], list(answers)
+
+        def run(args, **more):
+            self.calls.append((args[1:], more["input"]))
+            code, out = answers.pop(0)
+            return subprocess.CompletedProcess(args, code, f"HTTP/2.0 200 OK\r\nX: 1\r\n\r\n{out}" if not code else "", out if code else "")
+        return fi.GitHub(run)
+
+    def test_the_issue_is_looked_at_before_the_comment(self):
+        github = self.run_with((0, '{"number": 12, "html_url": "https://github.com/A/ids/issues/12"}'), (0, '{"id": 77}'))
+        self.assertEqual(github.comment("a/ids#12", "text"), 77)
+        self.assertEqual(self.calls[0][0], ["api", "--include", "repos/a/ids/issues/12"])
+        self.assertIn("repos/a/ids/issues/12/comments", self.calls[1][0])
+        self.assertIn("POST", self.calls[1][0])
+        self.assertEqual(json.loads(self.calls[1][1]), {"body": "text"})
+
+    def test_closed_issues_and_pull_requests_take_comments(self):
+        for answer in ('{"state": "closed", "html_url": "https://github.com/a/ids/issues/12"}',
+                       '{"state": "open", "pull_request": {}, "html_url": "https://github.com/a/ids/pull/12"}',
+                       '{"state": "closed", "pull_request": {}, "html_url": "https://github.com/a/ids/pull/12"}'):
+            with self.subTest(answer):
+                self.assertEqual(self.run_with((0, answer), (0, '{"id": 77}')).comment("a/ids#12", "text"), 77)
+
+    def test_a_missing_locked_or_moved_issue_is_refused(self):
+        for answer in ((1, "gh: Not Found (HTTP 404)"), (0, '{"locked": true}'), (0, '{"pull_request": {}, "html_url": "https://github.com/b/ids/pull/12"}'),
+                       (0, '{"number": 3, "html_url": "https://github.com/a/other/issues/3"}')):
+            with self.subTest(answer=answer), self.assertRaises(fi.Refused):
+                self.run_with(answer).comment("a/ids#12", "text")
+        with self.assertRaises(fi.GhError):
+            self.run_with((1, "HTTP 502")).comment("a/ids#12", "text")
+
+    def test_a_comment_is_found_by_its_mark(self):
+        github = self.run_with((0, json.dumps([{"id": n, "body": None} for n in range(100)])), (0, '[{"id": 5, "body": "x"}, {"id": 6, "body": "x MARK"}]'))
+        self.assertEqual(github.find("a/ids#12", "MARK", 1_798_000_000_000), 6)
+        self.assertIn("repos/a/ids/issues/12/comments?since=", self.calls[0][0][-1])
+        self.assertTrue(self.calls[1][0][-1].endswith("&page=2"))
+        self.assertEqual(self.run_with((0, "[]")).find("a/ids", "MARK", 0), 0)
 
 
 class AtOnce:
@@ -51,7 +99,8 @@ class Opening(Base):
         super().setUp()
         self.github, self.member = FakeGitHub(), "allen"
         self.issues = fi.Issues(self.store, fi.Settings(frozenset({"a/site", "a/ids"})), self.client, bot_id=BOT, github=self.github,
-                                excluded=re.compile("secret project"), name=lambda room, event: self.member, say=self.lines.append, pool=AtOnce())
+                                excluded=re.compile("secret project"), name=lambda room, event: self.member,
+                                say=self.lines.append, pool=AtOnce())
         self.listener.issues = self.issues
 
     def ask(self, event_id="$m", repo="a/ids", title="Card shows the wrong part", body="## Goal\n\n\nFix it.", *, sender=BOT, age=0):
@@ -84,6 +133,25 @@ class Opening(Base):
         self.ask(title="Other words")
         self.assertEqual(len(self.github.made), 1)
         self.assertEqual([answer["number"] for answer in self.answers()], [1, 1])
+
+    def test_a_comment_is_written_on_the_named_issue_once(self):
+        self.github.lost = 1
+        self.ask(repo="a/ids#12", title="Comment on #12", body="A member adds this.")
+        self.soon()
+        self.work()
+        ((place, _, body),) = self.github.made
+        self.assertEqual(place, "a/ids#12")
+        self.assertTrue(body.startswith("A member adds this.\n"))
+        answer = self.answers()[-1]
+        self.assertEqual((answer["repo"], answer["state"], answer["number"], answer["url"]),
+                         ("a/ids#12", "opened", 12, "https://github.com/a/ids/issues/12#issuecomment-1"))
+
+    def test_a_comment_elsewhere_or_with_a_name_is_refused(self):
+        self.ask(repo="stranger/repo#1")
+        self.ask(repo="a/ids#2", body="Allen asked for it")
+        self.ask(repo="a/ids#0")
+        self.assertEqual([answer["state"] for answer in self.answers()], ["refused", "refused"])
+        self.assertEqual(self.github.made, [])
 
     def test_one_message_may_need_two_repositories(self):
         self.ask()
@@ -129,16 +197,21 @@ class Opening(Base):
         self.work()
         self.assertEqual(self.answers()[-1]["state"], "opened")
         self.github.fail = 99
-        self.ask("$n")
+        self.ask("$n", title="Another wish")
         for _ in range(fi.MAX_TRIES + 1):
             self.soon()
             self.work()
         self.assertEqual(self.answers()[-1]["state"], "failed")
+        self.assertEqual(len([row for row in self.store.waiting() if row["coordinator"]]), 1)
+        self.github.fail = 0
+        self.soon()
+        self.work()
+        self.assertEqual((self.answers()[-1]["state"], self.github.made[-1][1]), ("opened", "Another wish"))
 
     def test_an_issue_whose_answer_was_lost_is_found_again(self):
         for at, fails in enumerate((0, fi.MAX_TRIES - 1)):
             self.github.fail, self.github.lost = fails, 1
-            self.ask(f"$m{at}")
+            self.ask(f"$m{at}", title=f"wish {at}")
             for _ in range(fi.MAX_TRIES + 1):
                 self.soon()
                 self.work()
@@ -161,7 +234,8 @@ class Opening(Base):
         self.issues._finish = mock.Mock(side_effect=KeyboardInterrupt)
         with self.assertRaises(KeyboardInterrupt):
             self.ask()
-        again = fi.Issues(self.store, self.issues.settings, self.client, bot_id=BOT, github=self.github, name=self.issues.name, pool=AtOnce())
+        again = fi.Issues(self.store, self.issues.settings, self.client, bot_id=BOT, github=self.github, name=self.issues.name,
+                          pool=AtOnce())
         for _ in range(3):
             again.tick()
         self.assertEqual((len(self.github.made), self.answers()[-1]["number"]), (1, 1))
@@ -190,7 +264,7 @@ class Opening(Base):
         self.hear({"type": fr.ISSUE_TYPE, "event_id": "$ask", "sender": BOT, "origin_server_ts": fr.now_ms(),
                    "content": {"event_id": "$m", "repo": "a/ids", "title": "t", "body": "b"}})
         self.hear({"type": fr.ISSUE_TYPE, "event_id": "$ask2", "sender": BOT, "origin_server_ts": fr.now_ms(),
-                   "content": {"event_id": "$n", "repo": "a/ids", "title": "t", "body": "b"}})
+                   "content": {"event_id": "$n", "repo": "a/ids", "title": "t", "body": "c"}})
         self.issues.tick()
         self.issues.finish()
         self.assertEqual([(answer["event_id"], answer["state"]) for answer in self.answers()], [("$m", "opened"), ("$n", "opened")])
@@ -255,7 +329,7 @@ class Opening(Base):
         self.ask("$n")
         self.assertEqual(self.github.made, [])
         self.client.request = plain
-        self.assertEqual(self.store.db.execute("SELECT state FROM issues WHERE event_id='$n'").fetchone()[0], "opening")
+        self.assertEqual(self.store.db.execute("SELECT state FROM issues WHERE event_id='$n'").fetchone()[0], "new")
 
     def test_a_closed_room_does_not_keep_the_other_answers(self):
         plain = self.client.request
@@ -274,12 +348,183 @@ class Opening(Base):
         self.work()
         self.assertEqual((self.issues.busy, self.answers()[-1]["number"]), (False, 7))
 
-    def test_too_many_are_held(self):
-        with mock.patch.object(fi, "PER_HOUR", 2):
-            for n in range(3):
-                self.ask(f"$m{n}")
+    def waits(self):
+        return [answer for answer in self.answers() if answer.get("waits")]
+
+    def at(self, minutes):
+        return mock.patch.object(fr, "now_ms", lambda: self.start + minutes * 60_000)
+
+    def test_there_is_no_limit(self):
+        for n in range(150):
+            self.ask(f"$m{n}", title=f"wish {n}")
+        self.assertEqual((len(self.github.made), {answer["state"] for answer in self.answers()}), (150, {"opened"}))
+
+    def test_a_refusal_of_github_waits_without_end_and_in_order(self):
+        self.start, self.github.closed = fr.now_ms(), 0
+        for n in range(3):
+            self.ask(f"$m{n}", title=f"wish {n}")
+        for minutes in range(1, 3 * 24 * 60, 13):
+            with self.at(minutes):
+                self.work()
+        self.assertEqual((self.github.made, {answer["state"] for answer in self.answers()}), ([], {"failed"}))
+        self.github.closed = None
+        with self.at(4 * 24 * 60):
+            for _ in range(3):
+                self.work()
+        self.assertEqual([title for _, title, _ in self.github.made], ["wish 0", "wish 1", "wish 2"])
+        self.assertEqual([answer["event_id"] for answer in self.answers() if answer["state"] == "opened"], ["$m0", "$m1", "$m2"])
+
+    def test_the_room_hears_of_waiting_after_ten_minutes_and_once_an_hour(self):
+        self.start, self.github.closed = fr.now_ms(), 7200
+        self.ask("$m0", title="wish 0")
+        self.ask("$m1", title="wish 1")
+        for minutes, told in ((9, 0), (11, 2), (30, 2)):
+            with self.at(minutes):
+                self.work()
+            self.assertEqual(len(self.waits()), told, minutes)
+        self.assertEqual([(a["state"], a["limit"], a["first"], a["why"]) for a in self.waits()], [("failed", "github", True, fi.FULL), ("failed", "github", False, fi.FULL)])
+        self.assertLess(abs(self.waits()[0]["until"] - self.start - 7_200_000), 60_000)
+        with self.at(90):
+            self.ask("$m2", title="wish 2")
+        with self.at(101):
+            self.work()
+        self.assertTrue(self.waits()[-1]["first"])
+
+    def test_a_restart_does_not_repeat_the_notice(self):
+        self.start, self.github.closed = fr.now_ms(), 7200
+        self.ask("$m0", title="wish 0")
+        with self.at(11):
+            self.work()
+            old = self.issues
+            self.issues = self.listener.issues = fi.Issues(self.store, old.settings, self.client, bot_id=BOT, github=self.github, name=old.name, pool=old.pool,
+                                                           say=lambda _: None)
+            self.ask("$m1", title="wish 1")
+        with self.at(23):
+            self.work()
+        self.assertEqual([(a["event_id"], a["first"]) for a in self.waits()], [("$m0", True), ("$m1", False)])
+
+    def test_better_words_that_are_there_already_are_not_written_again(self):
+        self.ask("$m0", repo="a/ids#1", body="The part is wrong.")
+        self.ask("$m1", repo="a/ids#1", body="allen says the part is wrong.")
+        self.assertEqual(self.answers()[-1]["state"], "refused")
+        self.ask("$m1", repo="a/ids#1", body="The part is wrong.")
+        self.assertEqual((len(self.github.made), self.answers()[-1]["number"]), (1, 1))
+
+    def test_a_short_wait_is_not_mentioned(self):
+        self.start, self.github.closed = fr.now_ms(), 60
+        self.ask()
+        self.github.closed = None
+        with self.at(2):
+            self.work()
+        self.assertEqual([answer["state"] for answer in self.answers()], ["opened"])
+
+    def test_nothing_is_asked_before_the_time_github_named(self):
+        self.start, self.github.closed = fr.now_ms(), 600
+        self.ask("$m0", title="wish 0")
+        self.github.closed = None
+        self.ask("$m1", title="wish 1")
+        with self.at(9):
+            self.work()
+        self.assertEqual(self.github.made, [])
+        with self.at(10.1):
+            self.work()
         self.assertEqual(len(self.github.made), 2)
-        self.assertIn("later", self.answers()[-1]["why"])
+
+    def test_a_restart_keeps_the_time_github_named(self):
+        self.start, self.github.closed = fr.now_ms(), 3600
+        self.ask()
+        self.github.closed, old = None, self.issues
+        self.issues = fi.Issues(self.store, old.settings, self.client, bot_id=BOT, github=self.github, name=old.name, pool=old.pool, say=lambda _: None)
+        for minutes, made in ((1, 0), (59, 0), (61, 1)):
+            with self.at(minutes):
+                self.work()
+            self.assertEqual(len(self.github.made), made, minutes)
+        self.assertEqual(self.store.setting("github_closed_until"), "0")
+
+    def test_who_failed_before_the_refusal_still_goes_first(self):
+        self.start, self.github.fail = fr.now_ms(), 1
+        self.ask("$m0", title="wish 0")
+        self.soon()
+        self.github.closed = 120
+        self.work()
+        self.ask("$m1", title="wish 1")
+        with self.at(1):
+            self.ask("$m2", title="wish 2")
+        self.github.closed = None
+        with self.at(15):
+            for _ in range(3):
+                self.work()
+        self.assertEqual([title for _, title, _ in self.github.made], ["wish 0", "wish 1", "wish 2"])
+
+    def test_a_silent_chat_server_uses_up_no_try(self):
+        self.start, self.issues.name = fr.now_ms(), mock.Mock(side_effect=fi.ChatDown("chat server: HTTP 503"))
+        self.ask()
+        for minutes in range(1, 60):
+            with self.at(minutes):
+                self.work()
+        self.assertEqual((self.github.made, self.answers()), ([], []))
+        self.issues.name = lambda room, event: "allen"
+        with self.at(62):
+            self.work()
+        self.assertEqual(self.answers()[-1]["state"], "opened")
+
+    def test_the_coordinator_hears_of_it_once(self):
+        self.start, self.github.closed = fr.now_ms(), 0
+        self.ask(title="secret words")
+        for minutes in range(1, 300, 7):
+            with self.at(minutes):
+                self.work()
+        (told,) = [row for row in self.store.inbox(everything=True) if row["notice"]]
+        self.assertEqual(told["coordinator"], 1)
+        self.assertNotIn("secret", told["notice"])
+
+    def test_the_same_text_in_the_same_place_is_written_once(self):
+        self.ask("$m0")
+        self.ask("$m1")
+        self.ask("$m2", repo="a/site")
+        self.assertEqual([repo for repo, _, _ in self.github.made], ["a/ids", "a/site"])
+        self.assertEqual([(answer["event_id"], answer["number"]) for answer in self.answers()], [("$m0", 1), ("$m1", 1), ("$m2", 2)])
+
+    def test_the_title_of_a_comment_does_not_count(self):
+        self.ask("$m0", repo="a/ids#1", title="Comment")
+        self.ask("$m1", repo="a/ids#1", title="Comment on #1")
+        self.assertEqual(len(self.github.made), 1)
+        self.ask("$m2", title="one")
+        self.ask("$m3", title="two")
+        self.assertEqual(len(self.github.made), 3)
+
+    def test_the_same_text_waits_for_the_first(self):
+        self.start, self.github.closed = fr.now_ms(), 60
+        self.ask("$m0")
+        self.ask("$m1")
+        self.github.closed = None
+        for minutes in (2, 3):
+            with self.at(minutes):
+                self.work()
+        self.assertEqual((len(self.github.made), [answer["number"] for answer in self.answers()]), (1, [1, 1]))
+
+    def test_a_program_that_goes_round_is_stopped(self):
+        for n in range(fi.LOOP + 5):
+            self.ask("$m", repo=f"a/ids#{n + 1}", title="Comment", body=f"text {n}")
+        self.assertEqual(len(self.github.made), fi.LOOP)
+        self.assertEqual([answer["state"] for answer in self.answers()[-5:]], ["refused"] * 5)
+        self.assertEqual(len([row for row in self.store.inbox(everything=True) if "is stopped" in (row["notice"] or "")]), 1)
+        self.ask("$first", repo="a/ids#1", title="")
+        for n in range(fi.LOOP):
+            self.ask("$first", repo=f"a/ids#{n + 2}", title="Comment", body=f"other {n}")
+        made = len(self.github.made)
+        self.ask("$first", repo="a/ids#1", title="Comment", body="better words")
+        self.assertEqual((made, len(self.github.made)), (2 * fi.LOOP, 2 * fi.LOOP))
+        self.ask("$another", title="a member's next wish")
+        self.assertEqual(len(self.github.made), 2 * fi.LOOP + 1)
+
+    def test_the_writer_is_an_account(self):
+        said = message("$m", "x", sender="@z:example.org")
+        self.assertEqual(fi.writer_of(said), "@z:example.org")
+        said["content"]["com.beeper.per_message_profile"] = {"id": "17", "displayname": "Zoe"}
+        self.assertEqual(fi.writer_of(said), "@z:example.org 17")
+        said["content"]["com.beeper.per_message_profile"].pop("id")
+        self.assertEqual(fi.writer_of(said), "@z:example.org")
 
     def test_an_answer_that_was_not_sent_is_sent_later(self):
         self.client.fail = True
@@ -302,16 +547,38 @@ class Opening(Base):
 
 
 class Command(unittest.TestCase):
-    def test_the_text_is_no_argument(self):
-        ran = []
+    def answers(self, code, out, error=""):
+        self.ran = []
 
         def run(command, **more):
-            ran.append((command, more["input"]))
-            return subprocess.CompletedProcess(command, 0, "https://github.com/a/ids/issues/12\n", "")
-        self.assertEqual(fi.GitHub(run).open("a/ids", "--web", "body"), 12)
-        self.assertEqual(ran[0][1], "body")
-        self.assertEqual(ran[0][0][:5], ["gh", "issue", "create", "-R", "a/ids"])
-        self.assertIn("--title=--web", ran[0][0])
+            self.ran.append((command, more["input"]))
+            return subprocess.CompletedProcess(command, code, out, error)
+        return fi.GitHub(run)
+
+    def test_the_text_is_no_argument(self):
+        self.assertEqual(self.answers(0, 'HTTP/2.0 201 Created\r\nX: 1\r\n\r\n{"number": 12}').open("a/ids", "--web", "body"), 12)
+        self.assertEqual(json.loads(self.ran[0][1]), {"title": "--web", "body": "body"})
+        self.assertEqual(self.ran[0][0], ["gh", "api", "--include", "repos/a/ids/issues", "--method", "POST", "--input", "-"])
+
+    def test_a_refusal_names_its_end(self):
+        reset = fr.now_ms() // 1000 + 900
+        for head, body, wait in (("HTTP/2.0 403 Forbidden\r\nRetry-After: 120", "{}", 120), ("HTTP/2.0 429 Too Many Requests\r\nretry-after: 7", "{}", 7),
+                                 (f"HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: {reset}", "{}", 900),
+                                 ("HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 80", '{"message": "You have exceeded a secondary rate limit"}', 0)):
+            with self.subTest(head), self.assertRaises(fi.Limited) as caught:
+                self.answers(1, f"{head}\r\n\r\n{body}", "gh: HTTP 403").open("a/ids", "t", "b")
+            self.assertAlmostEqual(caught.exception.wait, wait, delta=2)
+        with self.assertRaises(fi.Limited) as caught:
+            self.answers(1, "HTTP/2.0 429 Too Many Requests\r\nRetry-After: 3600\r\n\r\n{}", "gh: HTTP 429").comment("a/ids#1", "b")
+        self.assertEqual(caught.exception.wait, 3600)
+        with self.assertRaises(fi.Limited):
+            self.answers(1, "", "gh: API rate limit exceeded (HTTP 403)").find("a/ids", "x", 0)
+
+    def test_another_refusal_is_no_limit(self):
+        for head in ("HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 80", "HTTP/2.0 502 Bad Gateway"):
+            with self.subTest(head), self.assertRaises(fi.GhError) as caught:
+                self.answers(1, head + '\r\n\r\n{"message": "Resource not accessible"}', "gh: HTTP 403").open("a/ids", "t", "b")
+            self.assertNotIsInstance(caught.exception, fi.Limited)
 
     def test_settings(self):
         self.assertIsNone(fi.Settings.load(None))

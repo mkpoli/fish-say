@@ -65,14 +65,14 @@ class Work(Base):
         return self.pages.get(url, b"<p>hi <a href='/next?page=2#x'>next</a>"), "text/html", url
 
     def row(self, number=1):
-        return self.store.db.execute("SELECT * FROM jobs WHERE id=?", (number,)).fetchone()
+        return self.store.db.execute("SELECT * FROM member_jobs WHERE id=?", (number,)).fetchone()
 
     def states(self):
         return [content for path, content in self.client.sent if fj.STATE_TYPE in path]
 
     def running(self, number=1):
         with self.store.db:
-            self.store.db.execute("UPDATE jobs SET state='running', session=?, pane='w1:p7', tab='w1:t7' WHERE id=?", (JOB, number))
+            self.store.db.execute("UPDATE member_jobs SET state='running', session=?, pane='w1:p7', tab='w1:t7' WHERE id=?", (JOB, number))
         row = self.row(number)
         self.store.add_post(row["event_id"], ROOM, "中文", fr.Origin("w1:p7", JOB, "job"), "", row["body"], True)
         self.herdr.list.append(agent("w1:p7", JOB, "working", name="job1", tab="w1:t7"))
@@ -140,8 +140,8 @@ class Taking(Work):
         self.assertEqual(self.spawned, [1, 2, 3])
         self.assertEqual([(s["why"], s["before"]) for s in self.states() if s["event_id"] == "$w4"], [("place", 1)])
         with self.store.db:
-            self.store.db.execute("UPDATE jobs SET state='done', ended=1 WHERE id<4")
-            self.store.db.execute("INSERT INTO jobs(event_id,room_id,room,asked,state,started) "
+            self.store.db.execute("UPDATE member_jobs SET state='done', ended=1 WHERE id<4")
+            self.store.db.execute("INSERT INTO member_jobs(event_id,room_id,room,asked,state,started) "
                                   "SELECT '$x'||value, 'r', '', 0, 'done', ? FROM json_each('[1,2,3,4,5]')", (fr.now_ms(),))
         self.jobs.tick()
         self.assertEqual(self.spawned, [1, 2, 3])
@@ -279,7 +279,7 @@ class Running(Work):
 
     def test_every_address_of_the_member_is_fetched_by_the_program(self):
         with self.store.db:
-            self.store.db.execute("UPDATE jobs SET body='see https://Books.example/scan.pdf。 and http://[2606:4700:4700::1111]/x, https://a.example/1'")
+            self.store.db.execute("UPDATE member_jobs SET body='see https://Books.example/scan.pdf。 and http://[2606:4700:4700::1111]/x, https://a.example/1'")
         said = fj.call(self.tools, "request", {})
         self.assertEqual([url for url, _ in self.fetched], ["https://books.example/scan.pdf", "http://[2606:4700:4700::1111]/x", "https://a.example/1"])
         self.assertEqual(said.count("File: files/"), 3)
@@ -410,7 +410,7 @@ class Running(Work):
         for kept, state in ((True, "done"), (False, "stopped")):
             with self.subTest(kept=kept):
                 with self.store.db:
-                    self.store.db.execute("UPDATE jobs SET state='review', gone=0, post_id='', ended=0")
+                    self.store.db.execute("UPDATE member_jobs SET state='review', gone=0, post_id='', ended=0")
                 plain = self.ran
                 self.ran = lambda command, **more: self.jobs.removed(ROOM, "$w") or plain(command, **more)
                 self.assertIn("seems to have withdrawn", self.answer())
@@ -660,7 +660,7 @@ class Running(Work):
         self.said["$f"] = {**message("$f", "a.png", msgtype="m.image", url="mxc://example.org/abc"), "room_id": ROOM}
         self.said["$g"] = {**message("$g", "b.png", msgtype="m.image", url="mxc://example.org/abc"), "room_id": OTHER}
         with self.store.db:
-            self.store.db.execute("UPDATE jobs SET files=?", (json.dumps(["$f", "$g"]),))
+            self.store.db.execute("UPDATE member_jobs SET files=?", (json.dumps(["$f", "$g"]),))
         said = fj.call(self.tools, "request", {})
         self.assertIn("│ Please read this score", said)
         self.assertEqual(said.count("File: "), 1)
@@ -668,7 +668,7 @@ class Running(Work):
     def test_a_session_that_stands_still_is_reported(self):
         def back(minutes):
             with self.store.db:
-                self.store.db.execute("UPDATE jobs SET started=started-?, looked=looked-?, moved=moved-?", (minutes * 60_000,) * 3)
+                self.store.db.execute("UPDATE member_jobs SET started=started-?, looked=looked-?, moved=moved-?", (minutes * 60_000,) * 3)
         back(9)
         self.jobs.tick()
         self.assertFalse([line for line in self.lines if "stands still" in line])
@@ -684,7 +684,7 @@ class Running(Work):
         self.herdr.list.pop()
         for expected in ("waiting", "stopped"):
             with self.store.db:
-                self.store.db.execute("UPDATE jobs SET state='running', looked=0, tries=? WHERE id=1", (1 if expected == "waiting" else 2,))
+                self.store.db.execute("UPDATE member_jobs SET state='running', looked=0, tries=? WHERE id=1", (1 if expected == "waiting" else 2,))
             self.jobs.tick()
             self.assertEqual(self.row()["state"], expected)
 
@@ -726,7 +726,7 @@ class Opening(Work):
             with self.subTest(at=at):
                 self.ask(f"$x{at}")
                 self.jobs.tick()
-                number = self.store.db.execute("SELECT max(id) FROM jobs").fetchone()[0]
+                number = self.store.db.execute("SELECT max(id) FROM member_jobs").fetchone()[0]
                 self.closed.clear()
                 self.herdr.typed.clear()
 
@@ -832,6 +832,25 @@ class Switch(unittest.TestCase):
         settings = fj.Settings.load({"enabled": True, "workspace": "w1", "projects": {"a": {"path": "/x"}}})
         at = lambda hour, minute: int(datetime.datetime(2026, 12, 27, hour, minute, tzinfo=NOON).timestamp() * 1000)
         self.assertEqual([settings.quiet(at(*t), NOON) for t in ((23, 49), (23, 50), (3, 0), (7, 59), (8, 0))], [False, True, True, True, False])
+
+    def test_coexists_with_progress_jobs_table(self):
+        import fish_progress as fp
+
+        with tempfile.TemporaryDirectory() as root:
+            store = fr.Store(Path(root) / "replies.db")
+            self.addCleanup(store.db.close)
+            fp.make_tables(store.db)
+            settings = fj.Settings.load({
+                "enabled": True,
+                "workspace": "w1",
+                "folder": str(Path(root) / "jobs"),
+                "projects": {"a": {"path": str(Path(root) / "repo")}},
+            })
+            jobs = fj.Jobs(store, settings, mock.Mock(), mock.Mock(), member=lambda _: True, bot_id="@bot:example.org", tz=NOON)
+            tables = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertIn("jobs", tables)
+            self.assertIn("member_jobs", tables)
+            self.assertIsNotNone(jobs)
 
 
 if __name__ == "__main__":

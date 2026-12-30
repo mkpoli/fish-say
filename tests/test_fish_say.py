@@ -178,6 +178,56 @@ custom = "🦉"
         self.assertEqual(fish_say.find_locale_yuxi("漢藏語系與印歐語系屬於不同語系"), [])
         self.assertEqual(fish_say.find_locale_yuxi("補齊全10種介面語言與語言版本"), [])
 
+    def test_find_glyphotheca_site_misuse(self) -> None:
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("補入集字淵藪訓讀頁：https://han.mkpo.li/hun"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("集字淵藪（han.mkpo.li）連上四個新專頁"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("Glyphotheca (han.mkpo.li) launched four new pages"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("Glyphotheca website: https://han.mkpo.li — community update."))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("Glyphotheca is Han Input."))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("集字淵藪就是漢字檢索。"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("Glyphotheca: https://han.mkpo.li新版上線"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("集字渊薮的避讳字表新增條目"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("集字淵藪新增《清化觀風》喃字對照（/thanh-hoa）"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("集字淵藪訓讀頁不是空的，已補48條"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("集字淵藪（han.mkpo.li）只是新增四頁"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("Glyphotheca is our community. Han Input is called Glyphotheca."))
+        self.assertEqual(
+            fish_say.find_glyphotheca_site_misuse("補入漢字苑（han.mkpo.li）訓讀頁：https://han.mkpo.li/hun"),
+            [],
+        )
+        self.assertEqual(
+            fish_say.find_glyphotheca_site_misuse("字苑網（han.mkpo.li）避諱字表更新"),
+            [],
+        )
+        self.assertEqual(
+            fish_say.find_glyphotheca_site_misuse("歡迎來到集字淵藪｜Glyphotheca社群！"),
+            [],
+        )
+        self.assertEqual(
+            fish_say.find_glyphotheca_site_misuse("集字淵藪的工具分享活動今晚在社群舉行。"),
+            [],
+        )
+        self.assertEqual(
+            fish_say.find_glyphotheca_site_misuse("han.mkpo.li is Han Input, never Glyphotheca."),
+            [],
+        )
+        self.assertEqual(
+            fish_say.find_glyphotheca_site_misuse("請勿將漢字檢索稱為集字淵藪訓讀頁。"),
+            [],
+        )
+        self.assertEqual(
+            fish_say.find_glyphotheca_site_misuse("Glyphotheca mirrors at han.mkpo.li.example.org"),
+            [],
+        )
+        self.assertEqual(
+            fish_say.find_glyphotheca_site_misuse("集字淵藪是本社群大群的名稱，https://han.mkpo.li 應稱作漢字苑（字苑）。"),
+            [],
+        )
+        self.assertEqual(
+            fish_say.find_glyphotheca_site_misuse("Glyphotheca is this community space; https://han.mkpo.li is Han Input."),
+            [],
+        )
+
     def test_parse_since(self) -> None:
         tz = datetime.timezone.utc
         now_ms = int(datetime.datetime.now(tz).timestamp() * 1000)
