@@ -361,7 +361,7 @@ class Jobs:
 
     def places(self) -> int:
         """How many more sessions may start now."""
-        running = self.db.execute("SELECT count(*) FROM member_jobs WHERE state IN ('starting','running','closing')").fetchone()[0]
+        running = self.db.execute("SELECT count(*) FROM member_jobs WHERE state IN ('starting','running','closing') OR tab<>''").fetchone()[0]
         today = self.db.execute("SELECT count(*) FROM member_jobs WHERE started>?", (fr.now_ms() - DAY,)).fetchone()[0]
         return max(0, min(self.settings.at_once - running, self.settings.per_day - today))
 
@@ -542,11 +542,11 @@ class Jobs:
     def report(self, number: int, text: str, tab: str = "") -> None:
         """One line for the coordinator's tab, or for the tab that owns the project. Nothing a member wrote is in it."""
         self.say(f"job {number} {text}")
-        if not self.coordinator:
-            return
         agent = None
         with contextlib.suppress(fr.HerdrError):
             agent = fr.find_agent(tab, self.herdr.agents(), self.herdr.tab_labels) if tab else None
+        if not agent and not self.coordinator:
+            return
         origin = fr.Origin(str(agent.get("pane_id") or ""), fr._session_of(agent), "") if agent else fr.Origin("", "", "")
         key = f"$job-{number}-{uuid.uuid4().hex}"
         self.store.add_post(key, "", "", origin, "", "", False)

@@ -852,6 +852,51 @@ class Switch(unittest.TestCase):
             self.assertIn("member_jobs", tables)
             self.assertIsNotNone(jobs)
 
+    def test_unclosed_tab_keeps_concurrency_slot_occupied(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = fr.Store(Path(root) / "replies.db")
+            self.addCleanup(store.db.close)
+            herdr = mock.Mock()
+            herdr._call.side_effect = fr.HerdrError("busy")
+            settings = fj.Settings.load({
+                "enabled": True,
+                "workspace": "w1",
+                "at_once": 1,
+                "folder": str(Path(root) / "jobs"),
+                "projects": {"a": {"path": str(Path(root) / "repo")}},
+            })
+            jobs = fj.Jobs(store, settings, mock.Mock(), herdr, member=lambda _: True, bot_id="@bot:example.org", tz=NOON)
+            with store.db:
+                store.db.execute(
+                    "INSERT INTO member_jobs(event_id,room_id,room,asked,state,tab,pane) VALUES('$1','!r','r',1,'running','w1:t9','w1:p9')"
+                )
+            row = store.db.execute("SELECT * FROM member_jobs WHERE id=1").fetchone()
+            jobs.end(row, "stopped", "stopped by hand")
+            self.assertEqual(jobs.places(), 0)
+            herdr._call.side_effect = None
+            jobs.close_tab(store.db.execute("SELECT * FROM member_jobs WHERE id=1").fetchone())
+            self.assertEqual(jobs.places(), 1)
+
+    def test_report_reaches_project_owner_without_coordinator(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = fr.Store(Path(root) / "replies.db")
+            self.addCleanup(store.db.close)
+            herdr = mock.Mock()
+            herdr.agents.return_value = [{"pane_id": "w1:p2", "tab_id": "w1:t2", "title": "owner", "session_id": "s2"}]
+            herdr.tab_labels.return_value = {"w1:t2": "owner"}
+            settings = fj.Settings.load({
+                "enabled": True,
+                "workspace": "w1",
+                "folder": str(Path(root) / "jobs"),
+                "projects": {"a": {"path": str(Path(root) / "repo"), "tab": "owner"}},
+            })
+            jobs = fj.Jobs(store, settings, mock.Mock(), herdr, member=lambda _: True, bot_id="@bot:example.org", tz=NOON, coordinator="")
+            jobs.report(1, "has a result", "owner")
+            queued = store.db.execute("SELECT notice, coordinator FROM replies").fetchall()
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0]["coordinator"], 0)
+            self.assertIn("Member work 1 has a result", queued[0]["notice"])
+
 
 if __name__ == "__main__":
     unittest.main()
