@@ -47,7 +47,11 @@ import fish_cards
 import fish_files
 import fish_findings
 import fish_issues
+import fish_jobs
+import fish_looks
+import fish_models
 import fish_pages
+import fish_progress
 import fish_replies
 import fish_votes
 
@@ -77,23 +81,7 @@ _LATIN_WORD_RE = re.compile(r"[A-Za-z]{4,}")
 _ZH_HONORIFIC_SUFFIX_RE = re.compile(r"^\s*(?:老師|老师|先生|女士|小姐|同學|同学|師兄|师兄|師姐|师姐|大大|大|兄|君)")
 _ZH_INFORMAL_YOU_RE = re.compile(r"(?<!迷)[你妳]")
 
-MODEL_EMOJIS: dict[str, str] = {
-    "deepseek": "🐋",
-    "gemini": "✨",
-    "gpt": "🌀",
-    "claude": "✴️",
-    "grok": "⚡",
-    "glm": "🔮",
-    "qwen": "🟣",
-    "kimi": "🌙",
-    "mimo": "🐱",
-    "muse": "🎨",
-    "hunyuan": "💠",
-    "ling": "🫧",
-    "seed": "🌱",
-    "dots": "🔴",
-    "abliteration": "🧪",
-}
+MODEL_EMOJIS: dict[str, str] = {key: model.sign for key, model in fish_models.MODELS.items()}
 
 _MODEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("deepseek", re.compile(r"deepseek|reasonix|\bds\b", re.IGNORECASE)),
@@ -159,6 +147,10 @@ class Config:
     cards: fish_cards.Settings | None = None
     issues: fish_issues.Settings | None = None
     pages: fish_pages.Settings | None = None
+    looks: fish_looks.Settings | None = None
+    jobs: bool = False
+    job_owners: Mapping[str, str] = dataclasses.field(default_factory=dict)  # repository: tab
+    member_jobs: fish_jobs.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -245,6 +237,10 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         cards=fish_cards.Settings.load(raw.get("cards")),
         issues=fish_issues.Settings.load(raw.get("issues")),
         pages=fish_pages.Settings.load(raw.get("pages")),
+        looks=fish_looks.Settings.load(raw.get("looks")),
+        jobs=raw.get("jobs", {}).get("enabled") is True,
+        job_owners={str(repo): str(tab) for repo, tab in ((raw.get("findings") or {}).get("owners") or {}).items()},
+        member_jobs=fish_jobs.Settings.load(raw.get("member_jobs")),
     )
 
 
@@ -479,6 +475,34 @@ def find_forbidden_terms(
     return hits
 
 
+# Words for whoever runs a site. The user is never called by one of them, only 殿下.
+_RUNNER_RE = re.compile(
+    r"站主(?![页頁题題體体流机機办辦动動编編力营營张張]|要(?!求|確|确|先|決|决|點|点|看|同意|說|说|親|亲))"
+    r"|(?<![車车驛驿])站[长長](?![达達][\d一二三四五六七八九十百千數数兩两]|期(?![望待]))|(?<!出)版主|群主|[運运][營営营]者|管理者|管理[员員]"
+    r"|[网網]站的?(?:主人|管理者|所有者|擁有者|拥有者)|管理(?:這個|这个)?[网網]站的人|管理人(?![员員才手數数群口物格力均次工類类文])"
+    r"|サイトの?(?:ぬし|オーナー|管理者|運営者|主(?!要|な|力|題|体|たる|に(?![伝聞確言お相渡報頼任])))|サイトを運営(?:している|する)(?:人|方)|オーナー|ウェブマスター"
+    r"|운영자|운영진|관리자|웹\s?마스터|주인장|(?:사이트|홈페이지)(?:의)?\s*(?:주인|소유자)|사이트를 운영하는 (?:사람|분)"
+    r"|(?<!\w)(?:chủ (?:trang|site|web|sở hữu)|quản trị viên|(?:người )?(?:điều hành|quản lý|quản trị) (?:trang|site|web))"
+    r"|(?<![\w-])(?:(?:web|site)[ -]?master|(?:web)?site[ -]admin(?:istrator)?|(?:web)?(?:site|page|repo|repository|project)(?:['’]s)?[ -]owner"
+    r"|owners? of (?:the|this|these|your) (?:web)?(?:site|page|repo|repositorie|repository|project)s?|the (?:site['’]s )?owner(?! of\b)"
+    r"|(?:person|people) who runs? (?:the|this|these) (?:web)?sites?)s?(?!\w)",
+    re.IGNORECASE,
+)
+# A link ends before the text around it, which often follows without a space.
+_LINK_RE = re.compile(r"https?://[^\s\"'“”‘’「」『』<>\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+")
+# What somebody else said: in quotation marks, or a quoted line.
+_SAID_RE = re.compile(r"「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|\"[^\"\n]*\"|(?<!\w)'[^\n]*?'(?!\w)|^[ \t]*>.*$", re.MULTILINE)
+RUNNER_HINT = "殿下 (Japanese 殿下, Korean 전하(殿下), English 殿下, Vietnamese 殿下 (Điện hạ))"
+
+
+def find_runner_words(text: str) -> list[str]:
+    """Words such as 站主 outside links and quotations, each once."""
+    cleaned, before = _LINK_RE.sub(" ", text), ""
+    while cleaned != before:  # a quotation may hold another
+        cleaned, before = _SAID_RE.sub(" ", cleaned), cleaned
+    return list(dict.fromkeys(match[0] for match in _RUNNER_RE.finditer(cleaned)))
+
+
 def find_excluded_project(text: str, cfg: Config, cwd: Path | None = None) -> str | None:
     """Reject messages matching locally configured project exclusions."""
     if cfg.exclude_text_pattern:
@@ -537,6 +561,56 @@ def find_locale_yuxi(text: str) -> list[str]:
         if _YUXI_FAMILY_PREFIX_RE.search(m.group("prefix")):
             continue
         hits.append(m.group(0))
+    return list(dict.fromkeys(hits))
+
+
+_GLYPHOTHECA_NAME_RE = re.compile(r"集字[淵渊][藪薮]|Glyphotheca", re.IGNORECASE)
+_GLYPHOTHECA_DIRECT_SITE_RE = re.compile(
+    r"(?:集字[淵渊][藪薮]|Glyphotheca)\s*(?:"
+    r"\]?\s*[（(]\s*(?:https?://)?han\.mkpo\.li(?![.a-zA-Z0-9_-])"
+    r"|(?:的|の|의)?\s*(?:訓讀頁|训读页|訓読ページ|韻書頁|韵书页|二重[語语形]|避[諱讳]字表?|清化[觀观観][風风]|"
+    r"度量衡頁|方言字頁|喃字頁|[釋释釈]文頁|IVD|[異异][體体]字序列|站|網[站页頁]|主[頁页]|專[頁页]|[頁页]面|ページ)"
+    r"|\s+(?:website|site)\b"
+    r")",
+    re.IGNORECASE,
+)
+_GLYPHOTHECA_HAN_INPUT_SIGNAL_RE = re.compile(
+    r"han\.mkpo\.li(?![.a-zA-Z0-9_-])|\bhan[- ]?input\b|漢字苑|汉字苑|字苑[網网]?|漢字檢索|汉字检索|漢字検索|"
+    r"訓讀頁|训读页|訓読ページ|朝鮮韻書|朝鲜韵书|清化[觀观観][風风]|避[諱讳]字表?|二重[語语形]|"
+    r"/(?:hun|kr-rhymes|shiwen|doublets|thanh-hoa|taboo|variation|units|nom)\b",
+    re.IGNORECASE,
+)
+_GLYPHOTHECA_DISAMBIG_RE = re.compile(
+    r"(?:(?:不是|並非|并非|僅為|仅为|只是|只[作是]為)[^。！？!?\n]{0,16}(?:網[站页頁]|站名|工具|han\.mkpo\.li|han[- ]?input|漢字苑|汉字苑|字苑|漢字檢索|汉字检索|大?群|社群|社區|社区|空間|空间))"
+    r"|(?:(?:勿|不要|別|别|切勿)[將把稱称呼]?[^。！？!?\n]{0,20}(?:稱|称|叫|作|當|当|集字[淵渊][藪薮]|Glyphotheca))"
+    r"|(?:\b(?:never|do not|don't|not)\b[^.!?\n]{0,30}(?:call|name|refer|han\.mkpo\.li|han[- ]?input|glyphotheca))"
+    r"|(?:(?:集字[淵渊][藪薮]|Glyphotheca)[^。！？!?\n]{0,24}(?:是|為|为|僅為|仅为|は|는|\bis\b)[^。！？!?\n]{0,24}"
+    r"(?:大?群|社群|社區|社区|空間|空间|コミュニティ|커뮤니티|\b(?:community|space|group)\b))",
+    re.IGNORECASE,
+)
+_GLYPHOTHECA_GROUP_ONLY_RE = re.compile(
+    r"(?:集字[淵渊][藪薮]|Glyphotheca)[^。！？!?\n]{0,16}(?:大?群|社群|社區|社区|空間|空间|コミュニティ|커뮤니티|\b(?:community|space|group)\b)",
+    re.IGNORECASE,
+)
+
+
+def find_glyphotheca_site_misuse(text: str) -> list[str]:
+    """Flag calling han.mkpo.li (or its pages) 集字淵藪/Glyphotheca instead of 漢字苑 / Han Input."""
+    if not text or not _GLYPHOTHECA_NAME_RE.search(text):
+        return []
+    hits: list[str] = []
+    for sentence in re.split(r"[\n。！？!?]+|\.(?=\s|$)", text):
+        if not sentence or not _GLYPHOTHECA_NAME_RE.search(sentence):
+            continue
+        if _GLYPHOTHECA_DISAMBIG_RE.search(sentence):
+            continue
+        direct = [m.group(0) for m in _GLYPHOTHECA_DIRECT_SITE_RE.finditer(sentence)]
+        if direct:
+            hits.extend(direct)
+        elif _GLYPHOTHECA_HAN_INPUT_SIGNAL_RE.search(sentence) and not _GLYPHOTHECA_GROUP_ONLY_RE.search(sentence):
+            m = _GLYPHOTHECA_NAME_RE.search(sentence)
+            if m:
+                hits.append(m.group(0))
     return list(dict.fromkeys(hits))
 
 
@@ -1057,6 +1131,16 @@ def cmd_rooms(args: argparse.Namespace, cfg: Config) -> None:
         print(f"{rid}\t{alias or '-'}\t{name}")
 
 
+def cmd_models(args: argparse.Namespace, cfg: Config) -> None:
+    rows = [{"key": key, "name": fish_models.MODELS[key].name if key in fish_models.MODELS else key, "sign": sign}
+            for key, sign in cfg.model_emojis.items() if sign]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        for row in rows:
+            print(f"{row['sign']}\t{row['name']}")
+
+
 def cmd_find(args: argparse.Namespace, cfg: Config) -> None:
     client = MatrixClient(cfg)
     search_all = args.all or (args.room is not None and args.room.casefold() == "all")
@@ -1228,6 +1312,12 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
                 f"refusing to send repeated whale emoji {_PERSONA_WHALE} (found {whale_count}) — "
                 "use at most one 🐳 (or omit it and let fish-say append the single model emoji), or pass --force"
             )
+    # Not lifted by --force: the user has asked never to be called so.
+    if body and not getattr(args, "other_site", False):
+        runners = find_runner_words(body)
+        if runners:
+            sys.exit(f"not sent: {', '.join(repr(word) for word in runners)}. The user is never called that. Write {RUNNER_HINT}. "
+                     "Put a member's own words in quotation marks. Pass --other-site only when it means somebody at another site or is part of another word")
     if cfg.forbidden_terms and body and not args.allow_terms and not args.force:
         bad_terms = find_forbidden_terms(body, cfg.forbidden_terms)
         if bad_terms:
@@ -1260,6 +1350,15 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
             sys.exit(
                 f"refusing to send 語系/语系 for locale/language ({', '.join(yuxi_hits)}) — "
                 "語系 means language family (e.g. 漢藏語系); use 語言/語種/界面語言/語言版本 instead, or pass --allow-yuxi"
+            )
+    # Not lifted by --force: 集字淵藪｜Glyphotheca is strictly the community space name, never han.mkpo.li.
+    if body and not args.allow_terms:
+        glyphotheca_hits = find_glyphotheca_site_misuse(body)
+        if glyphotheca_hits:
+            sys.exit(
+                f"refusing to send 集字淵藪/Glyphotheca as a site name ({', '.join(glyphotheca_hits)}) — "
+                "集字淵藪｜Glyphotheca is ONLY the community group/space name, NEVER han.mkpo.li; "
+                "use 漢字苑/汉字苑 (略稱「字苑」、俗稱「字苑網」) / Han Input / han.mkpo.li, or pass --allow-terms"
             )
     if cfg.require_multilingual_announcements and body and not args.reply_to and not args.single_lang and not args.force:
         if not client.is_single_lang_room(args.room, rid):
@@ -1374,7 +1473,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         }
         if places:
             img_payload[PLACES_KEY] = places
-        if relates and not body and idx == 0:
+        if relates and idx == 0 and (not body or getattr(args, "reply_image", False)):
             img_payload["m.relates_to"] = relates
         payloads.append(img_payload)
     for document in documents:
@@ -1454,6 +1553,10 @@ def main(argv: list[str] | None = None) -> None:
     p_rooms = sub.add_parser("rooms", help="List joined Matrix rooms")
     p_rooms.set_defaults(func=cmd_rooms)
 
+    p_models = sub.add_parser("models", help="Show the sign of each model")
+    p_models.add_argument("--json", action="store_true")
+    p_models.set_defaults(func=cmd_models)
+
     p_find = sub.add_parser("find", help="Find recent messages and their event IDs")
     p_find.add_argument("room", nargs="?", help="Room ID, #alias/alias, name substring, or 'all'")
     p_find.add_argument("--all", action="store_true", help="Search across all joined rooms")
@@ -1480,6 +1583,7 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--allow-cantonese", action="store_true", help="Allow Cantonese phrasing when reject_cantonese is enabled")
     p_send.add_argument("--allow-yuxi", action="store_true", help="Allow 語系/语系 when genuinely discussing language families")
     p_send.add_argument("--allow-terms", action="store_true", help="Allow terms matching [guardrails.forbidden_terms]")
+    p_send.add_argument("--other-site", action="store_true", help="站長, owner, 管理人 and the like mean somebody at another site, never the user")
     p_send.add_argument("--checked", metavar="TEXT", help="What was tried before asking members or saying it cannot be done (not posted)")
     p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
     p_send.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
@@ -1487,11 +1591,27 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--bot-answer-seen", metavar="EVENT", help="You have read the chat bot's own answer to the message, and this post adds to it or corrects it")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
+    p_send.add_argument("--reply-image", action="store_true", help="Let the first picture answer the post too")
     p_send.add_argument("--topic", help="Also report messages in the room that contain this phrase, for three days")
     p_send.add_argument("--notify-tab", metavar="TAB", help="Report answers to another herdr tab (label, agent name, pane or session ID)")
     p_send.add_argument("--no-notify", action="store_true", help="Do not record this post or report answers to it")
     p_send.add_argument("message", nargs="*", help="Message text, or '-' / stdin")
     p_send.set_defaults(func=cmd_send)
+
+    p_job = sub.add_parser("job", help="Write one line on how far your job is; the chat bot answers members from it")
+    p_job.add_argument("job", help="Name of the job; REPO#NUMBER when it has an issue or a pull request")
+    p_job.add_argument("line", help=f"What is done, what comes next, what it waits for: up to {fish_progress.MAX_LINE} characters, in plain Chinese as to a member, without names of members")
+    p_job.add_argument("--state", choices=fish_progress.STATES, help="ready: made or merged, not yet live or sent. sent: live or handed over")
+    p_job.add_argument("--issue", metavar="REPO#N", help="Its issue or pull request")
+    p_job.add_argument("--title", help="What the job is, in a few words")
+    p_job.add_argument("--reply-to", metavar="EVENT", help="The member's message it began with")
+    p_job.add_argument("--answers", metavar="EVENT", help="The question that no job was known for")
+    p_job.set_defaults(func=fish_progress.cmd_job)
+
+    p_jobs = sub.add_parser("jobs", help="Show the jobs and their lines")
+    p_jobs.add_argument("--all", action="store_true", help="Also those that were sent or stopped, and those whose issue was closed")
+    p_jobs.add_argument("--json", action="store_true", help="Output JSON")
+    p_jobs.set_defaults(func=fish_progress.cmd_jobs)
 
     p_inbox = sub.add_parser("inbox", help="Read chat answers to posts made with fish-say")
     p_inbox.add_argument("ids", nargs="*", type=int, metavar="ITEM", help="Item numbers (default: unread answers for this tab)")
@@ -1547,6 +1667,40 @@ def main(argv: list[str] | None = None) -> None:
     p_settle.add_argument("ask", type=int, metavar="QUESTION")
     p_settle.add_argument("answer", choices=("yes", "no", "withdraw"), help="withdraw closes a question nobody answered; it may be asked again")
     p_settle.set_defaults(func=lambda args, cfg: fish_votes.cmd_settle(args, cfg, MatrixClient(cfg)))
+
+    p_result = sub.add_parser("job-result", help="Show the result of a member's work, as a quote to check")
+    p_result.add_argument("number", type=int, metavar="WORK")
+    p_result.add_argument("draft", nargs="?", type=int, metavar="DRAFT")
+    p_result.set_defaults(func=fish_jobs.cmd_result)
+
+    p_answer = sub.add_parser("job-answer", help="Answer the member with a result you have checked, and end the work")
+    p_answer.add_argument("number", type=int, metavar="WORK")
+    p_answer.add_argument("text", help="Your own words, or - to read them from standard input")
+    p_answer.add_argument("--checked", required=True, metavar="HOW", help="What you compared with the files themselves")
+    p_answer.add_argument("--picture", action="store_true", help="Post the picture of the result too")
+    p_answer.set_defaults(func=fish_jobs.cmd_answer)
+
+    p_member_jobs = sub.add_parser("member-jobs", help="Work that chat members asked for: what runs and what waits")
+    p_member_jobs.add_argument("number", nargs="?", type=int, metavar="WORK")
+    p_member_jobs.set_defaults(func=fish_jobs.cmd_jobs)
+
+    p_allow = sub.add_parser("job-allow", help="Coordinator tab: let waiting work start, or refuse it")
+    p_allow.add_argument("number", type=int, metavar="WORK")
+    p_allow.add_argument("answer", choices=("yes", "no"))
+    p_allow.add_argument("--why", choices=fish_jobs.REFUSALS, help="With no: the reason the member is told")
+    p_allow.set_defaults(func=fish_jobs.cmd_allow)
+
+    p_stop = sub.add_parser("job-stop", help="End a member's work and close its tab")
+    p_stop.add_argument("number", type=int, metavar="WORK")
+    p_stop.set_defaults(func=fish_jobs.cmd_stop)
+
+    p_start = sub.add_parser("job-start", help="Used by the listener: open the session of one work")
+    p_start.add_argument("number", type=int, metavar="WORK")
+    p_start.set_defaults(func=fish_jobs.cmd_start)
+
+    p_tools = sub.add_parser("job-tools", help="Used by a session: its tools, over standard input and output")
+    p_tools.add_argument("number", type=int, metavar="WORK")
+    p_tools.set_defaults(func=lambda args, cfg: fish_jobs.cmd_tools(args, cfg, MatrixClient(cfg)))
 
     p_votes = sub.add_parser("votes", help="Stop or restart voting, or show whether it is on")
     p_votes.add_argument("action", choices=("stop", "start", "status"))

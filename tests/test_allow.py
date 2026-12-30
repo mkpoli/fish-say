@@ -56,7 +56,7 @@ class Pages(fa.GitHub):
 
 class Allowing(Base):
     def make(self, **changes):
-        super().make(**{"accounts": frozenset({"mkpoli"}), "active_days": 7, "by_hand": {ORDERED: "w9:p9"}, **changes})
+        super().make(**{"accounts": frozenset({"mkpoli"}), "active_days": 3, "by_hand": {ORDERED: "w9:p9"}, **changes})
         self.pages = Pages()
         self.allowed = self.listener.allowed = fa.Allowed(self.votes, self.pages, self.herdr)
         self.rule = "public"
@@ -83,7 +83,8 @@ class Allowing(Base):
     def test_the_line_of_27_december(self):
         sent = self.said(message("$a", "#464和#471可以"))
         self.assertEqual(self.pages.merges, [(REPO, 464, HEAD), (REPO, 471, HEAD)])
-        self.assertIn("\U0001f4e8", "".join(sent), "a receipt keeps the chat bot silent")
+        self.assertIn(fr.RECEIPT_KEY, "".join(sent), "a silent receipt keeps the chat bot silent")
+        self.assertNotIn("\U0001f4e8", "".join(sent), "no noisy envelope reaction")
         self.assertEqual(sum("已經合併：site#464、site#471" in part for part in sent), 1, "one answer for both")
         self.assertEqual(sum("is merged now. Deploy it" in notice for notice in self.notices()), 2)
 
@@ -132,9 +133,9 @@ class Allowing(Base):
         self.assertEqual(self.merged(), [(TOOL, 12)])
 
     def test_who_may(self):
-        self.client.first[MEMBER] = self.now - 6 * fv.DAY
+        self.client.first[MEMBER] = self.now - 2 * fv.DAY
         sent = self.said(message("$a", "#464 可以"))
-        self.assertTrue(any("滿7天" in part for part in sent))
+        self.assertTrue(any("滿3天" in part for part in sent))
         self.said(message("$b", "#464 可以", sender=IDS), message("$c", "#464 可以", sender="@x:elsewhere.org"), message("$d", "#464 可以", sender=BOT))
         self.assertEqual(self.merged(), [])
         self.said(message("$e", "#464 可以", sender=SECOND))
@@ -174,7 +175,7 @@ class Allowing(Base):
     def test_what_the_owner_keeps(self):
         self.pages.error[REPO, 464] = fv.OwnersOnly("a vote cannot approve changes to src/auth/x.ts")
         sent = self.said(message("$a", "#464 可以"))
-        self.assertTrue(any("由站長決定" in part for part in sent) and not any("src/auth" in part for part in sent))
+        self.assertTrue(any("由殿下決定" in part for part in sent) and not any("src/auth" in part for part in sent))
         self.pages.error.clear()
         self.look()
         self.assertEqual(self.merged(), [])

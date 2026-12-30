@@ -65,6 +65,12 @@ NEVER_REPOS = re.compile(r"/(?:fish-|.*bridge|.*relay|.*bot$|.*secrets?$|\.githu
 HOLD_LABEL_RE = re.compile(r"hold|rework|do.not.merge|blocked|wip|needs.(?:user|owner|spec)", re.IGNORECASE)
 
 
+def _own_words(found: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The comments and reviews of a pull request without those written for a member of the chat. These stand under the
+    author's account as well, and nothing a member says may count as a note of a review."""
+    return [item for item in [*found["comments"], *found["reviews"]] if fr.CHAT_MARK not in (item["body"] or "")]
+
+
 class VoteError(Exception):
     """Why a question cannot be asked or a merge cannot go ahead."""
 
@@ -86,7 +92,7 @@ class Settings:
     held: frozenset[str] = frozenset()
     people: tuple[frozenset[str], ...] = ()
     yes_needed: int = 1
-    active_days: int = 30
+    active_days: int = 3
     objection_minutes: float = 30
     open_per_room: int = 3
     quiet_from: int = 0
@@ -260,6 +266,15 @@ _ENOUGH = {
 }
 _TO = {"zh-Hant": "@{}老師，", "zh-Hans": "@{}老师，", "ja": "@{}さん、", "ko": "@{}님, ", "vi": "@{} ", "en": "@{} "}
 _LINK = {"multi": "\n🔗 ", "zh-Hant": "\n看看：", "zh-Hans": "\n看看：", "ja": "\n詳細：", "ko": "\n보기: ", "vi": "\nXem: ", "en": "\nSee: "}
+# Added to the question's own post when its pull request is merged or closed.
+_OVER = {
+    "merged": {"multi": "✅ 已合併 · 병합됨 · マージ済み · Merged", "zh-Hant": "✅ 已合併", "zh-Hans": "✅ 已合并", "ja": "✅ マージ済み",
+               "ko": "✅ 병합됨", "vi": "✅ Đã gộp", "en": "✅ Merged"},
+    "closed": {"multi": "已關閉，沒有合併 · 병합하지 않고 닫음 · マージせずに終了 · Closed without merging", "zh-Hant": "已關閉，沒有合併", "zh-Hans": "已关闭，没有合并",
+               "ja": "マージせずに終了", "ko": "병합하지 않고 닫음", "vi": "Đã đóng, không gộp", "en": "Closed without merging"},
+}
+# The relays to chats that cannot change a message leave an edit with this mark out.
+QUIET_EDIT_KEY = "org.glyphatlas.quiet_edit"
 _CLARIFY = {
     "multi": "👍 可以 / 贊成 / はい / yes？ 👎 不要 / 反對 / だめ / no？ 🐳",
     "zh-Hant": "想確認一下您的意思：要上線的話請按👍或回「可以」，不要的話請按👎或回「不要」～ 🐳",
@@ -289,14 +304,28 @@ _WITHDRAWN = {
     "vi": "Câu hỏi này tạm rút lại rồi nên phiếu này không tính nha, có thể sẽ hỏi lại sau~ 🐳",
     "en": "This question was taken back for now, so this vote does not count. It may be asked again later~ 🐳",
 }
+# A reminder goes out once the room has been quiet for ten minutes, in a busy one three hours late at most.
+REMIND_QUIET = 10 * 60_000
+REMIND_LATEST = 3 * HOUR
+
+
+def question_name(ask: Mapping[str, Any]) -> str:
+    """The pull request and the first words of its question. The number stands first, since a bridge cuts what it quotes."""
+    text = re.sub(r"\A\s*(?:@[^，,：:\n]{1,40}[，,：:]\s*)?", "", ask["text"])
+    text = re.split(r"(?<=[。！？!?])|(?<=\.)\s|\n", text, maxsplit=1)[0].strip()
+    most = 40 if re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", text) else 80
+    short = text if len(text) <= most else text[:most].rstrip() + "…"
+    return f"{ask['repo'].split('/')[1]} #{ask['number']}" + (f": {short}" if short else "")
+
+
 _REMIND = {
-    "multi": "還在等大家的意見 · 意見을 기다립니다 · 意見を待ってるよ · Still waiting for opinions: 👍 / 👎 🐳",
-    "zh-Hant": "這一題還在等大家的意見：可以按👍，不要按👎，回覆也可以～ 🐳",
-    "zh-Hans": "这一题还在等大家的意见：可以按👍，不要按👎，回复也可以～ 🐳",
-    "ja": "この件、まだ意見を待ってるよ：よければ👍、だめなら👎、返信でも大丈夫～ 🐳",
-    "ko": "아직 의견을 기다리고 있어요: 찬성 👍, 반대 👎, 답장도 좋아요~ 🐳",
-    "vi": "Việc này vẫn đang chờ ý kiến: đồng ý 👍, không 👎, trả lời cũng được~ 🐳",
-    "en": "Still waiting for opinions on this one: 👍 for yes, 👎 for no, or a reply~ 🐳",
+    "multi": "{what}\n還在等大家的意見 · 意見을 기다립니다 · 意見を待ってるよ · Still waiting for opinions: 👍 / 👎 🐳",
+    "zh-Hant": "{what}\n這一題還在等大家的意見：可以按👍，不要按👎，回覆也可以～ 🐳",
+    "zh-Hans": "{what}\n这一题还在等大家的意见：可以按👍，不要按👎，回复也可以～ 🐳",
+    "ja": "{what}\nこの件、まだ意見を待ってるよ：よければ👍、だめなら👎、返信でも大丈夫～ 🐳",
+    "ko": "{what}\n아직 의견을 기다리고 있어요: 찬성 👍, 반대 👎, 답장도 좋아요~ 🐳",
+    "vi": "{what}\nViệc này vẫn đang chờ ý kiến: đồng ý 👍, không 👎, trả lời cũng được~ 🐳",
+    "en": "{what}\nStill waiting for opinions on this one: 👍 for yes, 👎 for no, or a reply~ 🐳",
 }
 
 
@@ -422,7 +451,7 @@ class GitHub:
         author = (found["author"] or {}).get("login")
         return any((item["author"] or {}).get("login") == author and (note := REVIEW_NOTE_RE.search(line)) and new.startswith(note[1].lower())
                    and (same := SAME_LOOK_RE.search(line)) and old.startswith(same[1].lower())
-                   for item in [*found["comments"], *found["reviews"]] for line in (item["body"] or "").splitlines())
+                   for item in _own_words(found) for line in (item["body"] or "").splitlines())
 
     def _review_carries(self, repo: str, base: str, commits: list[str], head: str) -> bool:
         """Whether one of the reviewed commits makes the same change as the head, with only the base merged in since."""
@@ -494,7 +523,7 @@ class GitHub:
         if found.get("reviewDecision") == "CHANGES_REQUESTED":
             raise OwnersOnly("a review asks for changes")
         author = (found["author"] or {}).get("login")
-        commits = [match[1].lower() for item in [*found["comments"], *found["reviews"]] if (item["author"] or {}).get("login") == author
+        commits = [match[1].lower() for item in _own_words(found) if (item["author"] or {}).get("login") == author
                    for match in REVIEW_NOTE_RE.finditer(item["body"] or "")]
         commits += [(review.get("commit") or {}).get("oid") or "" for review in found["reviews"]
                     if (review["author"] or {}).get("login") not in (None, author) and review["state"] in ("APPROVED", "COMMENTED")]
@@ -514,9 +543,30 @@ class GitHub:
 # --- questions and votes -------------------------------------------------------------------------
 
 
+def first_spoke(read: Callable[[str], dict[str, Any]], account: str, limit: int) -> int | None:
+    """When an account first spoke in the rooms: the first time found that is not after the limit, else the earliest one found."""
+    first = None
+    wanted = urllib.parse.quote(json.dumps({"types": ["m.room.message"], "senders": [account]}), safe="")
+    for room in read("/_matrix/client/v3/joined_rooms").get("joined_rooms") or []:
+        start = ""
+        for _ in range(5):
+            page = read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room, safe='')}/messages?dir=f&limit=20"
+                        f"&filter={wanted}" + (f"&from={urllib.parse.quote(start, safe='')}" if start else ""))
+            times = [e["origin_server_ts"] for e in page.get("chunk") or [] if e.get("sender") == account]
+            if times:
+                first = min(times + ([first] if first else []))
+            start = page.get("end")
+            if times or not start:
+                break
+        if first is not None and first <= limit:
+            break
+    return first
+
+
 class Votes:
     """The record of questions and answers. States: `asking` (being posted), `open`, `approved`, `coordinator`
-    (the vote could not settle it), `declined`, `withdrawn` (closed without an answer), `blocked` (may no longer be merged), `replaced`, `merged`."""
+    (the vote could not settle it), `declined`, `withdrawn` (closed without an answer), `blocked` (may no longer be merged), `replaced`, `merged`, `closed` (without merging).
+    The last two follow GitHub and say nothing about the answers."""
 
     def __init__(self, store: fr.Store, settings: Settings, github: GitHub, *, client: Any = None,
                  ignored: frozenset[str] = frozenset(), bot_id: str = "", names: tuple[str, ...] = (),
@@ -536,7 +586,10 @@ class Votes:
         self._tried: dict[int, float] = {}
         self._early: list[tuple[int, set[str], str, dict[str, Any], Callable[..., str]]] = []
         self._polled: dict[int, float] = {}
+        self._unmarked: dict[int, float]  # questions that are over, whose post does not say so yet
         self._last = 0
+        self._started = fr.now_ms()
+        self._talk: dict[str, int] = {}
         self.caught_up = False
         self._newcomers: dict[str, float] = {}
         fr.make_tables(self.db, """
@@ -568,6 +621,9 @@ class Votes:
                 say TEXT NOT NULL DEFAULT '', UNIQUE(event_id, repo, number));
         """)
         self._widen_votes()
+        # Those that ended shortly before a restart: writing the same line twice changes nothing.
+        self._unmarked = {row["id"]: time.monotonic() for row in self.db.execute(
+            "SELECT id FROM asks WHERE state IN ('merged','closed') AND decided>?", (fr.now_ms() - HOUR,))}
 
     def _widen_votes(self) -> None:
         """Let one message answer several questions, in a record made when it could answer only one."""
@@ -665,7 +721,7 @@ class Votes:
             self.db.execute("BEGIN IMMEDIATE")
             replaced = [old["id"] for old in self.db.execute(
                 "SELECT id FROM asks WHERE repo=? AND number=? AND id<>? AND state IN "
-                "('open','approved','coordinator','blocked','declined')", (row["repo"], row["number"], ask))]
+                "('open','approved','coordinator','blocked','declined','closed')", (row["repo"], row["number"], ask))]
             self.db.executemany("UPDATE asks SET state='replaced', result=?, decided=? WHERE id=?",
                                 [(f"asked again as question {ask}", fr.now_ms(), old) for old in replaced])
             self.db.executemany("INSERT OR IGNORE INTO same_change VALUES(?,?)", [(old, ask) for old in unchanged])
@@ -1333,24 +1389,11 @@ class Votes:
         row = self.db.execute("SELECT day FROM known_since WHERE account=?", (account,)).fetchone()
         if row and row["day"] <= limit:
             return True
-        first = None
-        rooms = self._read("/_matrix/client/v3/joined_rooms").get("joined_rooms") or []
-        wanted = urllib.parse.quote(json.dumps({"types": ["m.room.message"], "senders": [account]}), safe="")
-        for room in rooms:
-            start = ""
-            for _ in range(5):
-                page = self._read(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room, safe='')}/messages?dir=f&limit=20"
-                                  f"&filter={wanted}" + (f"&from={urllib.parse.quote(start, safe='')}" if start else ""))
-                times = [e["origin_server_ts"] for e in page.get("chunk") or [] if e.get("sender") == account]
-                if times:
-                    first = min(times + ([first] if first else []))
-                start = page.get("end")
-                if times or not start:
-                    break
-            if first is not None and first <= limit:
-                with self.db:
-                    self.db.execute("INSERT OR REPLACE INTO known_since VALUES(?,?)", (account, first))
-                return True
+        first = first_spoke(self._read, account, limit)
+        if first is not None and first <= limit:
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO known_since VALUES(?,?)", (account, first))
+            return True
         self._newcomers[account] = time.monotonic()
         return False
 
@@ -1440,12 +1483,77 @@ class Votes:
         late objection has been read."""
         if self.stopped():
             return
-        for ask in self.asks("open", "approved"):
+        for ask in self.asks("open", "approved", "coordinator"):
             try:
-                self._look(ask)
+                if not self._over(ask) and ask["state"] != "coordinator":
+                    self._look(ask)
             except (NotYet, KeyError, IndexError, TypeError, ValueError) as error:
                 self._tried[ask["id"]] = time.monotonic()
                 self.say(f"question {ask['id']} waits: {error}")
+
+        for number in list(self._unmarked):
+            self._mark(number)
+
+    def _over(self, ask: sqlite3.Row, *, now: bool = False) -> bool:
+        """End a question whose pull request was merged or closed, by whomever. Asked every five minutes, and at once with `now`, before
+        something is said about the question."""
+        number = ask["id"]
+        if not now and time.monotonic() - self._polled.get(number, -1e9) < 300:
+            return False
+        self._polled[number] = time.monotonic()
+        try:
+            state = self.github.state(ask["repo"], ask["number"])
+        except NotYet:
+            if now:
+                raise
+            return False
+        if state not in ("MERGED", "CLOSED"):
+            return False
+        if self.move(number, state.lower(), ask["result"] if ask["state"] == "approved" and state == "MERGED"
+                     else "merged on GitHub, not by this vote" if state == "MERGED" else "closed on GitHub without merging"):
+            self._unmarked[number] = time.monotonic()
+        return True
+
+    def _mark(self, number: int) -> None:
+        """Add to the question's post, without a notice to anybody, that it is over. Not worth more than an hour of tries."""
+        ask, since = self.ask(number), self._unmarked[number]
+        room = f"/_matrix/client/v3/rooms/{urllib.parse.quote(ask['room_id'], safe='')}"
+        try:
+            found = self._read(f"{room}/event/{urllib.parse.quote(ask['event_id'], safe='')}")
+            content = found.get("content") or {}
+            if found.get("sender") != self.bot_id or content.get("msgtype") != "m.text" or self.dry_run:
+                del self._unmarked[number]
+                return
+            line = _OVER[ask["state"]][ask["lang"]]
+            body = f"{fr.split_quote(str(content.get('body') or ''))[1]}\n\n{line}"
+            fresh = {**{key: value for key, value in content.items() if key != "m.relates_to"}, "body": body}
+            if isinstance(content.get("formatted_body"), str):
+                fresh["formatted_body"] = f"{re.sub(r'(?s)^<mx-reply>.*?</mx-reply>', '', content['formatted_body'])}<br><br>{line}"
+            edit = {**fresh, "body": f"* {body}", "m.new_content": fresh, "m.mentions": {}, QUIET_EDIT_KEY: True, fr.RELAY_KEY: True,
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": ask["event_id"]}}
+            # One number for each question, so that a try after a lost answer changes nothing.
+            status, _ = self.client.request("PUT", f"{room}/send/m.room.message/over-{number}-{ask['state']}", data=json.dumps(edit).encode(),
+                                            content_type="application/json")
+            if status >= 400:
+                raise NotYet(f"HTTP {status}")
+            del self._unmarked[number]
+        except Exception as error:
+            if time.monotonic() - since > 3600:
+                del self._unmarked[number]
+                self.say(f"the post of question {number} does not say that it is over: {type(error).__name__}")
+
+    def talked(self, room_id: str, event: Mapping[str, Any]) -> None:
+        """Note when somebody last wrote in a room, the bots too. An edit is no new talk."""
+        ts = event.get("origin_server_ts")
+        if event.get("type") in ("m.room.message", "m.sticker") and "m.new_content" not in event["content"] and isinstance(ts, int):
+            self._talk[room_id] = max(self._talk.get(room_id, 0), min(ts, fr.now_ms()))
+
+    def _may_remind(self, ask: sqlite3.Row, now: int) -> bool:
+        due = ask["asked"] + self.settings.remind_hours * HOUR
+        if now < due or self.settings.quiet(now):
+            return False
+        # After a start nothing is known of the talk before it, so the ten minutes begin there.
+        return now - max(self._talk.get(ask["room_id"], 0), self._started) >= REMIND_QUIET or now >= due + REMIND_LATEST
 
     def _look(self, ask: sqlite3.Row) -> None:
         number, now = ask["id"], fr.now_ms()
@@ -1456,10 +1564,6 @@ class Votes:
             if verdict == "no" or (verdict == "open" and ask["result"] != "settled by the coordinator"):
                 if self.move(number, "open", why):
                     self._tell(ask, f"is no longer approved ({why}). Do not merge it.")
-            elif time.monotonic() - self._polled.get(number, -1e9) > 600:
-                self._polled[number] = time.monotonic()
-                if self.github.state(ask["repo"], ask["number"]) == "MERGED":
-                    self.move(number, "merged", ask["result"])
             return
         if verdict == "no" and why == "the owner decided":
             if self.move(number, "declined", why):
@@ -1477,7 +1581,7 @@ class Votes:
             try:
                 self.ready(ask)
             except VoteError as error:
-                if self.stopped():
+                if self.stopped() or self._over(ask, now=True):
                     return
                 if self.move(number, "blocked", str(error)):
                     self._tell(ask, "has enough yes votes, but the pull request may not be merged as it stands. Do not merge it.")
@@ -1489,15 +1593,16 @@ class Votes:
             return
         waited = self.settings.remind_hours * HOUR
         if not ask["reminded"]:
-            if now - ask["asked"] >= waited and not self.settings.quiet(now):
+            if self._may_remind(ask, now) and not self._over(ask, now=True):
                 with self.db:
                     self.db.execute("UPDATE asks SET reminded=? WHERE id=?", (now, number))
                 if verdict == "open":
-                    posted = self._send(ask["room_id"], _REMIND[ask["lang"]], ask["event_id"], scheduled=True)
+                    posted = self._send(ask["room_id"], _REMIND[ask["lang"]].format(what=question_name(ask)), ask["event_id"], scheduled=True)
                     if posted:
+                        self._talk[ask["room_id"]] = now
                         with self.db:
                             self.db.execute("INSERT OR IGNORE INTO ask_posts VALUES(?,?,'')", (posted, number))
-        elif now - ask["reminded"] >= waited and verdict != "yes":
+        elif now - ask["reminded"] >= waited and verdict != "yes" and not self._over(ask, now=True):
             if self.move(number, "coordinator", f"not settled by the vote: {why}"):
                 self._tell(ask, "was not settled by the vote. The coordinator decides with fish-say settle.", coordinator=True)
 

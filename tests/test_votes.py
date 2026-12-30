@@ -13,6 +13,7 @@ from unittest import mock
 
 from test_replies import BOT, COORD, IDS, ROOM, SESSION, FakeClient, FakeHerdr, agent
 from test_replies import message as written
+import fish_issues
 import fish_replies as fr
 import fish_say
 import fish_votes as fv
@@ -37,6 +38,7 @@ class VoteClient(FakeClient):
         self.closed = False
         self.lost = False
         self.deleted = set()
+        self.said = {}
         self.down = False
 
     def request(self, method, path, *, data=None, content_type=None, timeout=20.0):
@@ -55,7 +57,7 @@ class VoteClient(FakeClient):
             wrote = {**self.wrote, **{event["event_id"]: event["sender"] for event in self.earlier}}
             return 200, json.dumps({
                 "sender": wrote.get(plain.rsplit("/", 1)[1]),
-                "content": {} if plain.rsplit("/", 1)[1] in self.deleted else {"body": "x"}}).encode()
+                "content": {} if plain.rsplit("/", 1)[1] in self.deleted else self.said.get(plain.rsplit("/", 1)[1], {"body": "x"})}).encode()
         if method == "GET" and "/messages?dir=b" in plain and self.down:
             raise TimeoutError
         if method == "GET" and "/messages?dir=b" in plain and self.closed:
@@ -290,7 +292,7 @@ class Counting(Base):
 
     def test_newcomers_bots_and_other_servers_do_not_count(self):
         new, named, away = "@qq_9:example.org", "@qq_8:example.org", "@x:elsewhere.org"
-        self.client.first[new] = self.now - 5 * fv.DAY
+        self.client.first[new] = self.now - 2 * fv.DAY
         self.client.answers = {named: "helper [bot]"}
         self.hear(reaction("$b", "👍", sender=new), reaction("$c", "👍", sender=named),
                   reaction("$d", "👍", sender=away), reaction("$e", "👍", sender=IDS), reaction("$f", "👍", sender=BOT))
@@ -1060,6 +1062,90 @@ class Course(Base):
         self.github.error = None
         self.assertEqual(self.tick(), "approved")
 
+    def edits(self):
+        return [(path, content) for path, content in self.client.sent if "m.new_content" in content]
+
+    def test_a_question_ends_with_its_pull_request(self):
+        for now, state, line in (("MERGED", "merged", "✅ 已合併"), ("CLOSED", "closed", "已關閉，沒有合併")):
+            for before in ("open", "approved", "coordinator"):
+                with self.subTest(now, before=before):
+                    self.setUp()
+                    if before != "open":
+                        self.votes.move(self.q, before, "settled by the coordinator")
+                    self.hear(message("$words", "字有點小？", to="$q", sender=SECOND))
+                    said, told, votes = len(self.client.sent), self.notices(), [tuple(vote) for vote in self.votes.votes(self.q)]
+                    self.client.wrote["$q"], self.github.now = BOT, now
+                    self.client.said["$q"] = {"msgtype": "m.text", "body": "> <@a:b> 前面\n\n新的頁面", "formatted_body": "<mx-reply>前面</mx-reply><b>新的頁面</b>",
+                                              "m.mentions": {"user_ids": [MEMBER]}, "m.relates_to": {"m.in_reply_to": {"event_id": "$x"}}}
+                    self.assertEqual(self.tick(6), state)
+                    self.assertEqual(self.tick(3000), state)
+                    self.assertEqual((self.notices(), [tuple(vote) for vote in self.votes.votes(self.q)]), (told, votes))
+                    self.assertEqual(len(self.client.sent), said + 1)
+                    path, content = self.edits()[0]
+                    self.assertTrue(path.endswith(f"/over-{self.q}-{state}"))
+                    self.assertEqual(content["m.new_content"]["body"], f"新的頁面\n\n{line}")
+                    self.assertEqual(content["m.new_content"]["formatted_body"], f"<b>新的頁面</b><br><br>{line}")
+                    self.assertEqual((content["m.mentions"], content[fv.QUIET_EDIT_KEY], content[fr.RELAY_KEY]), ({}, True, True))
+                    self.assertEqual(content["m.relates_to"], {"rel_type": "m.replace", "event_id": "$q"})
+
+    def test_every_language_has_its_last_line(self):
+        for lines in fv._OVER.values():
+            self.assertEqual(set(lines), set(fv._REMIND))
+
+    def test_a_merge_is_seen_before_a_reminder_or_a_notice(self):
+        for what in ("reminder", "coordinator", "blocked"):
+            with self.subTest(what):
+                self.setUp()
+                self.github.now = "MERGED"
+                if what == "coordinator":
+                    self.votes.db.execute("UPDATE asks SET reminded=?", (self.now,))
+                if what == "blocked":
+                    self.hear(reaction("$a", "👍"))
+                    self.github.error = fv.VoteError("merged already")
+                self.now += 31 * MINUTE if what == "blocked" else 25 * fv.HOUR
+                self.votes._started = 0
+                self.votes._polled[self.q] = fv.time.monotonic()
+                self.votes.tick()
+                self.assertEqual((self.votes.ask(self.q)["state"], self.notices(), self.client.sent), ("merged", [], []))
+
+    def test_a_silent_github_ends_nothing(self):
+        with mock.patch.object(self.github, "state", side_effect=fv.NotYet("no answer")):
+            self.hear(reaction("$a", "👍"))
+            self.assertEqual(self.tick(31), "approved")
+
+    def test_the_last_line_is_tried_again_and_not_for_ever(self):
+        self.client.wrote["$q"], self.client.said["$q"], self.github.now = BOT, {"msgtype": "m.text", "body": "新的頁面"}, "MERGED"
+        self.client.fail = True
+        self.assertEqual(self.tick(6), "merged")
+        self.client.fail = False
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.edits()), 1)
+        self.votes._unmarked[self.q] = fv.time.monotonic() - 3601
+        self.client.fail = True
+        self.tick()
+        self.assertEqual(self.votes._unmarked, {})
+
+    def test_the_last_line_comes_after_a_restart_too(self):
+        self.client.wrote["$q"], self.client.said["$q"], self.github.now = BOT, {"msgtype": "m.text", "body": "新的頁面"}, "MERGED"
+        self.client.fail = True
+        self.tick(6)
+        self.client.fail = False
+        self.make()
+        self.tick()
+        self.assertEqual(len(self.edits()), 1)
+        self.now += 2 * fv.HOUR
+        self.make()
+        self.tick()
+        self.assertEqual(len(self.edits()), 1)
+
+    def test_a_closed_question_may_be_asked_again(self):
+        self.github.now = "CLOSED"
+        self.assertEqual(self.tick(6), "closed")
+        self.github.now, self.github.same = "OPEN", True
+        again = self.question("$again")
+        self.assertEqual((self.votes.ask(self.q)["state"], self.votes.ask(again)["state"]), ("replaced", "open"))
+
     def test_one_reminder_then_the_coordinator(self):
         self.tick(25 * 60)
         self.tick()
@@ -1069,6 +1155,55 @@ class Course(Base):
         for _ in range(2):
             self.listener.deliver()
         self.assertEqual([pane for pane, _ in self.herdr.typed], ["w9:p9"])
+
+    def test_a_reminder_names_its_question(self):
+        self.tick(25 * 60)
+        ask = self.votes.ask(self.q)
+        body = self.client.sent[0][-1]["body"]
+        self.assertTrue(body.startswith(f"{ask['repo'].split('/')[1]} #{ask['number']}: "), body)
+        self.assertNotIn("{", body)
+
+    def test_the_name_of_a_question(self):
+        def name(text):
+            return fv.question_name({"repo": "me/han-input", "number": 464, "text": text})
+        self.assertEqual(name("@NGWU YOH老師，樂譜頁再補八個字。可以上線嗎？"), "han-input #464: 樂譜頁再補八個字。")
+        self.assertEqual(name("字" * 60), "han-input #464: " + "字" * 40 + "…")
+        self.assertEqual(name("Show {what} on version 5.21. May it go live?"), "han-input #464: Show {what} on version 5.21.")
+        self.assertEqual(name(""), "han-input #464")
+        for text in fv._REMIND.values():
+            self.assertIn("a {b}\n", text.format(what="a {b}"))
+
+    def test_a_reminder_waits_for_a_quiet_room(self):
+        self.now += 24 * 60 * MINUTE
+        self.hear(message("$talk", "別的事情", sender=SECOND))
+        self.tick(9)
+        self.assertEqual(self.client.sent, [])
+        self.hear(edit("$talk", "別的事"))
+        self.tick(1)
+        self.assertEqual(len(self.client.sent), 1)
+
+    def test_two_reminders_do_not_come_together(self):
+        self.question("$q2", number=8)
+        self.tick(25 * 60)
+        self.assertEqual(len(self.client.sent), 1)
+        self.tick(10)
+        self.assertEqual(len(self.client.sent), 2)
+
+    def test_a_reminder_does_not_wait_for_ever(self):
+        self.now += 24 * 60 * MINUTE
+        for number in range(36):
+            self.hear(message(f"$talk{number}", "別的事情", sender=SECOND))
+            self.tick(5)
+        self.assertEqual(len(self.client.sent), 1)
+
+    def test_after_a_start_the_room_is_watched_first(self):
+        self.now += 25 * 60 * MINUTE
+        self.make()
+        self.votes.talked(ROOM, {**message("$old", "早些時候說的"), "origin_server_ts": self.now - 60 * MINUTE})
+        self.tick()
+        self.assertEqual(self.client.sent, [])
+        self.tick(10)
+        self.assertEqual(len(self.client.sent), 1)
 
     def test_no_reminder_at_night(self):
         self.tick(36 * 60)  # midnight in Japan
@@ -1472,7 +1607,7 @@ class Commands(Base):
     def test_asking_posts_and_records(self):
         self.ask()
         self.assertIn("https://github.com/mkpoli/site/pull/8", self.posts[0])
-        self.assertIn("來滿30天的成員，一位說可以就夠了", self.posts[0])
+        self.assertIn("來滿3天的成員，一位說可以就夠了", self.posts[0])
         self.hear(reaction("$x", "👍", to="$new"), message("$y", "可以", to="$new-picture", sender=SECOND))
         self.assertEqual(len(self.votes.votes(2)), 2)
 
@@ -1781,6 +1916,28 @@ class GitHubChecks(unittest.TestCase):
         self.view["comments"] = [{"author": {"login": "me"}, "body": f"Independent review: Gemini, commit {HEAD[:8]}, fixed"}]
         self.check()
 
+    def test_a_comment_for_a_member_is_no_review_note(self):
+        self.view["reviews"] = []
+        note = f"Independent review: Gemini, commit {HEAD[:8]}, fixed"
+        written = []
+        github = fish_issues.GitHub(lambda args, **more: (written.append(more["input"]), subprocess.CompletedProcess(args, 0, (
+            'HTTP/2.0 201 Created\r\n\r\n{"id": 5}' if "POST" in args else
+            'HTTP/2.0 200 OK\r\n\r\n{"html_url": "https://github.com/a/ids/pull/7", "pull_request": {}}'), ""))[1])
+        with tempfile.TemporaryDirectory() as folder:
+            issues = fish_issues.Issues(fr.Store(Path(folder) / "s.db"), fish_issues.Settings(frozenset({"a/ids"})), None, bot_id="@b:x", github=github,
+                                        name=lambda *_: "somebody", say=lambda _: None)
+            with issues.db:
+                issues.db.execute("INSERT INTO issues(event_id,repo,room_id,title,body,mark,asked,state) VALUES('$m','a/ids#7','!r:x','Comment',?,'0',0,'new')", (note,))
+            issues.tick()
+            issues.finish()
+        body = json.loads(written[-1])["body"]
+        self.assertIn(note, body)
+        for place in ("comments", "reviews"):
+            self.view["comments"], self.view["reviews"] = [], []
+            self.view[place] = [{"author": {"login": "me"}, "body": body, "state": "COMMENTED", "commit": None}]
+            with self.subTest(place), self.assertRaisesRegex(fv.VoteError, "no independent review"):
+                self.check()
+
     def test_the_same_change_on_a_newer_base(self):
         old, new, first, second = "a" * 40, "b" * 40, "c" * 40, "d" * 40
         page = {"filename": "a.js", "status": "modified", "sha": "s"}
@@ -1839,6 +1996,7 @@ class GitHubChecks(unittest.TestCase):
         statement = f"Independent review: commit {new[:8]}, conflict solved, nothing visible changed since {old[:8]}"
         for who, body in (("other", statement), ("me", f"nothing visible changed since {old[:8]}"), ("me", f"Independent review: commit {new[:8]}, fine"),
                           ("me", statement.replace(old[:8], "c" * 8)), ("me", statement.replace(new[:8], "c" * 8)),
+                          ("me", statement + "\n\n<!-- from-chat 0 -->"),
                           ("me", f"Independent review: commit {new[:8]}\nnothing visible changed since {old[:8]}")):
             with self.subTest(body):
                 notes[:] = [(who, body)]

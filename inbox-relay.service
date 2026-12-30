@@ -1,0 +1,16 @@
+[Unit]
+Description=Pass items of the private Matrix inbox on through the message hub
+
+[Service]
+ExecStart=%h/.local/bin/inbox-relay run
+Environment=PATH=%h/.nix-profile/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+Restart=always
+RestartSec=30
+RestartPreventExitStatus=78
+RuntimeMaxSec=1d
+MemoryMax=128M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

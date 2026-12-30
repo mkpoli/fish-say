@@ -41,7 +41,7 @@ class Told(Base):
 
     @property
     def receipts(self):
-        return [content["m.relates_to"]["event_id"] for _, content in self.client.sent if content.get(fr.RECEIPT_KEY)]
+        return [content["event_id"] for _, content in self.client.sent if content.get(fr.RECEIPT_KEY)]
 
     def test_a_message_without_a_reply_mark_reaches_the_tab(self):
         self.say(message("$a", "Big Fish, correct it by what I just sent", ts=fr.now_ms() - 60_000))
