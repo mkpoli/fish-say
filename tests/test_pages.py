@@ -24,8 +24,14 @@ from test_replies import BOT, IDS, ROOM, Base, message
 POEM = "⿰氵青明时节雨纷纷\n路上行人欲断魂"
 
 
-def png(width=900, height=700, end=b"IEND\xaeB`\x82"):
-    return b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", width, height) + b"\x08\x02\x00\x00\x00" + end
+def png(width=900, height=700, end=b"\x00\x00\x00\x00IEND\xaeB`\x82"):
+    return (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        + struct.pack(">II", width, height)
+        + b"\x08\x02\x00\x00\x00\x00\x00\x00\x00"
+        + b"\x00\x00\x00\x01IDAT\x00\x00\x00\x00\x00"
+        + end
+    )
 
 
 class AtOnce:
@@ -439,3 +445,38 @@ class Unit(unittest.TestCase):
             self.assertNotEqual(seen["tried"]["mnt"], "open")
             self.assertEqual(seen["tried"]["home"], "open")
             self.assertIn("--title=$HOME %h", line)
+
+
+class Hardening(unittest.TestCase):
+    def test_settings_rejects_home_or_ancestors(self):
+        home = Path.home().resolve()
+        for bad in (home, home.parent, Path("/")):
+            with self.assertRaises(ValueError):
+                fp.Settings.load({"command": str(bad / "draw.js"), "code": str(bad), "exports": {"regular": "/opt/exp/regular"}})
+            with self.assertRaises(ValueError):
+                fp.Settings.load({"command": "/opt/code/draw.js", "code": "/opt/code", "exports": {"regular": str(bad)}})
+
+    def test_read_rejects_fifo_without_blocking(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp) / "page.png"
+            os.mkfifo(fifo)
+            with self.assertRaises(fp.Failed):
+                fp._read(fifo, fp.MAX_BYTES)
+
+    def test_drawing_in_rejects_idatless_png_and_bad_report_types(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            bare_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 900, 700) + b"\x08\x02\x00\x00\x00IEND\xaeB`\x82"
+            (folder / "page.png").write_bytes(bare_png)
+            (folder / "page.json").write_text('{"missing": [], "kanjivg": false}')
+            with self.assertRaises(fp.Failed):
+                fp.drawing_in(folder)
+
+            (folder / "page.png").write_bytes(png())
+            for bad_json in ('{"missing": "oops", "kanjivg": false}', '{"missing": [1], "kanjivg": false}', '{"missing": [], "kanjivg": "false"}'):
+                (folder / "page.json").write_text(bad_json)
+                with self.assertRaises(fp.Failed):
+                    fp.drawing_in(folder)
+

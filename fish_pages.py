@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import tempfile
@@ -63,10 +64,14 @@ class Settings:
         if set(raw) != {"command", "code", "exports"} or not isinstance(exports, dict) or not exports or set(exports) - set(STYLES):
             raise wrong
 
+        home = Path.home().resolve()
+
         def path(value: Any) -> Path:
             found = Path(value).expanduser() if isinstance(value, str) else Path()
             # Links are followed here, since a link that leads out of a folder ends nowhere inside the unit.
             if not found.is_absolute() or re.search(r"[:\s]", str(found := found.resolve())):
+                raise wrong
+            if home == found or home.is_relative_to(found):
                 raise wrong
             return found
 
@@ -116,8 +121,8 @@ def command_line(settings: Settings, page: Mapping[str, Any], folder: Path) -> l
 
 def _read(path: Path, limit: int) -> bytes:
     """A plain file that is not longer than the limit."""
-    with contextlib.suppress(OSError), os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
-        data = file.read(limit + 1)
+    with contextlib.suppress(OSError), os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        data = file.read(limit + 1) if stat.S_ISREG(os.fstat(file.fileno()).st_mode) else b""
         if data and len(data) <= limit:
             return data
     raise Failed("tool")
@@ -126,15 +131,21 @@ def _read(path: Path, limit: int) -> bytes:
 def drawing_in(folder: Path) -> tuple[bytes, dict[str, Any]]:
     """The picture and what is known about it, once both are found to be what they should be."""
     png = _read(folder / "page.png", MAX_BYTES)
-    if png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR" or png[-8:-4] != b"IEND":
+    if len(png) < 45 or png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR" or b"IDAT" not in png[33:-12] or png[-8:-4] != b"IEND":
         raise Failed("tool")
     width, height = struct.unpack(">II", png[16:24])
     if not width or not height or width * height > MAX_PIXELS:
         raise Failed("tool")
     try:
         report = json.loads(_read(folder / "page.json", 65_536))
-        missing = [str(char)[:60] for char in report["missing"]][:MAX_MISSING]
-        kanjivg = bool(report["kanjivg"])
+        if not isinstance(report, dict):
+            raise TypeError
+        raw_missing = report["missing"]
+        raw_kanjivg = report["kanjivg"]
+        if not isinstance(raw_missing, list) or not all(isinstance(char, str) for char in raw_missing) or not isinstance(raw_kanjivg, bool):
+            raise TypeError
+        missing = [char[:60] for char in raw_missing][:MAX_MISSING]
+        kanjivg = raw_kanjivg
     except (ValueError, KeyError, TypeError):
         raise Failed("tool") from None
     return png, {"w": width, "h": height, "size": len(png), "missing": missing, "kanjivg": kanjivg}
