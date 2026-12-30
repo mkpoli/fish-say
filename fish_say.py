@@ -575,10 +575,11 @@ _GLYPHOTHECA_HAN_INPUT_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 _GLYPHOTHECA_DISAMBIG_RE = re.compile(
-    r"(?:不是|並非|并非|勿[將把稱称呼]?|不要[將把稱称呼]|別[將把稱称呼]|别[將把稱称呼]|切勿|僅為|仅为|只是|只[作是]為|"
-    r"\b(?:never|do not|don't|not)\b[^.!?\n]{0,30}(?:call|name|refer|han\.mkpo\.li|han[- ]?input|glyphotheca))|"
-    r"(?:集字[淵渊][藪薮]|Glyphotheca)[^。！？!?\n]{0,24}(?:是|為|为|僅為|仅为|は|는|\bis\b)[^。！？!?\n]{0,24}"
-    r"(?:大?群|社群|社區|社区|空間|空间|コミュニティ|커뮤니티|\b(?:community|space|group)\b)",
+    r"(?:(?:不是|並非|并非|僅為|仅为|只是|只[作是]為)[^。！？!?\n]{0,16}(?:網[站页頁]|站名|工具|han\.mkpo\.li|han[- ]?input|漢字苑|汉字苑|字苑|漢字檢索|汉字检索|大?群|社群|社區|社区|空間|空间))"
+    r"|(?:(?:勿|不要|別|别|切勿)[將把稱称呼]?[^。！？!?\n]{0,20}(?:稱|称|叫|作|當|当|集字[淵渊][藪薮]|Glyphotheca))"
+    r"|(?:\b(?:never|do not|don't|not)\b[^.!?\n]{0,30}(?:call|name|refer|han\.mkpo\.li|han[- ]?input|glyphotheca))"
+    r"|(?:(?:集字[淵渊][藪薮]|Glyphotheca)[^。！？!?\n]{0,24}(?:是|為|为|僅為|仅为|は|는|\bis\b)[^。！？!?\n]{0,24}"
+    r"(?:大?群|社群|社區|社区|空間|空间|コミュニティ|커뮤니티|\b(?:community|space|group)\b))",
     re.IGNORECASE,
 )
 _GLYPHOTHECA_GROUP_ONLY_RE = re.compile(
@@ -592,7 +593,7 @@ def find_glyphotheca_site_misuse(text: str) -> list[str]:
     if not text or not _GLYPHOTHECA_NAME_RE.search(text):
         return []
     hits: list[str] = []
-    for sentence in re.split(r"[\n。！？!?]+", text):
+    for sentence in re.split(r"[\n。！？!?]+|\.(?=\s|$)", text):
         if not sentence or not _GLYPHOTHECA_NAME_RE.search(sentence):
             continue
         if _GLYPHOTHECA_DISAMBIG_RE.search(sentence):

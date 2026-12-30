@@ -188,6 +188,9 @@ custom = "🦉"
         self.assertTrue(fish_say.find_glyphotheca_site_misuse("Glyphotheca: https://han.mkpo.li新版上線"))
         self.assertTrue(fish_say.find_glyphotheca_site_misuse("集字渊薮的避讳字表新增條目"))
         self.assertTrue(fish_say.find_glyphotheca_site_misuse("集字淵藪新增《清化觀風》喃字對照（/thanh-hoa）"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("集字淵藪訓讀頁不是空的，已補48條"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("集字淵藪（han.mkpo.li）只是新增四頁"))
+        self.assertTrue(fish_say.find_glyphotheca_site_misuse("Glyphotheca is our community. Han Input is called Glyphotheca."))
         self.assertEqual(
             fish_say.find_glyphotheca_site_misuse("補入漢字苑（han.mkpo.li）訓讀頁：https://han.mkpo.li/hun"),
             [],
