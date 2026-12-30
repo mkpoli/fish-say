@@ -298,8 +298,9 @@ class Receipts(Base):
     def test_a_direct_reply_is_taken_with_a_receipt(self):
         self.assertEqual(self.who(message("$a", "hm", to="$post")), ["agent"])
         (path, content), = self.client.sent
-        self.assertIn("m.reaction", path)
-        self.assertEqual(content["m.relates_to"]["event_id"], "$a")
+        self.assertIn(fr.RECEIPT_KEY, path)
+        self.assertNotIn("m.reaction", path)
+        self.assertEqual(content["event_id"], "$a")
         self.assertIs(content[fr.RECEIPT_KEY], True)
 
     def test_the_bot_keeps_what_was_not_taken(self):

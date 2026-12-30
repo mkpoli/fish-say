@@ -926,13 +926,12 @@ class Listener:
         return max(now_ms() - ts, (age if isinstance(age, int) else 0) + since_sync)
 
     def _receipt(self, room_id: str, event_id: str) -> bool:
-        """React to a reply so that people and the chat bot both see an agent has it."""
+        """Send a silent custom receipt event so the chat bot knows an agent took the message without noisy reactions."""
         if self.dry_run:
-            self.say("would react with a receipt")
+            self.say("would send a silent receipt")
             return True
-        content = {"m.relates_to": {"rel_type": "m.annotation", "event_id": event_id, "key": RECEIPT_EMOJI},
-                   RECEIPT_KEY: True}
-        path = (f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/send/m.reaction/{uuid.uuid4().hex}")
+        content = {"event_id": event_id, RECEIPT_KEY: True}
+        path = (f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}/send/{urllib.parse.quote(RECEIPT_KEY, safe='')}/{uuid.uuid4().hex}")
         try:
             status, _ = self.client.request("PUT", path, data=json.dumps(content).encode(),
                                             content_type="application/json", timeout=RECEIPT_TIMEOUT)
