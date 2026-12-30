@@ -103,3 +103,25 @@ browser = "/opt/chrome-headless-shell/chrome-headless-shell"
 [jobs]
 # One line for each job, for the chat bot (fish-say job). Uses the repositories of [issues] and the tabs of [findings.owners].
 enabled = false
+
+# Work that chat members ask for. It runs in confined sessions. Off without `enabled = true`.
+[member_jobs]
+enabled = false
+# The herdr workspace in which the tabs open.
+workspace = "w1"
+# at_once = 3
+# per_day = 8
+# max_age_days = 7
+# No answer is posted during these hours, unless the member is writing in the thread.
+# quiet_from = "23:50"
+# quiet_until = "08:00"
+# false for a trial: nothing is sent to a room.
+# posting = true
+# Hosts whose terms forbid programs, with everything below them.
+# closed_hosts = ["books.example.org"]
+# The only sites the session may search and fetch by its own choice, since an address it chooses could carry words out to
+# whoever runs the site. What a member links is fetched by the program.
+# open_hosts = ["wikipedia.org", "wikimedia.org", "archive.org"]
+# Only projects whose files strangers may read.
+# [member_jobs.projects]
+# site = { path = "~/projects/site", about = "The website and its data", tab = "Site" }

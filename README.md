@@ -127,6 +127,34 @@ fish-say votes stop          # stops the whole thing; `votes start` resumes
 
 Decisions are logged in `~/.local/state/fish-say/votes.jsonl`.
 
+## Work for chat members
+
+With a `[member_jobs]` table, a request that the chat bot hands over (`io.github.mkpoli.fish_say.work`) starts a session of its own in a herdr tab. Accounts seen for 30 days start at once; other requests wait for `fish-say job-allow N yes`. Three run at a time and eight start in a day, and the rest wait in a queue that the member is told about.
+
+The session has no shell and reads and writes only its own folder, which holds a copy of the committed files of the project. Everything else goes through the tools of `fish-say job-tools N`:
+
+| Tool | What it does | Its limit |
+|---|---|---|
+| `request`, `messages` | the member's words, files and linked pages | that thread only; the program fetches every link itself, up to 20, never from `closed_hosts` or a private network |
+| `progress` | the step shown to the member | a word from a fixed list; the program counts the pages and passes a step on every ten minutes at most |
+| `search`, `fetch` | searches well-known sites, downloads a page, PDF or picture | `open_hosts` only |
+| `picture`, `sheet` | enlarges a place, puts signs beside their cuts | drawn without network or files of this computer |
+| `second_reading` | another model reads one picture | it sees that picture only |
+| `finish` | hands the result to the project's tab | nothing goes to the chat |
+
+The session cannot write to the chat. The tab that owns the project gets a notice, reads the result as a quote, checks it against the files and answers the member in its own words. A result that nobody has answered with for two hours goes to the coordinator. The result comes from strangers' files, so the tab runs nothing of it and follows nothing it says. List only projects whose files may be read by strangers, since a result can quote them.
+
+```bash
+fish-say member-jobs     # what runs and what waits
+fish-say member-jobs 3   # one work with its steps
+fish-say job-allow 3 yes # let a waiting one start
+fish-say job-stop 3      # end one and close its tab
+fish-say job-result 3    # read a result, as a quote; add a number for one of its drafts
+fish-say job-answer 3 --checked 'pages 3 and 15' - < answer.txt
+```
+
+Try it with `posting = false` first: everything runs, no state is sent and no answer can be posted.
+
 ## A private inbox
 
 `inbox-relay` follows one Matrix room in which a service account posts what people write to a site, such as contact forms and mail. Each new item goes to the owner through a message hub, once, and its number goes to a herdr tab.

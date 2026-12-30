@@ -47,6 +47,7 @@ import fish_cards
 import fish_files
 import fish_findings
 import fish_issues
+import fish_jobs
 import fish_looks
 import fish_models
 import fish_progress
@@ -147,6 +148,7 @@ class Config:
     looks: fish_looks.Settings | None = None
     jobs: bool = False
     job_owners: Mapping[str, str] = dataclasses.field(default_factory=dict)  # repository: tab
+    member_jobs: fish_jobs.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -235,6 +237,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         looks=fish_looks.Settings.load(raw.get("looks")),
         jobs=raw.get("jobs", {}).get("enabled") is True,
         job_owners={str(repo): str(tab) for repo, tab in ((raw.get("findings") or {}).get("owners") or {}).items()},
+        member_jobs=fish_jobs.Settings.load(raw.get("member_jobs")),
     )
 
 
@@ -1467,7 +1470,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         }
         if places:
             img_payload[PLACES_KEY] = places
-        if relates and not body and idx == 0:
+        if relates and idx == 0 and (not body or getattr(args, "reply_image", False)):
             img_payload["m.relates_to"] = relates
         payloads.append(img_payload)
     for document in documents:
@@ -1585,6 +1588,7 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--bot-answer-seen", metavar="EVENT", help="You have read the chat bot's own answer to the message, and this post adds to it or corrects it")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
+    p_send.add_argument("--reply-image", action="store_true", help="Let the first picture answer the post too")
     p_send.add_argument("--topic", help="Also report messages in the room that contain this phrase, for three days")
     p_send.add_argument("--notify-tab", metavar="TAB", help="Report answers to another herdr tab (label, agent name, pane or session ID)")
     p_send.add_argument("--no-notify", action="store_true", help="Do not record this post or report answers to it")
@@ -1660,6 +1664,40 @@ def main(argv: list[str] | None = None) -> None:
     p_settle.add_argument("ask", type=int, metavar="QUESTION")
     p_settle.add_argument("answer", choices=("yes", "no", "withdraw"), help="withdraw closes a question nobody answered; it may be asked again")
     p_settle.set_defaults(func=lambda args, cfg: fish_votes.cmd_settle(args, cfg, MatrixClient(cfg)))
+
+    p_result = sub.add_parser("job-result", help="Show the result of a member's work, as a quote to check")
+    p_result.add_argument("number", type=int, metavar="WORK")
+    p_result.add_argument("draft", nargs="?", type=int, metavar="DRAFT")
+    p_result.set_defaults(func=fish_jobs.cmd_result)
+
+    p_answer = sub.add_parser("job-answer", help="Answer the member with a result you have checked, and end the work")
+    p_answer.add_argument("number", type=int, metavar="WORK")
+    p_answer.add_argument("text", help="Your own words, or - to read them from standard input")
+    p_answer.add_argument("--checked", required=True, metavar="HOW", help="What you compared with the files themselves")
+    p_answer.add_argument("--picture", action="store_true", help="Post the picture of the result too")
+    p_answer.set_defaults(func=fish_jobs.cmd_answer)
+
+    p_member_jobs = sub.add_parser("member-jobs", help="Work that chat members asked for: what runs and what waits")
+    p_member_jobs.add_argument("number", nargs="?", type=int, metavar="WORK")
+    p_member_jobs.set_defaults(func=fish_jobs.cmd_jobs)
+
+    p_allow = sub.add_parser("job-allow", help="Coordinator tab: let waiting work start, or refuse it")
+    p_allow.add_argument("number", type=int, metavar="WORK")
+    p_allow.add_argument("answer", choices=("yes", "no"))
+    p_allow.add_argument("--why", choices=fish_jobs.REFUSALS, help="With no: the reason the member is told")
+    p_allow.set_defaults(func=fish_jobs.cmd_allow)
+
+    p_stop = sub.add_parser("job-stop", help="End a member's work and close its tab")
+    p_stop.add_argument("number", type=int, metavar="WORK")
+    p_stop.set_defaults(func=fish_jobs.cmd_stop)
+
+    p_start = sub.add_parser("job-start", help="Used by the listener: open the session of one work")
+    p_start.add_argument("number", type=int, metavar="WORK")
+    p_start.set_defaults(func=fish_jobs.cmd_start)
+
+    p_tools = sub.add_parser("job-tools", help="Used by a session: its tools, over standard input and output")
+    p_tools.add_argument("number", type=int, metavar="WORK")
+    p_tools.set_defaults(func=lambda args, cfg: fish_jobs.cmd_tools(args, cfg, MatrixClient(cfg)))
 
     p_votes = sub.add_parser("votes", help="Stop or restart voting, or show whether it is on")
     p_votes.add_argument("action", choices=("stop", "start", "status"))
