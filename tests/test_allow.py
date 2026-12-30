@@ -83,7 +83,8 @@ class Allowing(Base):
     def test_the_line_of_27_december(self):
         sent = self.said(message("$a", "#464和#471可以"))
         self.assertEqual(self.pages.merges, [(REPO, 464, HEAD), (REPO, 471, HEAD)])
-        self.assertIn("\U0001f4e8", "".join(sent), "a receipt keeps the chat bot silent")
+        self.assertIn(fr.RECEIPT_KEY, "".join(sent), "a silent receipt keeps the chat bot silent")
+        self.assertNotIn("\U0001f4e8", "".join(sent), "no noisy envelope reaction")
         self.assertEqual(sum("已經合併：site#464、site#471" in part for part in sent), 1, "one answer for both")
         self.assertEqual(sum("is merged now. Deploy it" in notice for notice in self.notices()), 2)
 
