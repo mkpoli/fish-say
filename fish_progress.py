@@ -61,6 +61,7 @@ def _in_quiet_hours(now_ms: int, tz: datetime.tzinfo, quiet_from: str, quiet_unt
 def make_tables(db: sqlite3.Connection) -> None:
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
         cols = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        added_announced = "announced_state" not in cols
         with db:
             for col, ddl in (
                 ("announced_state", "TEXT NOT NULL DEFAULT ''"),
@@ -69,6 +70,9 @@ def make_tables(db: sqlite3.Connection) -> None:
             ):
                 if col not in cols:
                     db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
+            if added_announced:
+                # Baseline existing rows on migration so historical completed jobs are not replayed.
+                db.execute("UPDATE jobs SET announced_state=state, announced_line=line, announced_at=at WHERE at>0")
     fr.make_tables(db, """
         CREATE TABLE IF NOT EXISTS jobs(
             id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, line TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL DEFAULT 0,
@@ -284,28 +288,20 @@ class Progress:
 
     def _answer(self, event_id: str, room_id: str, row: sqlite3.Row) -> None:
         self._move(event_id, "answered", room_id, row["id"], "answered", line=row["line"], at=row["at"], job_state=row["state"])
-        with self.db:
-            self.db.execute("UPDATE jobs SET announced_state=?, announced_line=?, announced_at=? WHERE id=?",
-                            (row["state"], row["line"], fr.now_ms(), row["id"]))
+        if room_id == row["room_id"]:
+            with self.db:
+                self.db.execute("UPDATE jobs SET announced_state=?, announced_line=?, announced_at=? WHERE id=?",
+                                (row["state"], row["line"], fr.now_ms(), row["id"]))
 
     def _tab_already_posted(self, row: sqlite3.Row) -> bool:
-        """Whether the tab that owns this job already posted directly to this room/event via fish-say send."""
+        """Whether the tab that owns this job already posted directly to this room via fish-say send."""
+        if not row["session"]:
+            return False
         since = max(int(row["at"]) - RECENT_POST_WINDOW, int(row["announced_at"]))
-        if row["session"]:
-            hit = self.db.execute(
-                "SELECT 1 FROM posts WHERE room_id=? AND session=? AND ts>=? LIMIT 1",
-                (row["room_id"], row["session"], since),
-            ).fetchone()
-            if hit:
-                return True
-        if row["event_id"]:
-            hit = self.db.execute(
-                "SELECT 1 FROM links l JOIN posts p ON p.event_id=l.post_id WHERE p.room_id=? AND l.event_id=? AND p.ts>=? LIMIT 1",
-                (row["room_id"], row["event_id"], since),
-            ).fetchone()
-            if hit:
-                return True
-        return False
+        return bool(self.db.execute(
+            "SELECT 1 FROM posts WHERE room_id=? AND session=? AND ts>=? LIMIT 1",
+            (row["room_id"], row["session"], since),
+        ).fetchone())
 
     def _announce_milestones(self, now: int) -> None:
         """Proactively enqueue milestone job_news when a tracked job with a known room_id hits a real milestone."""
@@ -429,7 +425,13 @@ class Progress:
         return found
 
     def _news_due(self, now: int) -> sqlite3.Row | None:
-        """The oldest news of a room, so that none overtakes another."""
+        """The oldest news of a room, so that none overtakes another. Queued milestones wait out quiet hours."""
+        if _in_quiet_hours(now, self.tz, self.quiet_from, self.quiet_until):
+            return self.db.execute(
+                "SELECT * FROM job_news WHERE next<=? AND COALESCE(json_extract(content,'$.news'),'')<>'milestone' "
+                "AND id IN (SELECT min(id) FROM job_news GROUP BY room_id) ORDER BY next, id LIMIT 1",
+                (now,),
+            ).fetchone()
         return self.db.execute("SELECT * FROM job_news WHERE next<=? AND id IN (SELECT min(id) FROM job_news GROUP BY room_id) ORDER BY next, id LIMIT 1", (now,)).fetchone()
 
     def _next(self, now: int) -> None:
@@ -496,16 +498,28 @@ class Progress:
         state, title = done.result()
         title = fr.clean_line(title, MAX_TITLE)
         now = fr.now_ms()
-        retire = ""
-        if state in ("closed", "merged") and row["state"] not in ENDED:
-            if row["at"] == 0 or now - int(row["at"]) >= STALE_CLOSED_AGE or self._gone(row):
-                retire = "sent" if state == "merged" else "stopped"
         with self.db:
-            # A tab's own title stays. A job named by its number alone is not found by the words of a question.
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.db.execute("SELECT * FROM jobs WHERE id=? AND ref=?", (row["id"], row["ref"])).fetchone()
+            if current is None:
+                return
+            next_state = ""
+            if state in ("closed", "merged") and current["state"] not in ENDED:
+                if current["at"] == 0 or now - int(current["at"]) >= STALE_CLOSED_AGE or self._gone(current):
+                    next_state = "sent" if state == "merged" else "stopped"
+            elif state == "open" and current["state"] in ENDED and current["ref_state"] in ("closed", "merged") and current["at"] == 0:
+                next_state = "waiting"
+            # A tab's own title stays. Auto-retired jobs also update announced_* so stale lines are not broadcast as completions.
             self.db.execute(
                 "UPDATE jobs SET ref_state=?, title=CASE WHEN ?<>'' AND title IN (id,ref) THEN ? ELSE title END, "
-                "state=CASE WHEN ?<>'' AND state NOT IN ('sent','stopped') THEN ? ELSE state END WHERE id=? AND ref=?",
-                (state, "" if why_not(title, self.excluded) else title, title, retire, retire, row["id"], row["ref"]),
+                "state=CASE WHEN ?<>'' THEN ? ELSE state END, "
+                "announced_state=CASE WHEN ? IN ('sent','stopped') THEN ? ELSE announced_state END, "
+                "announced_line=CASE WHEN ? IN ('sent','stopped') THEN line ELSE announced_line END, "
+                "announced_at=CASE WHEN ? IN ('sent','stopped') THEN ? ELSE announced_at END "
+                "WHERE id=? AND ref=?",
+                (state, "" if why_not(title, self.excluded) else title, title,
+                 next_state, next_state, next_state, next_state, next_state, next_state, now,
+                 row["id"], row["ref"]),
             )
 
 

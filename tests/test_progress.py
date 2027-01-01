@@ -537,6 +537,38 @@ class ProactiveMilestones(Jobs):
         self.assertTrue({"announced_state", "announced_line", "announced_at"} <= cols)
         db.close()
 
+    def test_migration_baselines_historical_completed_jobs(self):
+        import sqlite3
+
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.execute(
+            "CREATE TABLE jobs(id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, line TEXT NOT NULL DEFAULT '', "
+            "at INTEGER NOT NULL DEFAULT 0, made INTEGER NOT NULL, ref TEXT NOT NULL DEFAULT '', ref_state TEXT NOT NULL DEFAULT '', "
+            "ref_at INTEGER NOT NULL DEFAULT 0, event_id TEXT NOT NULL DEFAULT '', room_id TEXT NOT NULL DEFAULT '', "
+            "pane TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '', tab TEXT NOT NULL DEFAULT '')"
+        )
+        db.execute("INSERT INTO jobs(id,title,state,line,at,made,room_id) VALUES('a/site#1','old','sent','Old done.',100,100,?)", (ROOM,))
+        fp.make_tables(db)
+        row = db.execute("SELECT announced_state, announced_line, announced_at FROM jobs WHERE id='a/site#1'").fetchone()
+        self.assertEqual((row["announced_state"], row["announced_line"], row["announced_at"]), ("sent", "Old done.", 100))
+        db.close()
+
+    def test_auto_retire_does_not_broadcast_stale_line_as_completion(self):
+        self.states = {"a/site#5": "merged"}
+        self._seed_issue_job("a/site#5", "$e1")
+        self.write("a/site#5", "Still implementing.", state="running", origin=self.WORKER)
+        self.rounds(4)
+        self.assertEqual([m["state"] for m in self._milestones()], ["running"])
+        self.older(line=fp.STALE_CLOSED_AGE + 1)
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET ref_at=0 WHERE id='a/site#5'")
+        self.rounds(8)
+        row = self.store.db.execute("SELECT state, announced_state FROM jobs WHERE id='a/site#5'").fetchone()
+        self.assertEqual((row["state"], row["announced_state"]), ("sent", "sent"))
+        # Must NOT have broadcast "Still implementing." as a "sent" milestone
+        self.assertEqual([m["state"] for m in self._milestones()], ["running"])
+
 
 if __name__ == "__main__":
     unittest.main()
