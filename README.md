@@ -7,7 +7,7 @@ Zero-dependency Python 3.11+ Matrix CLI for bots and coding agents.
 - **Room lookup & search:** list joined rooms (`rooms`) and search recent messages by room, sender, text/filename, or time window (`find`).
 - **Rich sending:** send text, replies (`--reply-to` with automatic `m.mentions`), explicit mentions (`--mention`), and multiple image attachments (`--image`, repeatable) with automatic PNG/JPEG/GIF dimension detection. When a reply or explicit mention includes the recipient’s exact `@Display Name` or Matrix ID, the formatted message links it to their account.
 - **Model emoji tagging:** inspects process ancestry (`/proc`) and agent environment variables to tag outgoing messages with a per-model emoji (`fish-say models` shows them; the table is `fish_models.py`). Override with `--model` / `FISH_SAY_MODEL` or disable with `--no-model-emoji`.
-- **Configurable guardrails:** optional bridge length limits, multilingual announcement checks, courtesy checks, and regex/directory exclusions via TOML config.
+- **Configurable guardrails:** optional bridge length limits, multilingual announcement checks, courtesy checks, mainland wording in Chinese posts, and regex/directory exclusions via TOML config.
 
 - **Member asks:** with `check_member_asks`, a post that asks members to log in and do something, says it cannot be done, or asks a question is held until `--checked "what was tried"` is given. A question about pictured crops also needs the book, 卷, page, line and link of each item (`--no-location` for a picture from no book).
 

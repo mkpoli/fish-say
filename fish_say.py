@@ -130,6 +130,7 @@ class Config:
     tz: datetime.tzinfo = datetime.timezone.utc
     # Optional guardrails (all off by default for generic open-source use)
     reject_cantonese: bool = False
+    reject_taiwan_wording: bool = False
     require_multilingual_announcements: bool = False
     single_lang_aliases: frozenset[str] = frozenset({"zh", "ja", "ko", "vi", "en"})
     enforce_chinese_reply_courtesy: bool = False
@@ -221,6 +222,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         max_length=max_length,
         tz=tz,
         reject_cantonese=bool(guard_cfg.get("reject_cantonese", False)),
+        reject_taiwan_wording=bool(guard_cfg.get("reject_taiwan_wording", False)),
         require_multilingual_announcements=bool(guard_cfg.get("require_multilingual_announcements", False)),
         single_lang_aliases=single_lang,
         enforce_chinese_reply_courtesy=bool(guard_cfg.get("enforce_chinese_reply_courtesy", False)),
@@ -550,6 +552,70 @@ def find_cantonese(text: str) -> list[str]:
     cleaned = _URL_RE.sub(" ", text)
     cleaned = _QUOTED_CHAR_RE.sub(" ", cleaned)
     return list(dict.fromkeys(_CANTONESE_RE.findall(cleaned)))
+
+
+# Words of Taiwan with the word of the mainland. The lookarounds keep out other words that share the characters, such as
+# 聯網|路徑, 干預|設計, 仲介|面臨 and 攝影|片段, a police 專案組, and departments named 資訊科學 and the like.
+_TAIWAN_WORDS = tuple(
+    (re.compile(pattern), instead)
+    for pattern, instead in (
+        (r"[專专]案(?![組组](?![件成織织合]))", "項目 / 計劃"),
+        (r"支援(?!引(?![用擎導导]))", "支持"),
+        (r"[軟软][體体](?![動动])", "軟件"),
+        (r"[網网]路(?![徑径]|由(?:器|表|[協协設设])|[線线][圖图])", "網絡"),
+        (r"[資资][訊讯](?!科[學学]|工程|管理(?:系|[學学]院|局)|[學学][院系]|所|系|中心|[處处局])", "信息"),
+        (r"(?<!干)[預预][設设]", "默認"),
+        (r"(?<![攝摄電电合投書书])影片(?!段)", "視頻"),
+        (r"[連连][結结](?![構构果束尾])", "鏈接"),
+        (r"(?<![仲媒簡简])介面(?![臨临向對对])", "界面"),
+        (r"伺服器", "服務器"),
+        (r"[螢萤]幕", "屏幕"),
+    )
+)
+# Everyday words in Japanese and mixed-script Korean too, where a heading can be all Han.
+_SHARED_WORD_RE = re.compile(r"支援|連結")
+# A link whose path or query goes on in Han, as /wiki/專案 does.
+_HAN_LINK_RE = re.compile(_LINK_RE.pattern + r"(?:(?<=[/=_:-])[\u3400-\u9fff]+[^\s\"'“”‘’「」『』<>\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]*)*")
+_TITLE_RE = re.compile(r"《[^《》]*》|〈[^〈〉]*〉|(?<![A-Za-z])'[^'\n]*'(?![A-Za-z])|\"(?:[^\"\n]|\n(?!\n))*\"")
+# Characters that neither Japanese nor mixed-script Korean writes today.
+_CHINESE_ONLY_RE = re.compile(r"[這这們们嗎吗您將與并为从已]")
+_FOREIGN_LETTER_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc\uac00-\ud7af]")
+_PROSE_RE = re.compile(r"[，。；！？,;]|[：:](?!\s*[】\]]?\s*$)")
+
+
+def _without_shared_words(text: str) -> str:
+    """Take the shared words out of the lines in Japanese and Korean and out of a heading above such a line."""
+    kept: list[str] = []
+    below_is_foreign = False
+    for line in reversed(text.split("\n")):
+        if not line.strip():
+            continue
+        letters, marked = len(_FOREIGN_LETTER_RE.findall(line)), _CHINESE_ONLY_RE.search(line)
+        # A Chinese sentence may name a word in kana or hangul.
+        foreign = letters and not (marked and letters * 2 <= len(_HAN_RE.findall(line)))
+        below_is_foreign = bool(foreign or (below_is_foreign and not marked and not _PROSE_RE.search(line)))
+        kept.append(_SHARED_WORD_RE.sub(" ", line) if below_is_foreign else line)
+    return "\n".join(reversed(kept))
+
+
+def find_taiwan_wording(text: str) -> list[tuple[str, str]]:
+    """Words of Taiwan in the Chinese of a post, each with the word to use, outside links, quotations and titles."""
+    cleaned = _HAN_LINK_RE.sub(" ", text)
+    for _ in range(8):  # a quotation may hold another
+        before, cleaned = cleaned, _TITLE_RE.sub(" ", _SAID_RE.sub(" ", cleaned))
+        if cleaned == before:
+            break
+    cleaned = _without_shared_words(cleaned)
+    return list(dict.fromkeys((match[0], instead) for pattern, instead in _TAIWAN_WORDS for match in pattern.finditer(cleaned)))
+
+
+def refuse_taiwan_wording(text: str, cfg: Config, way_out: str = "") -> None:
+    hits = find_taiwan_wording(text) if cfg.reject_taiwan_wording else []
+    if hits:
+        sys.exit(
+            f"refusing Taiwan wording ({'; '.join(f'{found} -> {instead}' for found, instead in hits)}): Chinese posts use the "
+            f"words of the mainland, in Traditional too. Put a name or a member's own words in quotation marks or 《》{way_out}"
+        )
 
 
 def find_locale_yuxi(text: str) -> list[str]:
@@ -1250,6 +1316,13 @@ def cmd_ask_merge(args: argparse.Namespace, cfg: Config) -> None:
     fish_votes.cmd_ask_merge(args, cfg, client, post)
 
 
+def cmd_job(args: argparse.Namespace, cfg: Config) -> None:
+    """The bot reads the line of a job out in the room, so its words are those of a post."""
+    for text in (args.title or "", args.line):
+        refuse_taiwan_wording(text, cfg)
+    fish_progress.cmd_job(args, cfg)
+
+
 PLACES_KEY = "io.github.mkpoli.fish_say.places"
 PLACE_FIELDS = ("page", "line", "nth", "id", "reading", "gloss")
 MAX_PLACE_ITEMS = 64
@@ -1344,6 +1417,8 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
                 f"refusing to send Cantonese phrasing ({', '.join(hits)}) — rewrite in standard written Chinese "
                 "(標準書面語 / 现代汉语), or pass --allow-cantonese"
             )
+    if body and not args.force:
+        refuse_taiwan_wording(body, cfg, ", or pass --force")
     if body and not args.allow_yuxi and not args.force:
         yuxi_hits = find_locale_yuxi(body)
         if yuxi_hits:
@@ -1606,7 +1681,7 @@ def main(argv: list[str] | None = None) -> None:
     p_job.add_argument("--title", help="What the job is, in a few words")
     p_job.add_argument("--reply-to", metavar="EVENT", help="The member's message it began with")
     p_job.add_argument("--answers", metavar="EVENT", help="The question that no job was known for")
-    p_job.set_defaults(func=fish_progress.cmd_job)
+    p_job.set_defaults(func=cmd_job)
 
     p_jobs = sub.add_parser("jobs", help="Show the jobs and their lines")
     p_jobs.add_argument("--all", action="store_true", help="Also those that were sent or stopped, and those whose issue was closed")
