@@ -1355,7 +1355,7 @@ def _progress(store: Store, cfg: Any, client: Any) -> Any:
     if not cfg.jobs:
         return None
     return fish_progress.Progress(store, client, Herdr(), bot_id=cfg.bot_user_id, repos=cfg.issues.repos if cfg.issues else frozenset(),
-                                  excluded=cfg.exclude_text_pattern, owners=cfg.job_owners)
+                                  excluded=cfg.exclude_text_pattern, owners=cfg.job_owners, tz=cfg.tz, quiet_from="23:50", quiet_until="08:00")
 
 
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:

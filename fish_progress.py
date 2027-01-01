@@ -6,6 +6,7 @@ old line it asks here. The tab gets a question of this program's own words, neve
 from __future__ import annotations
 
 import concurrent.futures
+import datetime
 import hashlib
 import json
 import os
@@ -30,21 +31,51 @@ FRESH = 120 * MINUTE  # a younger line is answered from at once
 SILENT = 10 * MINUTE
 KEEP = 7 * DAY
 LOOK_EVERY = 15 * MINUTE  # at an issue on GitHub
+REF_BACKOFF_MAX = 120 * MINUTE  # max retry backoff after transient GitHub errors
+MILESTONE_COOLDOWN = 30 * MINUTE  # min gap between proactive line-change updates for one job
+RECENT_POST_WINDOW = 5 * MINUTE  # skip proactive milestone if tab already posted to the room
+STALE_CLOSED_AGE = FRESH  # auto-retire open jobs whose GitHub issue is closed/merged after this age
 SEND_EVERY = 6 * 60 * MINUTE  # of an unchanged board, so that its age says whether this program runs
 MAX_LINE, MAX_TITLE, MAX_BOARD = 200, 100, 40_000
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/#-]{0,99}")
 REF_RE = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+#[1-9][0-9]{0,6}")
 _MONEY_RE = re.compile(r"(?:[$€£¥￥]|\b(?:USD|JPY|EUR|CNY)\b)\s*\d|\d\s*(?:[$€£¥￥]|(?:USD|JPY|EUR|CNY)\b|美元|日圓|日元|dollars?\b)", re.IGNORECASE)
 _PANE_RE = re.compile(r"\bw[0-9A-Za-z]{1,4}:[pt][0-9A-Za-z]{1,4}\b")
+_CLOCK_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _in_quiet_hours(now_ms: int, tz: datetime.tzinfo, quiet_from: str, quiet_until: str) -> bool:
+    """Whether `now_ms` falls inside [quiet_from, quiet_until) in `tz`."""
+    start, end = _CLOCK_RE.match(quiet_from or ""), _CLOCK_RE.match(quiet_until or "")
+    if not start or not end:
+        return False
+    local = datetime.datetime.fromtimestamp(now_ms / 1000, tz)
+    now_min = local.hour * 60 + local.minute
+    s_min = int(start.group(1)) * 60 + int(start.group(2))
+    e_min = int(end.group(1)) * 60 + int(end.group(2))
+    if s_min == e_min:
+        return False
+    return s_min <= now_min < e_min if s_min < e_min else (now_min >= s_min or now_min < e_min)
 
 
 def make_tables(db: sqlite3.Connection) -> None:
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
+        cols = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        with db:
+            for col, ddl in (
+                ("announced_state", "TEXT NOT NULL DEFAULT ''"),
+                ("announced_line", "TEXT NOT NULL DEFAULT ''"),
+                ("announced_at", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col not in cols:
+                    db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
     fr.make_tables(db, """
         CREATE TABLE IF NOT EXISTS jobs(
             id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, line TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL DEFAULT 0,
             made INTEGER NOT NULL, ref TEXT NOT NULL DEFAULT '', ref_state TEXT NOT NULL DEFAULT '', ref_at INTEGER NOT NULL DEFAULT 0,
             event_id TEXT NOT NULL DEFAULT '', room_id TEXT NOT NULL DEFAULT '', pane TEXT NOT NULL DEFAULT '',
-            session TEXT NOT NULL DEFAULT '', tab TEXT NOT NULL DEFAULT '');
+            session TEXT NOT NULL DEFAULT '', tab TEXT NOT NULL DEFAULT '',
+            announced_state TEXT NOT NULL DEFAULT '', announced_line TEXT NOT NULL DEFAULT '', announced_at INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS job_questions(
             event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, job TEXT NOT NULL, ref TEXT NOT NULL, asked INTEGER NOT NULL, state TEXT NOT NULL,
             seen INTEGER NOT NULL DEFAULT 0);
@@ -98,26 +129,36 @@ def write(db: sqlite3.Connection, job: str, line: str, *, origin: fr.Origin, rep
         db.execute("UPDATE jobs SET line=?, at=?, pane=?, session=?, tab=?, state=CASE WHEN ?<>'' THEN ? WHEN at=0 THEN 'running' ELSE state END, "
                    "title=CASE ? WHEN '' THEN title ELSE ? END, ref_state=CASE ref WHEN ? THEN ref_state ELSE '' END, "
                    "ref_at=CASE ref WHEN ? THEN ref_at ELSE 0 END, ref=?, event_id=CASE ? WHEN '' THEN event_id ELSE ? END, "
-                   "room_id=CASE ? WHEN '' THEN room_id ELSE ? END WHERE id=?",
+                   "room_id=CASE WHEN ?<>'' THEN ? ELSE room_id END WHERE id=?",
                    (line, now, origin.pane, origin.session, fr.clean_line(origin.tab), state, state, title, title, ref, ref, ref, event_id, event_id,
-                    event_id, room[0] if room else "", job))
+                    room[0] if room else "", room[0] if room else "", job))
         if answers:
             db.execute("UPDATE job_questions SET job=? WHERE event_id=?", (job, answers))
 
 
-def ref_state(ref: str, run: Callable[..., Any] = subprocess.run) -> tuple[str, str]:
+def ref_state(ref: str, run: Callable[..., Any] = subprocess.run, *, sleep: Callable[[float], None] = time.sleep) -> tuple[str, str]:
     """What GitHub says of an issue or a pull request: open, closed or merged, and its title. OSError when it cannot be asked."""
     repo, _, number = ref.partition("#")
-    try:
-        done = run(["gh", "api", f"repos/{repo}/issues/{number}"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
-                   cwd=Path(__file__).resolve().parent)
-        found = json.loads(done.stdout) if done.returncode == 0 else None
-    except (subprocess.SubprocessError, ValueError) as error:
-        raise OSError(type(error).__name__) from None
-    if not isinstance(found, dict) or found.get("state") not in ("open", "closed"):
-        raise OSError("GitHub gave no state")
-    pull = found.get("pull_request")
-    return "merged" if isinstance(pull, dict) and pull.get("merged_at") else found["state"], str(found.get("title") or "")
+    last_err = "GitHub gave no state"
+    for attempt in range(2):
+        try:
+            done = run(["gh", "api", f"repos/{repo}/issues/{number}"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                       cwd=Path(__file__).resolve().parent)
+            found = json.loads(done.stdout) if done.returncode == 0 and done.stdout.strip() else None
+        except (subprocess.SubprocessError, ValueError) as error:
+            last_err = type(error).__name__
+            found = None
+        else:
+            if isinstance(found, dict) and found.get("state") in ("open", "closed"):
+                pull = found.get("pull_request")
+                return "merged" if isinstance(pull, dict) and pull.get("merged_at") else found["state"], str(found.get("title") or "")
+            stderr = fr.clean_line(str(getattr(done, "stderr", "") or ""), 120)
+            if done.returncode != 0 and ("404" in stderr or "Not Found" in stderr):
+                raise OSError(f"GitHub 404: {stderr}" if stderr else "GitHub 404")
+            last_err = f"GitHub gave no state ({stderr})" if stderr else "GitHub gave no state"
+        if attempt == 0:
+            sleep(1.0)
+    raise OSError(last_err)
 
 
 class Progress:
@@ -125,10 +166,12 @@ class Progress:
 
     def __init__(self, store: fr.Store, client: Any, herdr: fr.Herdr, *, bot_id: str, repos: frozenset[str], excluded: re.Pattern[str] | None = None,
                  owners: Mapping[str, str] | None = None, look: Callable[[str], tuple[str, str]] = ref_state, pool: Any = None,
-                 say: Callable[[str], None] = lambda line: print(line, flush=True)) -> None:
+                 say: Callable[[str], None] = lambda line: print(line, flush=True),
+                 tz: datetime.tzinfo = datetime.timezone.utc, quiet_from: str = "", quiet_until: str = "") -> None:
         self.store, self.db, self.client, self.herdr, self.bot_id, self.repos = store, store.db, client, herdr, bot_id, repos
         self.excluded = excluded
         self.owners, self.look, self.say = owners or {}, look, say
+        self.tz, self.quiet_from, self.quiet_until = tz, quiet_from, quiet_until
         self.pool = pool or concurrent.futures.ThreadPoolExecutor(1)
         self.task: tuple[Callable[[Any], None], concurrent.futures.Future[Any]] | None = None
         self.agents: list[dict[str, Any]] = []
@@ -139,6 +182,8 @@ class Progress:
         self.sent = ""
         self.blocked: set[str] = set()  # jobs whose tab waits on a dialog, as the coordinator was told
         self.board_next = 0  # not before, after a failure
+        self._ref_fails: dict[str, int] = {}
+        self._ref_next: dict[str, int] = {}
         make_tables(self.db)
 
     @property
@@ -239,6 +284,82 @@ class Progress:
 
     def _answer(self, event_id: str, room_id: str, row: sqlite3.Row) -> None:
         self._move(event_id, "answered", room_id, row["id"], "answered", line=row["line"], at=row["at"], job_state=row["state"])
+        with self.db:
+            self.db.execute("UPDATE jobs SET announced_state=?, announced_line=?, announced_at=? WHERE id=?",
+                            (row["state"], row["line"], fr.now_ms(), row["id"]))
+
+    def _tab_already_posted(self, row: sqlite3.Row) -> bool:
+        """Whether the tab that owns this job already posted directly to this room/event via fish-say send."""
+        since = max(int(row["at"]) - RECENT_POST_WINDOW, int(row["announced_at"]))
+        if row["session"]:
+            hit = self.db.execute(
+                "SELECT 1 FROM posts WHERE room_id=? AND session=? AND ts>=? LIMIT 1",
+                (row["room_id"], row["session"], since),
+            ).fetchone()
+            if hit:
+                return True
+        if row["event_id"]:
+            hit = self.db.execute(
+                "SELECT 1 FROM links l JOIN posts p ON p.event_id=l.post_id WHERE p.room_id=? AND l.event_id=? AND p.ts>=? LIMIT 1",
+                (row["room_id"], row["event_id"], since),
+            ).fetchone()
+            if hit:
+                return True
+        return False
+
+    def _announce_milestones(self, now: int) -> None:
+        """Proactively enqueue milestone job_news when a tracked job with a known room_id hits a real milestone."""
+        if _in_quiet_hours(now, self.tz, self.quiet_from, self.quiet_until):
+            return
+        rows = self.db.execute(
+            "SELECT * FROM jobs WHERE room_id<>'' AND at>0 AND state IN ('running','ready','sent','stopped') ORDER BY at, id"
+        ).fetchall()
+        for row in rows:
+            if row["ref"] and row["ref"].partition("#")[0] not in self.repos:
+                continue
+            line = str(row["line"] or "").strip()
+            if not line or why_not(line, self.excluded):
+                continue
+            state = str(row["state"])
+            prev_state = str(row["announced_state"] or "")
+            prev_line = str(row["announced_line"] or "").strip()
+            prev_at = int(row["announced_at"] or 0)
+            state_changed = state != prev_state
+            line_changed = (
+                state in ("running", "ready")
+                and line != prev_line
+                and prev_at > 0
+                and now - prev_at >= MILESTONE_COOLDOWN
+            )
+            if not state_changed and not line_changed:
+                continue
+            if self._tab_already_posted(row):
+                with self.db:
+                    self.db.execute(
+                        "UPDATE jobs SET announced_state=?, announced_line=?, announced_at=? WHERE id=?",
+                        (state, row["line"], now, row["id"]),
+                    )
+                continue
+            content: dict[str, Any] = {
+                "news": "milestone",
+                "job": row["id"],
+                "state": state,
+                "line": row["line"],
+                "at": row["at"],
+            }
+            if row["ref"]:
+                content["ref"] = row["ref"]
+            if row["event_id"]:
+                content["reply_to"] = row["event_id"]
+            with self.db:
+                self.db.execute(
+                    "UPDATE jobs SET announced_state=?, announced_line=?, announced_at=? WHERE id=?",
+                    (state, row["line"], now, row["id"]),
+                )
+                self.db.execute(
+                    "INSERT INTO job_news(room_id,content,made) VALUES(?,?,?)",
+                    (row["room_id"], json.dumps(content, ensure_ascii=False), now),
+                )
 
     # -- rounds
 
@@ -266,6 +387,7 @@ class Progress:
                 self._move(row["event_id"], "silent", row["room_id"], row["job"], "gone")
             elif row["state"] == "open" and now - row["asked"] > SILENT:
                 self._move(row["event_id"], "silent", row["room_id"], row["job"], "silent")
+        self._announce_milestones(now)
         if self.task and self.task[1].done():
             (then, done), self.task = self.task, None
             then(done)
@@ -326,7 +448,11 @@ class Progress:
                 path = f"/_matrix/client/v3/user/{urllib.parse.quote(self.bot_id, safe='')}/account_data/{BOARD_KEY}"
                 self._begin(lambda done: self._given(mark, now, done), self._put, path, json.dumps({"at": now, "jobs": jobs}, ensure_ascii=False).encode())
                 return
-        row = next((row for row in sorted(self.shown(), key=lambda row: row["ref_at"]) if row["ref"] and now - row["ref_at"] >= LOOK_EVERY), None)
+        row = next(
+            (row for row in sorted(self.shown(), key=lambda row: row["ref_at"])
+             if row["ref"] and now - row["ref_at"] >= LOOK_EVERY and now >= self._ref_next.get(row["ref"], 0)),
+            None,
+        )
         if row:
             with self.db:
                 self.db.execute("UPDATE jobs SET ref_at=? WHERE id=?", (now, row["id"]))
@@ -359,14 +485,28 @@ class Progress:
 
     def _seen(self, row: sqlite3.Row, done: concurrent.futures.Future[tuple[str, str]]) -> None:
         if error := done.exception():
+            fails = self._ref_fails.get(row["ref"], 0) + 1
+            self._ref_fails[row["ref"]] = fails
+            backoff = min(REF_BACKOFF_MAX, LOOK_EVERY * (2 ** min(fails - 1, 3)))
+            self._ref_next[row["ref"]] = fr.now_ms() + backoff
             self.say(f"jobs: {row['ref']}: {error if isinstance(error, OSError) else type(error).__name__}")
             return
+        self._ref_fails.pop(row["ref"], None)
+        self._ref_next.pop(row["ref"], None)
         state, title = done.result()
         title = fr.clean_line(title, MAX_TITLE)
+        now = fr.now_ms()
+        retire = ""
+        if state in ("closed", "merged") and row["state"] not in ENDED:
+            if row["at"] == 0 or now - int(row["at"]) >= STALE_CLOSED_AGE or self._gone(row):
+                retire = "sent" if state == "merged" else "stopped"
         with self.db:
             # A tab's own title stays. A job named by its number alone is not found by the words of a question.
-            self.db.execute("UPDATE jobs SET ref_state=?, title=CASE WHEN ?<>'' AND title IN (id,ref) THEN ? ELSE title END WHERE id=? AND ref=?",
-                            (state, "" if why_not(title, self.excluded) else title, title, row["id"], row["ref"]))
+            self.db.execute(
+                "UPDATE jobs SET ref_state=?, title=CASE WHEN ?<>'' AND title IN (id,ref) THEN ? ELSE title END, "
+                "state=CASE WHEN ?<>'' AND state NOT IN ('sent','stopped') THEN ? ELSE state END WHERE id=? AND ref=?",
+                (state, "" if why_not(title, self.excluded) else title, title, retire, retire, row["id"], row["ref"]),
+            )
 
 
 # --- commands ------------------------------------------------------------------------------------
