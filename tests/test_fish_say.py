@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import io
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -191,12 +192,14 @@ custom = "🦉"
 
     def test_mainland_wording_and_other_words_pass(self) -> None:
         for text in ("項目、計劃、支持、軟件、網絡、信息、默認、視頻、鏈接、界面、服務器、屏幕",
-                     "聯網路徑、仲介面臨、攝影片段、軟體動物、相連結構、分支援引", "中央研究院資訊科學研究所"):
+                     "聯網路徑、仲介面臨、攝影片段、軟體動物、相連結構、分支援引", "中央研究院資訊科學研究所",
+                     "不應干預設計流程", "互聯網路線圖", "專案組已成立"):
             self.assertEqual(fish_say.find_taiwan_wording(text), [], text)
 
     def test_taiwan_wording_in_quotations_titles_and_links_passes(self) -> None:
         for text in ("您說的「專案『支援』」已經改好", "《資訊網路專案》已收入", "> 這個專案支援嗎\n支持的",
-                     "見 https://example.org/專案"):
+                     "見 https://example.org/專案", "https://example.org/中文/專案?title=Help:專案 已改",
+                     "會員說'專案'。", '他說："這個專案\n支援搜尋"'):
             self.assertEqual(fish_say.find_taiwan_wording(text), [], text)
         self.assertEqual(fish_say.find_taiwan_wording("見 https://example.org/a，專案已更新"), [("專案", "項目 / 計劃")])
 
@@ -204,7 +207,20 @@ custom = "🦉"
         rest = "檢索 支援을 넓혔습니다。連結도 고쳤습니다。\n\n【検索支援】\n連結の支援を広げました。\n\nSearch support is wider."
         self.assertEqual(fish_say.find_taiwan_wording("支持更多檢索。\n\n" + rest), [])
         self.assertEqual(fish_say.find_taiwan_wording("支援更多檢索。\n\n" + rest), [("支援", "支持")])
-        self.assertEqual(fish_say.find_taiwan_wording("已支援更多檢索。\n" + rest), [("支援", "支持")])
+        self.assertEqual(fish_say.find_taiwan_wording("支援更多檢索。\n" + rest), [("支援", "支持")])
+        for text in ("【検索支援】\n\n検索を改善しました。", "【技術 支援】\n\n검색을 개선했습니다.", "技術的支援\n検索を改善しました。"):
+            self.assertEqual(fish_say.find_taiwan_wording(text), [], text)
+        self.assertEqual(len(fish_say.find_taiwan_wording("這個專案支援ひらがな檢索。")), 2)
+
+    def test_taiwan_wording_before_a_word_it_runs_into(self) -> None:
+        for text in ("這個工具支援用戶登入", "支援引用文獻", "部分支援", "支援引擎"):
+            self.assertEqual(fish_say.find_taiwan_wording(text), [("支援", "支持")], text)
+        self.assertEqual(fish_say.find_taiwan_wording("專案組件"), [("專案", "項目 / 計劃")])
+
+    def test_taiwan_wording_in_deeply_nested_titles_ends_soon(self) -> None:
+        started = time.monotonic()
+        fish_say.find_taiwan_wording("《" * 50_000 + "專案" + "》" * 50_000)
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_taiwan_wording_holds_a_post_only_when_switched_on(self) -> None:
         def send(guard: bool, force: bool = False) -> str:

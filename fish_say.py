@@ -554,17 +554,17 @@ def find_cantonese(text: str) -> list[str]:
     return list(dict.fromkeys(_CANTONESE_RE.findall(cleaned)))
 
 
-# Words of Taiwan with the word of the mainland. The lookarounds keep out other words that share the characters,
-# such as 聯網|路徑, 仲介|面臨 and 攝影|片段, and departments named 資訊科學 and the like.
+# Words of Taiwan with the word of the mainland. The lookarounds keep out other words that share the characters, such as
+# 聯網|路徑, 干預|設計, 仲介|面臨 and 攝影|片段, a police 專案組, and departments named 資訊科學 and the like.
 _TAIWAN_WORDS = tuple(
     (re.compile(pattern), instead)
     for pattern, instead in (
-        (r"專案|专案(?!组)", "項目 / 計劃"),
-        (r"支援(?![引用])", "支持"),
+        (r"[專专]案(?![組组](?![件成織织合]))", "項目 / 計劃"),
+        (r"支援(?!引(?![用擎導导]))", "支持"),
         (r"[軟软][體体](?![動动])", "軟件"),
-        (r"[網网]路(?![徑径由])", "網絡"),
+        (r"[網网]路(?![徑径由]|[線线][圖图])", "網絡"),
         (r"[資资][訊讯](?!科[學学]|工程|管理|[學学][院系]|所|系|中心|[處处局])", "信息"),
-        (r"[預预][設设]", "默認"),
+        (r"(?<!干)[預预][設设]", "默認"),
         (r"(?<![攝摄電电合投書书])影片(?!段)", "視頻"),
         (r"[連连][結结](?![構构果束尾])", "鏈接"),
         (r"(?<![仲媒])介面(?![臨临向對对])", "界面"),
@@ -572,32 +572,42 @@ _TAIWAN_WORDS = tuple(
         (r"[螢萤]幕", "屏幕"),
     )
 )
-# A link whose path goes on in Han, as /wiki/專案 does.
-_HAN_LINK_RE = re.compile(_LINK_RE.pattern + r"(?:(?<=[/=_])[\u3400-\u9fff]+)?")
-_TITLE_RE = re.compile(r"《[^《》]*》|〈[^〈〉]*〉")
-# Characters that Japanese and mixed-script Korean do not write, or not without kana or hangul beside them.
-_CHINESE_ONLY_RE = re.compile(r"[了這这們们嗎吗您與与將将並并為为從从已的]")
+# Everyday words in Japanese and mixed-script Korean too, where a heading can be all Han.
+_SHARED_WORD_RE = re.compile(r"支援|連結")
+# A link whose path or query goes on in Han, as /wiki/專案 does.
+_HAN_LINK_RE = re.compile(_LINK_RE.pattern + r"(?:(?<=[/=_:])[\u3400-\u9fff]+[^\s\"'“”‘’「」『』<>\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]*)*")
+_TITLE_RE = re.compile(r"《[^《》]*》|〈[^〈〉]*〉|(?<![A-Za-z])'[^'\n]*'(?![A-Za-z])|\"(?:[^\"\n]|\n(?!\n))*\"")
+# Characters that neither Japanese nor mixed-script Korean writes today.
+_CHINESE_ONLY_RE = re.compile(r"[這这們们嗎吗您將與并为从已]")
+_FOREIGN_LETTER_RE = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]")
 
 
-def _chinese_lines(text: str) -> list[str]:
-    """The lines in Chinese. 支援 and 連結 are everyday words in Japanese and Korean, where a heading can be all Han."""
-    lines: list[str] = []
-    for block in re.split(r"\n\s*\n", text):
-        foreign = _KANA_RE.search(block) or _HANGUL_RE.search(block)
-        for line in block.split("\n"):
-            if _KANA_RE.search(line) or _HANGUL_RE.search(line):
-                continue
-            if not foreign or _CHINESE_ONLY_RE.search(line):
-                lines.append(line)
-    return lines
+def _chinese_text(text: str) -> str:
+    """The Chinese lines of a post. A line in another language goes, and so do its shared words in a heading above it."""
+    kept: list[str] = []
+    below_is_foreign = False
+    for line in reversed(text.split("\n")):
+        if not line.strip():
+            continue
+        letters, marked = len(_FOREIGN_LETTER_RE.findall(line)), _CHINESE_ONLY_RE.search(line)
+        # A Chinese sentence may name a word in kana or hangul.
+        if letters and not (marked and letters * 2 <= len(_HAN_RE.findall(line))):
+            below_is_foreign = True
+            continue
+        heading = below_is_foreign and not marked and not re.search(r"[，。；：！？,;:]", line)
+        kept.append(_SHARED_WORD_RE.sub(" ", line) if heading else line)
+        below_is_foreign = heading
+    return "\n".join(reversed(kept))
 
 
 def find_taiwan_wording(text: str) -> list[tuple[str, str]]:
     """Words of Taiwan in the Chinese part of a post, each with the word to use, outside links, quotations and titles."""
-    cleaned, before = _HAN_LINK_RE.sub(" ", text), ""
-    while cleaned != before:  # a quotation may hold another
-        cleaned, before = _TITLE_RE.sub(" ", _SAID_RE.sub(" ", cleaned)), cleaned
-    chinese = "\n".join(_chinese_lines(cleaned))
+    cleaned = _HAN_LINK_RE.sub(" ", text)
+    for _ in range(8):  # a quotation may hold another
+        before, cleaned = cleaned, _TITLE_RE.sub(" ", _SAID_RE.sub(" ", cleaned))
+        if cleaned == before:
+            break
+    chinese = _chinese_text(cleaned)
     return list(dict.fromkeys((match[0], instead) for pattern, instead in _TAIWAN_WORDS for match in pattern.finditer(chinese)))
 
 
