@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import argparse
+import contextlib
 import datetime
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import state_folder  # noqa: F401
 
@@ -177,6 +181,59 @@ custom = "🦉"
         self.assertTrue(fish_say.find_locale_yuxi("支持10种语系"))
         self.assertEqual(fish_say.find_locale_yuxi("漢藏語系與印歐語系屬於不同語系"), [])
         self.assertEqual(fish_say.find_locale_yuxi("補齊全10種介面語言與語言版本"), [])
+
+    def test_taiwan_wording_is_found_with_the_word_to_use(self) -> None:
+        post = "【字形大圖譜更新】已合併上線全公開專案更新帳本與每日總計工具：支援跨公開專案彙整完整變更紀錄（#3549）。"
+        self.assertEqual(fish_say.find_taiwan_wording(post), [("專案", "項目 / 計劃"), ("支援", "支持")])
+        for word in ("專案", "支援", "軟體", "網路", "資訊", "預設", "影片", "連結", "介面", "伺服器", "螢幕",
+                     "软体", "网路", "资讯", "预设", "连结", "萤幕"):
+            self.assertEqual([found for found, _ in fish_say.find_taiwan_wording(f"這個{word}已更新")], [word])
+
+    def test_mainland_wording_and_other_words_pass(self) -> None:
+        for text in ("項目、計劃、支持、軟件、網絡、信息、默認、視頻、鏈接、界面、服務器、屏幕",
+                     "聯網路徑、仲介面臨、攝影片段、軟體動物、相連結構、分支援引", "中央研究院資訊科學研究所"):
+            self.assertEqual(fish_say.find_taiwan_wording(text), [], text)
+
+    def test_taiwan_wording_in_quotations_titles_and_links_passes(self) -> None:
+        for text in ("您說的「專案『支援』」已經改好", "《資訊網路專案》已收入", "> 這個專案支援嗎\n支持的",
+                     "見 https://example.org/專案"):
+            self.assertEqual(fish_say.find_taiwan_wording(text), [], text)
+        self.assertEqual(fish_say.find_taiwan_wording("見 https://example.org/a，專案已更新"), [("專案", "項目 / 計劃")])
+
+    def test_taiwan_wording_looks_only_at_the_chinese_of_a_post_in_four_languages(self) -> None:
+        rest = "檢索 支援을 넓혔습니다。連結도 고쳤습니다。\n\n【検索支援】\n連結の支援を広げました。\n\nSearch support is wider."
+        self.assertEqual(fish_say.find_taiwan_wording("支持更多檢索。\n\n" + rest), [])
+        self.assertEqual(fish_say.find_taiwan_wording("支援更多檢索。\n\n" + rest), [("支援", "支持")])
+        self.assertEqual(fish_say.find_taiwan_wording("已支援更多檢索。\n" + rest), [("支援", "支持")])
+
+    def test_taiwan_wording_holds_a_post_only_when_switched_on(self) -> None:
+        def send(guard: bool, force: bool = False) -> str:
+            client = mock.Mock()
+            client.resolve_room.return_value = "!r:example.org"
+            cfg = fish_say.Config(homeserver="https://matrix.example.org", token="x", reject_taiwan_wording=guard, model_emoji_enabled=False)
+            args = argparse.Namespace(room="zh", message=["專案已更新。"], image=None, reply_to=None, mention=None, model=None,
+                                      no_model_emoji=False, dry_run=True, allow_cantonese=False, allow_yuxi=False, allow_terms=False,
+                                      single_lang=True, force=force, topic=None, notify_tab=None, no_notify=True)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                try:
+                    fish_say.cmd_send(args, cfg, client)
+                except SystemExit as error:
+                    return str(error.code)
+            return out.getvalue()
+
+        self.assertIn("專案 -> 項目 / 計劃", send(True))
+        self.assertIn("專案已更新", send(True, force=True))
+        self.assertIn("專案已更新", send(False))
+
+    def test_the_line_of_a_job_is_held_to_the_same_words(self) -> None:
+        cfg = fish_say.Config(reject_taiwan_wording=True)
+        with mock.patch.object(fish_say.fish_progress, "cmd_job") as write:
+            for line, title in (("匯出連結已備好", None), ("已完成", "網路字典")):
+                with self.assertRaises(SystemExit):
+                    fish_say.cmd_job(argparse.Namespace(line=line, title=title), cfg)
+            write.assert_not_called()
+            fish_say.cmd_job(argparse.Namespace(line="鏈接已備好", title=None), cfg)
+            write.assert_called_once()
 
     def test_find_glyphotheca_site_misuse(self) -> None:
         self.assertTrue(fish_say.find_glyphotheca_site_misuse("補入集字淵藪訓讀頁：https://han.mkpo.li/hun"))
