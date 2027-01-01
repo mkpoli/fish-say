@@ -394,5 +394,181 @@ class Listing(Jobs):
         self.assertEqual(dict(re.findall(r"#(\d) · (\w+)", self.listed(all=True))), {"1": "running", "2": "closed", "3": "waiting", "4": "closed"})
 
 
+class ProactiveMilestones(Jobs):
+    WORKER = fr.Origin("w2:p2", "worker-session", "worker")
+
+    def _seed_issue_job(self, ref="a/site#5", event_id="$orig"):
+        fi.make_tables(self.store.db)
+        with self.store.db:
+            repo, _, number = ref.partition("#")
+            self.store.db.execute(
+                "INSERT INTO issues(event_id,repo,room_id,title,body,mark,asked,state,number,opened) VALUES(?,?,?,'Title','','',1,'opened',?,?)",
+                (event_id, repo, ROOM, int(number), fr.now_ms()),
+            )
+        self.rounds()
+
+    def _milestones(self):
+        return [said for said in self.news() if said.get("news") == "milestone"]
+
+    def test_state_transitions_push_milestones_without_duplicates(self):
+        self._seed_issue_job()
+        # Untouched waiting job with at=0 emits no milestone
+        self.assertEqual(self._milestones(), [])
+
+        self.write("a/site#5", "Started working on the page.", state="running", origin=self.WORKER)
+        self.rounds()
+        self.assertEqual(
+            [(m["job"], m["state"], m["line"], m["ref"], m["reply_to"]) for m in self._milestones()],
+            [("a/site#5", "running", "Started working on the page.", "a/site#5", "$orig")],
+        )
+        # No duplicate on repeated ticks
+        self.rounds()
+        self.assertEqual(len(self._milestones()), 1)
+
+        # Transition running -> ready -> sent each pushes once
+        self.write("a/site#5", "PR is ready for review.", state="ready", origin=self.WORKER)
+        self.rounds()
+        self.write("a/site#5", "Merged and deployed live.", state="sent", origin=self.WORKER)
+        self.rounds()
+        self.assertEqual([m["state"] for m in self._milestones()], ["running", "ready", "sent"])
+
+    def test_substantive_line_change_respects_per_job_cooldown(self):
+        self._seed_issue_job()
+        self.write("a/site#5", "Step 1 done.", state="running", origin=self.WORKER)
+        self.rounds()
+        self.assertEqual(len(self._milestones()), 1)
+
+        # Immediate line change inside cooldown does not spam
+        self.write("a/site#5", "Step 2 done.", state="running", origin=self.WORKER)
+        self.rounds()
+        self.assertEqual(len(self._milestones()), 1)
+
+        # After cooldown elapses, the updated line is announced
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET announced_at=announced_at-? WHERE id='a/site#5'", (fp.MILESTONE_COOLDOWN + 1,))
+        self.rounds()
+        self.assertEqual([m["line"] for m in self._milestones()], ["Step 1 done.", "Step 2 done."])
+
+    def test_quiet_hours_defers_milestone_until_morning(self):
+        import datetime
+
+        jst = datetime.timezone(datetime.timedelta(hours=9))
+        self.fresh(tz=jst, quiet_from="23:50", quiet_until="08:00")
+        self._seed_issue_job()
+        self.write("a/site#5", "Working late.", state="running", origin=self.WORKER)
+
+        night_ms = int(datetime.datetime(2027, 1, 2, 2, 30, tzinfo=jst).timestamp() * 1000)
+        morning_ms = int(datetime.datetime(2027, 1, 2, 8, 5, tzinfo=jst).timestamp() * 1000)
+        with mock.patch.object(fr, "now_ms", return_value=night_ms):
+            self.rounds()
+        self.assertEqual(self._milestones(), [])
+        with mock.patch.object(fr, "now_ms", return_value=morning_ms):
+            self.rounds()
+        self.assertEqual([m["line"] for m in self._milestones()], ["Working late."])
+
+    def test_skips_milestone_when_tab_already_posted_to_room(self):
+        self._seed_issue_job()
+        self.store.add_post("$tabpost", ROOM, "zh", self.WORKER, "", "Already posted directly!", False)
+        self.write("a/site#5", "Already posted directly!", state="sent", origin=self.WORKER)
+        self.rounds()
+        self.assertEqual(self._milestones(), [])
+        row = self.store.db.execute("SELECT announced_state, announced_line FROM jobs WHERE id='a/site#5'").fetchone()
+        self.assertEqual((row["announced_state"], row["announced_line"]), ("sent", "Already posted directly!"))
+
+    def test_job_without_room_id_never_emits_proactive_milestone(self):
+        self.write("a/site#5", "Private progress.", state="running")
+        self.rounds()
+        self.assertEqual(self._milestones(), [])
+
+    def test_ref_state_retries_transient_failure_and_fast_fails_404(self):
+        calls = []
+
+        def flaky_run(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                return mock.Mock(returncode=1, stdout="", stderr="HTTP 502 Bad Gateway")
+            return mock.Mock(returncode=0, stdout=json.dumps({"state": "closed", "title": "Fixed", "pull_request": {"merged_at": "2027-01-01T00:00:00Z"}}), stderr="")
+
+        state, title = fp.ref_state("a/site#5", run=flaky_run, sleep=lambda _: None)
+        self.assertEqual((state, title, len(calls)), ("merged", "Fixed", 2))
+
+        calls.clear()
+
+        def not_found_run(*args, **kwargs):
+            calls.append(1)
+            return mock.Mock(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
+
+        with self.assertRaisesRegex(OSError, "404"):
+            fp.ref_state("a/site#999", run=not_found_run, sleep=lambda _: None)
+        self.assertEqual(len(calls), 1)
+
+    def test_auto_retires_stale_or_untouched_closed_jobs_and_backs_off_failures(self):
+        self.states = {"a/site#5": "closed", "a/site#6": "merged"}
+        self._seed_issue_job("a/site#5", "$e1")
+        self.write("a/site#6", "Stale work.", state="running", origin=self.WORKER)
+        self.older(line=fp.STALE_CLOSED_AGE + 1)
+        self.rounds(12)
+        rows = {r["id"]: (r["state"], r["ref_state"]) for r in self.store.db.execute("SELECT id, state, ref_state FROM jobs")}
+        self.assertEqual(rows["a/site#5"], ("stopped", "closed"))
+        self.assertEqual(rows["a/site#6"], ("sent", "merged"))
+
+        # Transient failure backs off so next tick does not immediately hammer GitHub again
+        self.write("a/site#7", "Checking.", state="running")
+        self.asked_github.clear()
+        self.rounds(6)
+        self.assertEqual(self.asked_github.count("a/site#7"), 1)
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET ref_at=0 WHERE id='a/site#7'")
+        self.rounds(6)
+        self.assertEqual(self.asked_github.count("a/site#7"), 1)
+
+    def test_make_tables_migrates_legacy_jobs_schema(self):
+        import sqlite3
+
+        db = sqlite3.connect(":memory:")
+        db.execute(
+            "CREATE TABLE jobs(id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, line TEXT NOT NULL DEFAULT '', "
+            "at INTEGER NOT NULL DEFAULT 0, made INTEGER NOT NULL, ref TEXT NOT NULL DEFAULT '', ref_state TEXT NOT NULL DEFAULT '', "
+            "ref_at INTEGER NOT NULL DEFAULT 0, event_id TEXT NOT NULL DEFAULT '', room_id TEXT NOT NULL DEFAULT '', "
+            "pane TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '', tab TEXT NOT NULL DEFAULT '')"
+        )
+        fp.make_tables(db)
+        cols = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        self.assertTrue({"announced_state", "announced_line", "announced_at"} <= cols)
+        db.close()
+
+    def test_migration_baselines_historical_completed_jobs(self):
+        import sqlite3
+
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.execute(
+            "CREATE TABLE jobs(id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, line TEXT NOT NULL DEFAULT '', "
+            "at INTEGER NOT NULL DEFAULT 0, made INTEGER NOT NULL, ref TEXT NOT NULL DEFAULT '', ref_state TEXT NOT NULL DEFAULT '', "
+            "ref_at INTEGER NOT NULL DEFAULT 0, event_id TEXT NOT NULL DEFAULT '', room_id TEXT NOT NULL DEFAULT '', "
+            "pane TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '', tab TEXT NOT NULL DEFAULT '')"
+        )
+        db.execute("INSERT INTO jobs(id,title,state,line,at,made,room_id) VALUES('a/site#1','old','sent','Old done.',100,100,?)", (ROOM,))
+        fp.make_tables(db)
+        row = db.execute("SELECT announced_state, announced_line, announced_at FROM jobs WHERE id='a/site#1'").fetchone()
+        self.assertEqual((row["announced_state"], row["announced_line"], row["announced_at"]), ("sent", "Old done.", 100))
+        db.close()
+
+    def test_auto_retire_does_not_broadcast_stale_line_as_completion(self):
+        self.states = {"a/site#5": "merged"}
+        self._seed_issue_job("a/site#5", "$e1")
+        self.write("a/site#5", "Still implementing.", state="running", origin=self.WORKER)
+        self.rounds(4)
+        self.assertEqual([m["state"] for m in self._milestones()], ["running"])
+        self.older(line=fp.STALE_CLOSED_AGE + 1)
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET ref_at=0 WHERE id='a/site#5'")
+        self.rounds(8)
+        row = self.store.db.execute("SELECT state, announced_state FROM jobs WHERE id='a/site#5'").fetchone()
+        self.assertEqual((row["state"], row["announced_state"]), ("sent", "sent"))
+        # Must NOT have broadcast "Still implementing." as a "sent" milestone
+        self.assertEqual([m["state"] for m in self._milestones()], ["running"])
+
+
 if __name__ == "__main__":
     unittest.main()
