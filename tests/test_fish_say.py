@@ -193,12 +193,12 @@ custom = "🦉"
     def test_mainland_wording_and_other_words_pass(self) -> None:
         for text in ("項目、計劃、支持、軟件、網絡、信息、默認、視頻、鏈接、界面、服務器、屏幕",
                      "聯網路徑、仲介面臨、攝影片段、軟體動物、相連結構、分支援引", "中央研究院資訊科學研究所",
-                     "不應干預設計流程", "互聯網路線圖", "專案組已成立"):
+                     "不應干預設計流程", "人物簡介面板", "網路由器", "互聯網路線圖", "專案組已成立"):
             self.assertEqual(fish_say.find_taiwan_wording(text), [], text)
 
     def test_taiwan_wording_in_quotations_titles_and_links_passes(self) -> None:
         for text in ("您說的「專案『支援』」已經改好", "《資訊網路專案》已收入", "> 這個專案支援嗎\n支持的",
-                     "見 https://example.org/專案", "https://example.org/中文/專案?title=Help:專案 已改",
+                     "見 https://example.org/專案", "見 https://example.org/wiki/foo-專案", "https://example.org/中文/專案?title=Help:專案 已改",
                      "會員說'專案'。", '他說："這個專案\n支援搜尋"'):
             self.assertEqual(fish_say.find_taiwan_wording(text), [], text)
         self.assertEqual(fish_say.find_taiwan_wording("見 https://example.org/a，專案已更新"), [("專案", "項目 / 計劃")])
@@ -208,14 +208,16 @@ custom = "🦉"
         self.assertEqual(fish_say.find_taiwan_wording("支持更多檢索。\n\n" + rest), [])
         self.assertEqual(fish_say.find_taiwan_wording("支援更多檢索。\n\n" + rest), [("支援", "支持")])
         self.assertEqual(fish_say.find_taiwan_wording("支援更多檢索。\n" + rest), [("支援", "支持")])
-        for text in ("【検索支援】\n\n検索を改善しました。", "【技術 支援】\n\n검색을 개선했습니다.", "技術的支援\n検索を改善しました。"):
+        for text in ("【検索支援】\n\n検索を改善しました。", "【技術 支援】\n\n검색을 개선했습니다.", "技術的支援\n検索を改善しました。", "【支援：】\n検索を改善しました。"):
             self.assertEqual(fish_say.find_taiwan_wording(text), [], text)
-        self.assertEqual(len(fish_say.find_taiwan_wording("這個專案支援ひらがな檢索。")), 2)
+        for text, count in (("這個專案支援ひらがな檢索。", 2), ("專案新增ひらがな檢索。", 1), ("已支援・連結匯出", 2)):
+            self.assertEqual(len(fish_say.find_taiwan_wording(text)), count, text)
 
     def test_taiwan_wording_before_a_word_it_runs_into(self) -> None:
         for text in ("這個工具支援用戶登入", "支援引用文獻", "部分支援", "支援引擎"):
             self.assertEqual(fish_say.find_taiwan_wording(text), [("支援", "支持")], text)
-        self.assertEqual(fish_say.find_taiwan_wording("專案組件"), [("專案", "項目 / 計劃")])
+        for text, word in (("專案組件", "專案"), ("網路由我們維護", "網路"), ("資訊管理功能", "資訊")):
+            self.assertEqual([found for found, _ in fish_say.find_taiwan_wording(text)], [word])
 
     def test_taiwan_wording_in_deeply_nested_titles_ends_soon(self) -> None:
         started = time.monotonic()
@@ -244,7 +246,7 @@ custom = "🦉"
     def test_the_line_of_a_job_is_held_to_the_same_words(self) -> None:
         cfg = fish_say.Config(reject_taiwan_wording=True)
         with mock.patch.object(fish_say.fish_progress, "cmd_job") as write:
-            for line, title in (("匯出連結已備好", None), ("已完成", "網路字典")):
+            for line, title in (("匯出連結已備好", None), ("已完成", "網路字典"), ("支援更多檢索", "検索ツール")):
                 with self.assertRaises(SystemExit):
                     fish_say.cmd_job(argparse.Namespace(line=line, title=title), cfg)
             write.assert_not_called()
