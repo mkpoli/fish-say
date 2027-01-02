@@ -253,6 +253,30 @@ class Opinions(Base):
         self.talk(5)
         self.assertEqual(self.tick(2), "approved")
 
+    def test_what_was_said_in_the_thread_while_nobody_listened_counts_against(self):
+        for words, verdict in (("我再想想", "open"), ("不要", "no"), ("可以", "open")):
+            with self.subTest(words):
+                self.setUp()
+                named, later = message("$a", "#7 looks good"), message("$b", words)
+                later["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$q", "is_falling_back": True,
+                                                    "m.in_reply_to": {"event_id": "$other"}}
+                named["origin_server_ts"], later["origin_server_ts"] = self.now + 1000, self.now + 2000
+                self.now += 60_000
+                self.client.earlier = [named, later]
+                self.votes.catch_up(self.listener._name)
+                self.votes.catch_up(self.listener._name)
+                self.assertEqual(len(self.votes.votes(self.q)), 1 if words == "可以" else 2)
+                self.assertEqual(self.verdict(), verdict)
+                self.talk(6)
+                self.assertEqual(self.tick(1), "approved" if words == "可以" else "open")
+
+    def test_what_follows_a_clear_yes_leaves_it(self):
+        self.hear(message("$a", "可以", to="$q"))
+        self.votes.settings = dataclasses.replace(self.votes.settings, objection_minutes=0)
+        self.assertEqual(self.tick(), "approved")
+        self.hear(message("$b", "#7 截圖在這裏"))
+        self.assertEqual(self.tick(1), "approved")
+
     def test_thanks_and_talk_of_others_do_not_undo_an_approval(self):
         self.hear(message("$a", "looks good", to="$q"))
         self.talk(4)

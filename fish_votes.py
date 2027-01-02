@@ -1140,13 +1140,12 @@ class Votes:
     def _second_thoughts(self, asks: list[sqlite3.Row], room_id: str, sender: str, content: Mapping[str, Any],
                          name_of: Callable[[str, str, Any], str], value: str, text: str, *, old: bool = False) -> list[sqlite3.Row]:
         """The questions on which the writer's own opinion no longer stands, since they say something more that neither agrees nor
-        thanks. What others say about a question only gives more time to object, unless it is an `old` message."""
+        thanks. What others say about a question, or somebody after a clear yes, only gives more time to object, unless it is an `old` message."""
         if not asks or not self.settings.consent_hours or value in ("no", "change", *AGREES) or only_thanks(text):
             return []
         person, own = self.settings.person(sender), []
         for ask in asks:
-            mine = self.standing(ask["id"]).get(person, ("",))[0]
-            if mine == "favour" or (mine == "yes" and self.favour(ask)):
+            if self.standing(ask["id"]).get(person, ("",))[0] == "favour":
                 own.append(ask)
             elif (not old and ask["state"] == "open" and self.favour(ask)
                   and self._human(sender, name_of(room_id, sender, content if sender.startswith("@discord_") else {}))):
@@ -1308,9 +1307,46 @@ class Votes:
                 last[key] = (room_id, event)
         for room_id, event in last.values():
             with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
-                self._hear_named(room_id, event, name_of,
-                                 lambda ask, value, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
-                                 ts < answered.get((ask["id"], who, "no" if value == "no" else "yes"), 0) + (value != "no"))
+                def skip(ask: sqlite3.Row, value: str, who: str = self.settings.person(event["sender"]), ts: int = event["origin_server_ts"]) -> bool:
+                    return ts < answered.get((ask["id"], who, "no" if value == "no" else "yes"), 0) + (value != "no")
+                if not self._hear_below(room_id, event, name_of, skip):
+                    self._hear_named(room_id, event, name_of, skip)
+
+    def _hear_below(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str],
+                    skip: Callable[[sqlite3.Row, str], bool]) -> bool:
+        """Take from an old message under a question what speaks against a merge: an objection, or second thoughts of its writer. It
+        never agrees to anything."""
+        content, sender, event_id = event["content"], event["sender"], event["event_id"]
+        relates = content.get("m.relates_to")
+        if not isinstance(relates, dict) or not fr.EVENT_ID_RE.fullmatch(event_id):
+            return False
+        reply = relates.get("m.in_reply_to")
+        for target in (reply.get("event_id") if isinstance(reply, dict) else None, relates.get("event_id")):
+            ask = self._place(target, sender)[0] if isinstance(target, str) else None
+            if ask is not None:
+                break
+        else:
+            return False
+        if ask["state"] not in ("open", "approved", "coordinator") or event["origin_server_ts"] < ask["asked"] or self.db.execute(
+                "SELECT 1 FROM votes WHERE event_id=? AND ask=?", (event_id, ask["id"])).fetchone():
+            return False
+        if event.get("type") == "m.reaction":
+            value, text = read_reaction(str(relates.get("key") or "")), ""
+        elif content.get("msgtype") == "m.text" and isinstance(content.get("body"), str):
+            words = fr.split_quote(content["body"])[1]
+            value, text = self._says(words, ask), fr.clean_text(words)
+        else:
+            return False
+        name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
+        if skip(ask, value) or not self._human(sender, name):
+            return False
+        if value not in ("no", "change"):
+            if not text or not self._second_thoughts([ask], room_id, sender, content, name_of, value, text, old=True):
+                return False
+            value = "unclear"
+        self._record([ask], event_id, sender, name, value, text, False)
+        # A refusal may name other questions too.
+        return value != "no"
 
     def _hold(self, room_id: str, event: dict[str, Any], name_of: Callable[..., str], *about: Any) -> None:
         """Keep an event for ten minutes: it may concern a question on its way out, whose number is known only
