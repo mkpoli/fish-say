@@ -625,16 +625,21 @@ def refuse_taiwan_wording(text: str, cfg: Config, way_out: str = "") -> None:
 
 # An opinion counted aloud. What a question itself says of its votes is another matter: that is not about what somebody said.
 _COUNTED_RE = re.compile(
-    r"(?:[記记算計计投加添][作做為为成上下入了您你妳的這这該该此]{0,3}|[您你妳][的這这]?)[一1１]\s?[票]"
+    r"[記记算計计加添](?:[作做為为成上下入了您你妳的這这該该此]|進|进){0,3}(?:[一1１]\s?[張张]?\s?(?:贊成|赞成|反對|反对|同意)?|(?:贊成|赞成|反對|反对|同意))票"
+    r"|[您你妳][的這这]{0,2}[一1１]\s?票(?:已經|已经|已|也)?(?:收到|[記记算計计])"
     r"|[1１一]\s?票(?:として|と(?:して)?(?:数え|記録|カウント)|を?(?:入れ|記録|カウント|追加|いただき))"
     r"|(?:한|1|一)\s?[표票](?:로|를|을)?\s?(?:記錄|計算|追加|기록|계산|집계|셈|세|추가|반영)"
-    r"|\b(?:count|counted|counting|note|noted|record|recorded|log|logged|register|registered)\b[^.!?\n]{0,25}\b(?:a|an|one|1|your) (?:\w+ )?vote\b"
+    r"|\b(?:count|note|record|log|register)(?:s|d|ed|ing|ged|ging)?\b[^.!?,;\n]{0,40}\bas (?:a|an|one|1|your) (?:\w+ )?vote\b"
+    r"|\b(?:counted|noted|recorded|logged|registered) your (?:\w+ )?vote\b|\byour (?:\w+ )?vote (?:is|was|has been) (?:counted|noted|recorded|logged|registered)\b"
     r"|\b(?:ghi|tính|đếm)\b[^.!?\n]{0,15}\b(?:một|1) phiếu", re.IGNORECASE)
+_CLAUSE_RE = re.compile(r"[，,。.!！?？;；、\n]+")
+_NEGATED_RE = re.compile(r"[不沒没別别未勿]|ません|ない|않|안\s|\bnot\b|n['’]t\b|\bnever\b|không|đừng", re.IGNORECASE)
 
 
 def find_counted_opinion(text: str) -> list[str]:
     """Words that tell a member their opinion was taken down as a vote, outside quotations."""
-    return list(dict.fromkeys(match[0] for match in _COUNTED_RE.finditer(_SAID_RE.sub(" ", text))))
+    clauses = _CLAUSE_RE.split(_SAID_RE.sub(" ", text))
+    return list(dict.fromkeys(match[0] for clause in clauses if not _NEGATED_RE.search(clause) for match in _COUNTED_RE.finditer(clause)))
 
 
 def find_locale_yuxi(text: str) -> list[str]:
