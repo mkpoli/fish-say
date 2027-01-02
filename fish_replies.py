@@ -110,7 +110,7 @@ class HerdrError(Exception):
 # --- text from strangers -------------------------------------------------------------------------
 
 
-def clean_text(text: str, limit: int = MAX_TEXT) -> str:
+def clean_text(text: str, limit: int = MAX_TEXT, most: int = MAX_LINES) -> str:
     """Chat text without terminal escapes, invisible or direction-changing characters, or bridged
     account IDs. Rare, private-use and variation-selector characters are the subject here and stay."""
     text = _ESCAPE_RE.sub("", str(text).replace("\r\n", "\n").replace("\r", "\n"))
@@ -128,8 +128,8 @@ def clean_text(text: str, limit: int = MAX_TEXT) -> str:
     text = _BRIDGED_ID_RE.sub("[member]", "".join(kept))
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     lines = text.split("\n")
-    cut = len(lines) > MAX_LINES
-    text = "\n".join(lines[:MAX_LINES])
+    cut = len(lines) > most
+    text = "\n".join(lines[:most])
     if len(text) > limit or cut:
         text = text[:limit].rstrip() + " …[cut]"
     return text
@@ -634,8 +634,9 @@ class Listener:
     def __init__(self, client: Any, store: Store, settings: Settings, herdr: Herdr, *, dry_run: bool = False,
                  say: Callable[[str], None] = lambda line: print(line, flush=True), votes: Any = None, findings: Any = None,
                  issues: Any = None, allowed: Any = None, pages: Any = None, looks: Any = None, changes: Any = None,
-                 progress: Any = None, jobs: Any = None) -> None:
+                 progress: Any = None, jobs: Any = None, review: Any = None) -> None:
         self.client = client
+        self.review = review
         self.changes = changes
         self.progress = progress
         self.allowed = allowed
@@ -1175,6 +1176,8 @@ class Listener:
                 return
             if self.findings:
                 self.findings.tick()
+            if self.review:
+                self.review.tick()
             if time.monotonic() - pruned > 86_400 or not pruned:
                 self.store.prune()
                 pruned = time.monotonic()
@@ -1358,6 +1361,13 @@ def _progress(store: Store, cfg: Any, client: Any) -> Any:
                                   excluded=cfg.exclude_text_pattern, owners=cfg.job_owners, tz=cfg.tz, quiet_from="23:50", quiet_until="08:00")
 
 
+def _review(store: Store, cfg: Any) -> Any:
+    """What looks whether the regular reading of the chat still runs, or None when it is off."""
+    import fish_review
+
+    return None if cfg.review is None else fish_review.Watch(store, cfg.review, Herdr())
+
+
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:
     if not cfg.bot_user_id:
         sys.exit("listen needs [matrix].bot_user_id")
@@ -1385,6 +1395,6 @@ def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any
                      issues=issues, changes=_changes(issues), pages=_pages(store, cfg, client, directory, once=args.once),
                      looks=_looks(store, cfg, client, directory, once=args.once),
                      findings=_findings(store, cfg, rooms), progress=_progress(store, cfg, client),
-                     jobs=_jobs(store, cfg, client, votes)).run(once=args.once)
+                     jobs=_jobs(store, cfg, client, votes), review=_review(store, cfg)).run(once=args.once)
         except ListenError as error:
             sys.exit(f"listen stopped: {error}")

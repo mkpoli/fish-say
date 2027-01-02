@@ -53,6 +53,7 @@ import fish_models
 import fish_pages
 import fish_progress
 import fish_replies
+import fish_review
 import fish_votes
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "fish-say" / "config.toml"
@@ -152,6 +153,7 @@ class Config:
     jobs: bool = False
     job_owners: Mapping[str, str] = dataclasses.field(default_factory=dict)  # repository: tab
     member_jobs: fish_jobs.Settings | None = None
+    review: fish_review.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -243,6 +245,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         jobs=raw.get("jobs", {}).get("enabled") is True,
         job_owners={str(repo): str(tab) for repo, tab in ((raw.get("findings") or {}).get("owners") or {}).items()},
         member_jobs=fish_jobs.Settings.load(raw.get("member_jobs")),
+        review=fish_review.Settings.load(raw.get("review")),
     )
 
 
@@ -1299,6 +1302,10 @@ def cmd_findings(args: argparse.Namespace, cfg: Config) -> None:
     fish_findings.cmd_findings(args, cfg, _messages_since(cfg), lambda spec: parse_since(spec, cfg.tz))
 
 
+def cmd_review(args: argparse.Namespace, cfg: Config) -> None:
+    fish_review.cmd_review(args, cfg, lambda: MatrixClient(cfg), lambda spec: parse_since(spec, cfg.tz))
+
+
 def cmd_ask_merge(args: argparse.Namespace, cfg: Config) -> None:
     client = MatrixClient(cfg)
     person = None
@@ -1713,6 +1720,32 @@ def main(argv: list[str] | None = None) -> None:
     step.add_argument("--ignore", metavar="WHY", help="Not a failure")
     step.add_argument("--limit", metavar="WHY", help="A limit that protects people; it stays")
     p_findings.set_defaults(func=cmd_findings)
+
+    p_review = sub.add_parser("review", help="Everything said in the rooms, put up in batches to be read and looked over")
+    p_review.set_defaults(func=cmd_review)
+    does = p_review.add_subparsers(dest="action")
+    does.add_parser("status", help="How far each room is read, and the open batches")
+    r_show = does.add_parser("show", help="Print a part of a batch")
+    r_show.add_argument("batch", type=int)
+    r_show.add_argument("--part", type=int, default=1)
+    r_done = does.add_parser("done", help="Close a batch that was read")
+    r_done.add_argument("batch", type=int)
+    r_done.add_argument("--note", default="", help="What was found in each room, by its number (R1, R2), and where it went")
+    r_done.add_argument("--nothing", nargs="+", default=[], metavar="ROOM", help="Rooms with nothing to take up")
+    r_message = does.add_parser("message", help="One message whole, with its link")
+    r_message.add_argument("message", help="Its number, or event ID")
+    r_found = does.add_parser("found", help="Put something on the list of failures, which tells its owner")
+    r_found.add_argument("message", help="The number of the message it shows in, or event ID")
+    r_found.add_argument("--title", help="The matter in one line, without a member's name")
+    r_found.add_argument("--repo", help="The repository it belongs to, as in [findings.owners]")
+    r_found.add_argument("--issue", metavar="URL", help="An issue or pull request covers it")
+    r_found.add_argument("--same", type=int, metavar="FAILURE", help="Another sighting of this entry")
+    r_start = does.add_parser("start", help="Set once where the reading begins")
+    r_start.add_argument("--since", required=True, metavar="TIME")
+    r_tick = does.add_parser("tick", help="Run by the timer: collect, put up batches, tell a tab")
+    r_tick.add_argument("--dry-run", action="store_true", help="Save nothing and tell nobody")
+    r_tick.add_argument("--since", metavar="TIME", help="With --dry-run: as if the reading began here")
+    r_tick.add_argument("--now", action="store_true", help="Make a batch of what there is, without waiting for the hours to pass")
 
     p_ask = sub.add_parser("ask-merge", help="Ask a room whether a finished pull request should be merged")
     p_ask.add_argument("room", help="Room ID, #alias/alias, or name substring")

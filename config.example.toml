@@ -82,6 +82,20 @@ site_hosts = ["example.org"]
 [findings.owners]
 # my-bot = "My bot"
 
+[review]
+# `fish-say review`: everything said in the rooms is put up in batches and read by an agent. Needs the timer.
+enabled = false
+# Tabs to tell, in this order (pane, session ID, agent name or tab label), then every tab whose name or label matches.
+# tabs = ["Coordinator"]
+# others = "^Coordinator"
+# Tabs that are never told.
+# never = ["My own tab"]
+# The page with what to look for, printed at the head of each batch.
+# guide = "~/notes/chat-review.md"
+# A batch is made once its oldest message is this many hours old, and one of the whole last day each morning.
+hours = 3
+day_at = "09:30"
+
 # Posts the IDS bot will answer with a drawing, and posts about the drawing engine: held while a site draws with
 # an older engine, and until the sender has looked at the cards. Without this table nothing is checked.
 # [cards]

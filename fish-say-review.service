@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect what was said in the chat and put it up to be read
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/fish-say review tick
+Environment=PATH=%h/.nix-profile/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+TimeoutStartSec=15min
+MemoryMax=256M
+NoNewPrivileges=true
