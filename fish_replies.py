@@ -70,6 +70,7 @@ ALIVE_SECONDS = 180
 RECEIPT_MAX_AGE_MS = 6_000
 RECEIPT_TIMEOUT = 3.0
 GONE_SECONDS = 120
+UNFINISHED_SECONDS = 1200  # Servers know a transaction ID again for this long: Synapse for at least half an hour, Continuwuity for good.
 DUPLICATE_MS = 600_000
 TOPIC_DAYS = 3
 KEEP_DAYS = 30
@@ -275,6 +276,7 @@ class Store:
                 notice TEXT NOT NULL DEFAULT '', coordinator INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS notices(receiver TEXT NOT NULL, ts INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS unfinished(message TEXT PRIMARY KEY, txn TEXT NOT NULL, ts INTEGER NOT NULL);
         """)
 
     def snapshot(self) -> Store:
@@ -294,6 +296,18 @@ class Store:
     def taking_replies(self) -> bool:
         """Whether a listener that sends receipts is running now."""
         return self.setting("receipts") == "1" and now_ms() - int(self.setting("alive") or 0) < ALIVE_SECONDS * 1000
+
+    def begin_send(self, messages: list[str]) -> list[str]:
+        """A transaction ID for each message: the one it had if the same send was broken off lately, so that the server posts it once."""
+        now = now_ms()
+        with self.db:
+            self.db.execute("DELETE FROM unfinished WHERE ts<?", (now - UNFINISHED_SECONDS * 1000,))
+            self.db.executemany("INSERT OR IGNORE INTO unfinished VALUES(?,?,?)", [(message, uuid.uuid4().hex, now) for message in messages])
+            return [self.db.execute("SELECT txn FROM unfinished WHERE message=?", (message,)).fetchone()[0] for message in messages]
+
+    def end_send(self, messages: list[str]) -> None:
+        with self.db:
+            self.db.executemany("DELETE FROM unfinished WHERE message=?", [(message,) for message in messages])
 
     def add_post(self, event_id: str, room_id: str, room: str, origin: Origin, topic: str, body: str,
                  relay: bool) -> None:
