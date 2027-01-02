@@ -1112,6 +1112,10 @@ def _said(content: dict, sender: str, bot_id: str) -> str:
     return plain if isinstance(plain, str) else str(content.get("body") or "")
 
 
+# 100 messages a page. A busy room passes 2,500 messages in two days.
+MAX_SINCE_PAGES = 500
+
+
 def _fetch_room_messages(
     client: MatrixClient,
     rid: str,
@@ -1131,8 +1135,9 @@ def _fetch_room_messages(
     msg_filter = urllib.parse.quote(json.dumps({"types": ["m.room.message"]}, separators=(",", ":")), safe="")
     collected: list[dict] = []
     from_token: str | None = None
-    max_pages = 500 if whole else max(10, (limit + 99) // 100 + 4) if since_ms is None else 25
+    max_pages = MAX_SINCE_PAGES if whole or since_ms is not None else max(10, (limit + 99) // 100 + 4)
     scanned = 0
+    complete = since_ms is None
 
     for _ in range(max_pages):
         page_limit = 100 if since_ms is not None else min(100, max(1, limit - scanned))
@@ -1143,7 +1148,7 @@ def _fetch_room_messages(
         if not data:
             break
         chunk = data.get("chunk", [])
-        if not chunk and not whole:
+        if not chunk and since_ms is None:
             break
         hit_cutoff = False
         for ev in chunk:
@@ -1179,15 +1184,20 @@ def _fetch_room_messages(
                 }
             )
         if hit_cutoff or (since_ms is None and scanned >= limit):
+            complete = True
             break
         next_token = data.get("end")
         if not next_token or next_token == from_token:
+            complete = True
             break
         from_token = next_token
     else:
         if whole:
             sys.exit(f"{room_label} has more messages than one read takes")
 
+    if not complete:
+        print(f"{room_label}: reading stopped after {scanned} messages; older ones may be missing",
+              file=sys.stderr)
     return collected
 
 
