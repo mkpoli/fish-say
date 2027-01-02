@@ -828,7 +828,7 @@ class Reader:
         at = echoes = 0
         for row in self.archive.db.execute("SELECT e.*, c.room AS at FROM contents c JOIN events e ON e.id=c.event WHERE c.batch=? AND c.part=? ORDER BY c.room, e.id",
                                            (number, part)).fetchall():
-            if row["rel"] in ("edit", "reaction", "removal") and self.merged(number, row):
+            if self.merged(number, row):
                 continue
             if self.archive.echo(row):
                 echoes += 1
@@ -855,6 +855,8 @@ class Reader:
 
     def merged(self, number: int, row: sqlite3.Row) -> bool:
         """Whether this is already shown with the message it belongs to, in the same batch."""
+        if row["rel"] not in ("edit", "reaction", "removal"):
+            return False
         target = self.archive.db.execute("SELECT e.* FROM contents c JOIN events e ON e.id=c.event WHERE c.batch=? AND e.event_id=? AND e.room_id=?",
                                          (number, row["target"], row["room_id"])).fetchone()
         return target is not None and (row["rel"] != "edit" or row["sender"] == target["sender"])

@@ -474,7 +474,9 @@ class ReadTests(Case):
     def test_parts_hold_every_message_once_and_are_small(self):
         self.server.rooms[DEV] = []
         for n in range(300):
-            self.server.say(f"<{n}>" + "字" * 200, room=(ZH, DEV)[n % 3 == 0])
+            room = (ZH, DEV)[n % 3 == 0]
+            above = {"m.relates_to": {"m.in_reply_to": {"event_id": self.server.rooms[room][-1]["event_id"]}}} if n > 5 else {}
+            self.server.say(f"<{n}>" + "字" * 200, room=room, **above)
         self.tick(at_once=True)
         self.assertGreater(self.archive.batch(1)["parts"], 2)
         out = []
@@ -485,7 +487,7 @@ class ReadTests(Case):
             reader.show(self.archive.batch(1), part, "")
             self.assertLess(len("\n".join(out)), 30_000)
             whole += "\n".join(out)
-        self.assertEqual([whole.count(f"<{n}>") for n in range(300)], [1] * 300)
+        self.assertEqual([whole.count(f": <{n}>字") - whole.count(f"│ > Anna: <{n}>字") for n in range(300)], [1] * 300)
 
     def test_edits_and_reactions_count_in_the_size_of_a_part(self):
         events = [self.server.say("short") for _ in range(60)]
@@ -650,7 +652,7 @@ class WatchTests(Case):
         self.assertEqual(len(self.look(5)), 1)
 
     def test_a_listener_that_never_ran_is_told_too(self):
-        store, self.store = self.store, fr.Store(":memory:")
+        self.store = fr.Store(":memory:")
         herdr = FakeHerdr(agent(pane="w1:p1", session="s1"))
         self.tick(herdr, listener=False)
         self.tick(herdr, listener=False)
