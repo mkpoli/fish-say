@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import contextlib
 import io
+import sys
 import unittest
+from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import state_folder  # noqa: F401
 import fish_say
 
 
@@ -13,6 +17,7 @@ class FakeClient:
 
     def __init__(self, count: int) -> None:
         self.count = count
+        self.cfg = fish_say.Config()
 
     def room_members(self, rid: str) -> dict[str, str]:
         return {}

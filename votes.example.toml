@@ -1,0 +1,37 @@
+# Rules for `fish-say ask-merge`. Copy to ~/.config/fish-say/votes.toml, or name another file with FISH_SAY_VOTES.
+# Without this file, or with enabled = false, voting is off. Restart the listener after a change.
+enabled = true
+
+# Accounts whose yes or no decides at once. Never matched by display name.
+owners = ["@owner:example.org"]
+# Only accounts of this server, bridged ones included, may vote.
+server = "example.org"
+
+# Repositories in which a vote may lead to a merge.
+repos = ["owner/site"]
+# Accounts on GitHub whose public repositories, forks excepted, count as well, and who must have written a pull request.
+# With an account named here, a member may also allow an open pull request unasked, and the listener merges it.
+accounts = []
+# Pull requests that wait, whatever the members say.
+held = []
+# Paths a vote cannot approve, besides the ones the program always blocks.
+blocked_paths = []
+
+# Accounts that belong to one person and count as one vote.
+people = []
+# More names members call the bot by, besides bot_names in config.toml.
+names = []
+
+# Yes votes needed, from members first seen in the rooms active_days ago. Any open objection holds the merge.
+yes_needed = 1
+active_days = 3
+objection_minutes = 30
+open_per_room = 3
+quiet_from = 0
+quiet_until = 8
+utc_offset_hours = 9
+remind_hours = 24
+
+# Repositories whose own tab merges in its order, by pane, session or tab label.
+[by_hand]
+# "owner/tool" = "w1:p2"

@@ -17,9 +17,16 @@ bot_user_id = "@bot:example.org"
 max_length = 1800
 # Optional community-specific checks (all false by default):
 reject_cantonese = false
+# Ask for the words of the mainland in Chinese text, such as 項目 and 支持 in place of 專案 and 支援.
+reject_taiwan_wording = false
 require_multilingual_announcements = false
 single_lang_aliases = ["zh", "ja", "ko", "vi", "en"]
 enforce_chinese_reply_courtesy = false
+# Hold back posts that hand work to members, say something cannot be done or ask a question, until
+# --checked says what was tried; and questions about pictured crops without book, 卷, page, line, link.
+check_member_asks = false
+# Added to the message about crops without a place, for example how to make a sheet that names them.
+# crop_place_hint = "scripts/review_sheet.py draws such a sheet and writes the list as text."
 # Optional regex / working-directory prefix blocklist:
 # exclude_text_pattern = "\\bSECRET_PROJECT\\b"
 # exclude_dir_prefixes = ["private-repo"]
@@ -39,3 +46,94 @@ enabled = true
 # gemini = "✨"
 # gpt = "🌀"
 # claude = "✴️"
+
+[replies]
+# `fish-say listen`: who else on the server is a bot or bridge and is never reported.
+ignored_senders = ["@otherbot:example.org"]
+# Names that call the chat bot sharing this account. A reply that uses one is left to that bot.
+bot_names = ["My Bot"]
+# Tab that hears of answers when the posting tab is gone (label, agent name, pane or session ID).
+# coordinator = "Coordinator"
+# React to direct replies as a receipt. Turn on only when the chat bot sharing the account waits for it.
+receipts = false
+# Notices per tab per hour, and the hours a tab may stay busy before the coordinator is told.
+per_hour = 6
+busy_hours = 6
+
+[findings]
+# `fish-say listen`: collect failures of the chat bot and of agents, one entry per cause, and tell the tab that owns the part.
+enabled = false
+# Prints the chat bot's log with ISO times. {since} becomes a time in seconds.
+# log_command = ["ssh", "bot@example.org", "journalctl -u my-bot --since @{since} --no-pager -o short-iso"]
+# Minutes between looks, and notices per hour over all tabs.
+minutes = 15
+per_hour = 2
+# The repository of the chat bot, and the hosts whose failures are ours.
+bot_repo = "my-bot"
+site_hosts = ["example.org"]
+# Accounts of the owner. Their reply to a request answers it.
+# answered_by = ["@owner:example.org"]
+# Words in a message that place it in another repository.
+[findings.areas]
+# "roadmap|cropping" = "my-site"
+# The tab of each repository's owner; `compendium`, `library`, `models` and `requests` (messages
+# nobody answered) may stand here too.
+# Without one the coordinator is told.
+[findings.owners]
+# my-bot = "My bot"
+
+# Posts the IDS bot will answer with a drawing, and posts about the drawing engine: held while a site draws with
+# an older engine, and until the sender has looked at the cards. Without this table nothing is checked.
+# [cards]
+# engine = "owner/engine"
+# bot = "~/projects/ids-bot/ids_bot.py"
+# about = 'my-engine'
+# The workflow that builds the engine's package on the branch `package`, whose package.json names its commit in gitHead.
+# workflow = "package.yml"
+# Each address answers {"han_compose": "<full commit>"}.
+# [cards.sites]
+# "ids.example.org" = "https://ids.example.org/api/version"
+
+[issues]
+# Repositories in which the listener opens issues the chat bot asks for. Without this table none are opened.
+repos = ["owner/site", "owner/other-site"]
+
+[pages]
+# The program that draws a text for the chat bot and the folder it lives in with its packages. Without this table nothing is drawn.
+command = "/opt/han-compose/js/bin/han-compose-text.js"
+code = "/opt/han-compose"
+
+[pages.exports]
+# The export of each style that is offered: sans, serif, woodblock, fangsong, regular, pen-writing.
+regular = "/opt/han-compose-exports/regular"
+serif = "/opt/han-compose-exports/serif"
+
+[looks]
+# A headless Chromium that opens the sites listed in fish_look.py for the chat bot. Without this table no page is opened.
+browser = "/opt/chrome-headless-shell/chrome-headless-shell"
+
+[jobs]
+# One line for each job, for the chat bot (fish-say job). Uses the repositories of [issues] and the tabs of [findings.owners].
+enabled = false
+
+# Work that chat members ask for. It runs in confined sessions. Off without `enabled = true`.
+[member_jobs]
+enabled = false
+# The herdr workspace in which the tabs open.
+workspace = "w1"
+# at_once = 3
+# per_day = 8
+# max_age_days = 7
+# No answer is posted during these hours, unless the member is writing in the thread.
+# quiet_from = "23:50"
+# quiet_until = "08:00"
+# false for a trial: nothing is sent to a room.
+# posting = true
+# Hosts whose terms forbid programs, with everything below them.
+# closed_hosts = ["books.example.org"]
+# The only sites the session may search and fetch by its own choice, since an address it chooses could carry words out to
+# whoever runs the site. What a member links is fetched by the program.
+# open_hosts = ["wikipedia.org", "wikimedia.org", "archive.org"]
+# Only projects whose files strangers may read.
+# [member_jobs.projects]
+# site = { path = "~/projects/site", about = "The website and its data", tab = "Site" }

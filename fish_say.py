@@ -4,7 +4,11 @@
 Subcommands:
   fish-say rooms
   fish-say find [room] [--all] [--sender TEXT] [--match TEXT] [--limit N] [--since SPEC] [-v] [--json]
-  fish-say send <room> [--reply-to EVENT_ID] [--mention USER] [--image PATH] [--model NAME] [--dry-run] [--force] [MESSAGE...]
+  fish-say send <room> [--reply-to EVENT_ID] [--mention USER] [--image PATH] [--file PATH] [--model NAME] [--dry-run] [--force]
+                [--topic TEXT] [--notify-tab TAB] [--no-notify] [MESSAGE...]
+  fish-say inbox [ITEM...] [--unread] [--all] [--peek] [--json]
+  fish-say listen [--once] [--dry-run]
+  fish-say findings [FAILURE] [--all] [--scan SPEC] [--issue URL | --live | --done | --ignore WHY | --limit WHY] [--json]
 
 <room> accepts a room ID (!...), local alias (#room, room, or #room:example.org),
 a unique case-insensitive substring of a joined room's name, or `all` (same as `--all`) for `find`.
@@ -18,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import dataclasses
 import datetime
 import html
@@ -26,6 +31,7 @@ import json
 import mimetypes
 import os
 import re
+import sqlite3
 import ssl
 import struct
 import sys
@@ -34,12 +40,29 @@ import tomllib
 import urllib.parse
 import uuid
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+
+import fish_cards
+import fish_files
+import fish_findings
+import fish_issues
+import fish_jobs
+import fish_looks
+import fish_models
+import fish_pages
+import fish_progress
+import fish_replies
+import fish_votes
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "fish-say" / "config.toml"
 DEFAULT_USER_AGENT = "fish-say/0.1"
 DEFAULT_MAX_LENGTH = 1800
+ANSWER_PAGES = 5
+# Set by the chat bot on a line that only holds the place of somebody else's answer.
+PLACEHOLDER_KEY = "io.github.mkpoli.fish_bot.placeholder"
+# The chat bot varies the written forms of its lines for fun, and carries the plain line under this key.
+PLAIN_KEY = "io.github.mkpoli.fish_bot.plain"
 
 _URL_RE = re.compile(r"https?://\S+")
 _QUOTED_CHAR_RE = re.compile(r"[「『\"'`].?[」』\"'`]")
@@ -58,23 +81,7 @@ _LATIN_WORD_RE = re.compile(r"[A-Za-z]{4,}")
 _ZH_HONORIFIC_SUFFIX_RE = re.compile(r"^\s*(?:老師|老师|先生|女士|小姐|同學|同学|師兄|师兄|師姐|师姐|大大|大|兄|君)")
 _ZH_INFORMAL_YOU_RE = re.compile(r"(?<!迷)[你妳]")
 
-MODEL_EMOJIS: dict[str, str] = {
-    "deepseek": "🐋",
-    "gemini": "✨",
-    "gpt": "🌀",
-    "claude": "✴️",
-    "grok": "⚡",
-    "glm": "🔮",
-    "qwen": "🟣",
-    "kimi": "🌙",
-    "mimo": "🐱",
-    "muse": "🎨",
-    "hunyuan": "💠",
-    "ling": "🫧",
-    "seed": "🌱",
-    "dots": "🔴",
-    "abliteration": "🧪",
-}
+MODEL_EMOJIS: dict[str, str] = {key: model.sign for key, model in fish_models.MODELS.items()}
 
 _MODEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("deepseek", re.compile(r"deepseek|reasonix|\bds\b", re.IGNORECASE)),
@@ -123,9 +130,12 @@ class Config:
     tz: datetime.tzinfo = datetime.timezone.utc
     # Optional guardrails (all off by default for generic open-source use)
     reject_cantonese: bool = False
+    reject_taiwan_wording: bool = False
     require_multilingual_announcements: bool = False
     single_lang_aliases: frozenset[str] = frozenset({"zh", "ja", "ko", "vi", "en"})
     enforce_chinese_reply_courtesy: bool = False
+    check_member_asks: bool = False
+    crop_place_hint: str = ""
     exclude_text_pattern: re.Pattern[str] | None = None
     exclude_dir_prefixes: tuple[str, ...] = ()
     exclude_reason: str = "excluded by local configuration"
@@ -133,6 +143,15 @@ class Config:
     # Model emoji tagging
     model_emoji_enabled: bool = True
     model_emojis: dict[str, str] = dataclasses.field(default_factory=lambda: dict(MODEL_EMOJIS))
+    replies: fish_replies.Settings = dataclasses.field(default_factory=fish_replies.Settings)
+    findings: fish_findings.Settings | None = None
+    cards: fish_cards.Settings | None = None
+    issues: fish_issues.Settings | None = None
+    pages: fish_pages.Settings | None = None
+    looks: fish_looks.Settings | None = None
+    jobs: bool = False
+    job_owners: Mapping[str, str] = dataclasses.field(default_factory=dict)  # repository: tab
+    member_jobs: fish_jobs.Settings | None = None
 
 
 def _resolve_tz(offset_hours: float | None) -> datetime.tzinfo:
@@ -203,15 +222,27 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         max_length=max_length,
         tz=tz,
         reject_cantonese=bool(guard_cfg.get("reject_cantonese", False)),
+        reject_taiwan_wording=bool(guard_cfg.get("reject_taiwan_wording", False)),
         require_multilingual_announcements=bool(guard_cfg.get("require_multilingual_announcements", False)),
         single_lang_aliases=single_lang,
         enforce_chinese_reply_courtesy=bool(guard_cfg.get("enforce_chinese_reply_courtesy", False)),
+        check_member_asks=bool(guard_cfg.get("check_member_asks", False)),
+        crop_place_hint=str(guard_cfg.get("crop_place_hint") or "").strip(),
         exclude_text_pattern=excl_pat,
         exclude_dir_prefixes=excl_dirs,
         exclude_reason=excl_reason,
         forbidden_terms=forbidden_terms,
         model_emoji_enabled=bool(emoji_cfg.get("enabled", True)),
         model_emojis=merged_emojis,
+        replies=fish_replies.Settings.load(raw["replies"] if isinstance(raw.get("replies"), dict) else {}),
+        findings=fish_findings.Settings.load(raw["findings"], merged_emojis.values()) if isinstance(raw.get("findings"), dict) else None,
+        cards=fish_cards.Settings.load(raw.get("cards")),
+        issues=fish_issues.Settings.load(raw.get("issues")),
+        pages=fish_pages.Settings.load(raw.get("pages")),
+        looks=fish_looks.Settings.load(raw.get("looks")),
+        jobs=raw.get("jobs", {}).get("enabled") is True,
+        job_owners={str(repo): str(tab) for repo, tab in ((raw.get("findings") or {}).get("owners") or {}).items()},
+        member_jobs=fish_jobs.Settings.load(raw.get("member_jobs")),
     )
 
 
@@ -446,6 +477,34 @@ def find_forbidden_terms(
     return hits
 
 
+# Words for whoever runs a site. The user is never called by one of them, only 殿下.
+_RUNNER_RE = re.compile(
+    r"站主(?![页頁题題體体流机機办辦动動编編力营營张張]|要(?!求|確|确|先|決|决|點|点|看|同意|說|说|親|亲))"
+    r"|(?<![車车驛驿])站[长長](?![达達][\d一二三四五六七八九十百千數数兩两]|期(?![望待]))|(?<!出)版主|群主|[運运][營営营]者|管理者|管理[员員]"
+    r"|[网網]站的?(?:主人|管理者|所有者|擁有者|拥有者)|管理(?:這個|这个)?[网網]站的人|管理人(?![员員才手數数群口物格力均次工類类文])"
+    r"|サイトの?(?:ぬし|オーナー|管理者|運営者|主(?!要|な|力|題|体|たる|に(?![伝聞確言お相渡報頼任])))|サイトを運営(?:している|する)(?:人|方)|オーナー|ウェブマスター"
+    r"|운영자|운영진|관리자|웹\s?마스터|주인장|(?:사이트|홈페이지)(?:의)?\s*(?:주인|소유자)|사이트를 운영하는 (?:사람|분)"
+    r"|(?<!\w)(?:chủ (?:trang|site|web|sở hữu)|quản trị viên|(?:người )?(?:điều hành|quản lý|quản trị) (?:trang|site|web))"
+    r"|(?<![\w-])(?:(?:web|site)[ -]?master|(?:web)?site[ -]admin(?:istrator)?|(?:web)?(?:site|page|repo|repository|project)(?:['’]s)?[ -]owner"
+    r"|owners? of (?:the|this|these|your) (?:web)?(?:site|page|repo|repositorie|repository|project)s?|the (?:site['’]s )?owner(?! of\b)"
+    r"|(?:person|people) who runs? (?:the|this|these) (?:web)?sites?)s?(?!\w)",
+    re.IGNORECASE,
+)
+# A link ends before the text around it, which often follows without a space.
+_LINK_RE = re.compile(r"https?://[^\s\"'“”‘’「」『』<>\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+")
+# What somebody else said: in quotation marks, or a quoted line.
+_SAID_RE = re.compile(r"「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|\"[^\"\n]*\"|(?<!\w)'[^\n]*?'(?!\w)|^[ \t]*>.*$", re.MULTILINE)
+RUNNER_HINT = "殿下 (Japanese 殿下, Korean 전하(殿下), English 殿下, Vietnamese 殿下 (Điện hạ))"
+
+
+def find_runner_words(text: str) -> list[str]:
+    """Words such as 站主 outside links and quotations, each once."""
+    cleaned, before = _LINK_RE.sub(" ", text), ""
+    while cleaned != before:  # a quotation may hold another
+        cleaned, before = _SAID_RE.sub(" ", cleaned), cleaned
+    return list(dict.fromkeys(match[0] for match in _RUNNER_RE.finditer(cleaned)))
+
+
 def find_excluded_project(text: str, cfg: Config, cwd: Path | None = None) -> str | None:
     """Reject messages matching locally configured project exclusions."""
     if cfg.exclude_text_pattern:
@@ -495,6 +554,70 @@ def find_cantonese(text: str) -> list[str]:
     return list(dict.fromkeys(_CANTONESE_RE.findall(cleaned)))
 
 
+# Words of Taiwan with the word of the mainland. The lookarounds keep out other words that share the characters, such as
+# 聯網|路徑, 干預|設計, 仲介|面臨 and 攝影|片段, a police 專案組, and departments named 資訊科學 and the like.
+_TAIWAN_WORDS = tuple(
+    (re.compile(pattern), instead)
+    for pattern, instead in (
+        (r"[專专]案(?![組组](?![件成織织合]))", "項目 / 計劃"),
+        (r"支援(?!引(?![用擎導导]))", "支持"),
+        (r"[軟软][體体](?![動动])", "軟件"),
+        (r"[網网]路(?![徑径]|由(?:器|表|[協协設设])|[線线][圖图])", "網絡"),
+        (r"[資资][訊讯](?!科[學学]|工程|管理(?:系|[學学]院|局)|[學学][院系]|所|系|中心|[處处局])", "信息"),
+        (r"(?<!干)[預预][設设]", "默認"),
+        (r"(?<![攝摄電电合投書书])影片(?!段)", "視頻"),
+        (r"[連连][結结](?![構构果束尾])", "鏈接"),
+        (r"(?<![仲媒簡简])介面(?![臨临向對对])", "界面"),
+        (r"伺服器", "服務器"),
+        (r"[螢萤]幕", "屏幕"),
+    )
+)
+# Everyday words in Japanese and mixed-script Korean too, where a heading can be all Han.
+_SHARED_WORD_RE = re.compile(r"支援|連結")
+# A link whose path or query goes on in Han, as /wiki/專案 does.
+_HAN_LINK_RE = re.compile(_LINK_RE.pattern + r"(?:(?<=[/=_:-])[\u3400-\u9fff]+[^\s\"'“”‘’「」『』<>\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]*)*")
+_TITLE_RE = re.compile(r"《[^《》]*》|〈[^〈〉]*〉|(?<![A-Za-z])'[^'\n]*'(?![A-Za-z])|\"(?:[^\"\n]|\n(?!\n))*\"")
+# Characters that neither Japanese nor mixed-script Korean writes today.
+_CHINESE_ONLY_RE = re.compile(r"[這这們们嗎吗您將與并为从已]")
+_FOREIGN_LETTER_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc\uac00-\ud7af]")
+_PROSE_RE = re.compile(r"[，。；！？,;]|[：:](?!\s*[】\]]?\s*$)")
+
+
+def _without_shared_words(text: str) -> str:
+    """Take the shared words out of the lines in Japanese and Korean and out of a heading above such a line."""
+    kept: list[str] = []
+    below_is_foreign = False
+    for line in reversed(text.split("\n")):
+        if not line.strip():
+            continue
+        letters, marked = len(_FOREIGN_LETTER_RE.findall(line)), _CHINESE_ONLY_RE.search(line)
+        # A Chinese sentence may name a word in kana or hangul.
+        foreign = letters and not (marked and letters * 2 <= len(_HAN_RE.findall(line)))
+        below_is_foreign = bool(foreign or (below_is_foreign and not marked and not _PROSE_RE.search(line)))
+        kept.append(_SHARED_WORD_RE.sub(" ", line) if below_is_foreign else line)
+    return "\n".join(reversed(kept))
+
+
+def find_taiwan_wording(text: str) -> list[tuple[str, str]]:
+    """Words of Taiwan in the Chinese of a post, each with the word to use, outside links, quotations and titles."""
+    cleaned = _HAN_LINK_RE.sub(" ", text)
+    for _ in range(8):  # a quotation may hold another
+        before, cleaned = cleaned, _TITLE_RE.sub(" ", _SAID_RE.sub(" ", cleaned))
+        if cleaned == before:
+            break
+    cleaned = _without_shared_words(cleaned)
+    return list(dict.fromkeys((match[0], instead) for pattern, instead in _TAIWAN_WORDS for match in pattern.finditer(cleaned)))
+
+
+def refuse_taiwan_wording(text: str, cfg: Config, way_out: str = "") -> None:
+    hits = find_taiwan_wording(text) if cfg.reject_taiwan_wording else []
+    if hits:
+        sys.exit(
+            f"refusing Taiwan wording ({'; '.join(f'{found} -> {instead}' for found, instead in hits)}): Chinese posts use the "
+            f"words of the mainland, in Traditional too. Put a name or a member's own words in quotation marks or 《》{way_out}"
+        )
+
+
 def find_locale_yuxi(text: str) -> list[str]:
     """Return deduplicated uses of 語系/语系 that do not name a linguistic language family."""
     cleaned = _URL_RE.sub(" ", text)
@@ -504,6 +627,56 @@ def find_locale_yuxi(text: str) -> list[str]:
         if _YUXI_FAMILY_PREFIX_RE.search(m.group("prefix")):
             continue
         hits.append(m.group(0))
+    return list(dict.fromkeys(hits))
+
+
+_GLYPHOTHECA_NAME_RE = re.compile(r"集字[淵渊][藪薮]|Glyphotheca", re.IGNORECASE)
+_GLYPHOTHECA_DIRECT_SITE_RE = re.compile(
+    r"(?:集字[淵渊][藪薮]|Glyphotheca)\s*(?:"
+    r"\]?\s*[（(]\s*(?:https?://)?han\.mkpo\.li(?![.a-zA-Z0-9_-])"
+    r"|(?:的|の|의)?\s*(?:訓讀頁|训读页|訓読ページ|韻書頁|韵书页|二重[語语形]|避[諱讳]字表?|清化[觀观観][風风]|"
+    r"度量衡頁|方言字頁|喃字頁|[釋释釈]文頁|IVD|[異异][體体]字序列|站|網[站页頁]|主[頁页]|專[頁页]|[頁页]面|ページ)"
+    r"|\s+(?:website|site)\b"
+    r")",
+    re.IGNORECASE,
+)
+_GLYPHOTHECA_HAN_INPUT_SIGNAL_RE = re.compile(
+    r"han\.mkpo\.li(?![.a-zA-Z0-9_-])|\bhan[- ]?input\b|漢字苑|汉字苑|字苑[網网]?|漢字檢索|汉字检索|漢字検索|"
+    r"訓讀頁|训读页|訓読ページ|朝鮮韻書|朝鲜韵书|清化[觀观観][風风]|避[諱讳]字表?|二重[語语形]|"
+    r"/(?:hun|kr-rhymes|shiwen|doublets|thanh-hoa|taboo|variation|units|nom)\b",
+    re.IGNORECASE,
+)
+_GLYPHOTHECA_DISAMBIG_RE = re.compile(
+    r"(?:(?:不是|並非|并非|僅為|仅为|只是|只[作是]為)[^。！？!?\n]{0,16}(?:網[站页頁]|站名|工具|han\.mkpo\.li|han[- ]?input|漢字苑|汉字苑|字苑|漢字檢索|汉字检索|大?群|社群|社區|社区|空間|空间))"
+    r"|(?:(?:勿|不要|別|别|切勿)[將把稱称呼]?[^。！？!?\n]{0,20}(?:稱|称|叫|作|當|当|集字[淵渊][藪薮]|Glyphotheca))"
+    r"|(?:\b(?:never|do not|don't|not)\b[^.!?\n]{0,30}(?:call|name|refer|han\.mkpo\.li|han[- ]?input|glyphotheca))"
+    r"|(?:(?:集字[淵渊][藪薮]|Glyphotheca)[^。！？!?\n]{0,24}(?:是|為|为|僅為|仅为|は|는|\bis\b)[^。！？!?\n]{0,24}"
+    r"(?:大?群|社群|社區|社区|空間|空间|コミュニティ|커뮤니티|\b(?:community|space|group)\b))",
+    re.IGNORECASE,
+)
+_GLYPHOTHECA_GROUP_ONLY_RE = re.compile(
+    r"(?:集字[淵渊][藪薮]|Glyphotheca)[^。！？!?\n]{0,16}(?:大?群|社群|社區|社区|空間|空间|コミュニティ|커뮤니티|\b(?:community|space|group)\b)",
+    re.IGNORECASE,
+)
+
+
+def find_glyphotheca_site_misuse(text: str) -> list[str]:
+    """Flag calling han.mkpo.li (or its pages) 集字淵藪/Glyphotheca instead of 漢字苑 / Han Input."""
+    if not text or not _GLYPHOTHECA_NAME_RE.search(text):
+        return []
+    hits: list[str] = []
+    for sentence in re.split(r"[\n。！？!?]+|\.(?=\s|$)", text):
+        if not sentence or not _GLYPHOTHECA_NAME_RE.search(sentence):
+            continue
+        if _GLYPHOTHECA_DISAMBIG_RE.search(sentence):
+            continue
+        direct = [m.group(0) for m in _GLYPHOTHECA_DIRECT_SITE_RE.finditer(sentence)]
+        if direct:
+            hits.extend(direct)
+        elif _GLYPHOTHECA_HAN_INPUT_SIGNAL_RE.search(sentence) and not _GLYPHOTHECA_GROUP_ONLY_RE.search(sentence):
+            m = _GLYPHOTHECA_NAME_RE.search(sentence)
+            if m:
+                hits.append(m.group(0))
     return list(dict.fromkeys(hits))
 
 
@@ -527,6 +700,90 @@ def check_chinese_reply_courtesy(text: str, target_names: list[str]) -> list[str
     if _ZH_INFORMAL_YOU_RE.search(cleaned):
         issues.append("informal 你/妳 (use 您)")
     return issues
+
+
+# A post that hands work to chat members, says it cannot be done, or asks them something.
+_HANDOVER_RE = re.compile(
+    r"(?:請|请|麻煩|麻烦|有勞|有劳|拜託|拜托|哪位)[^。！？!?\n]{0,16}(?:登入|登錄|登录|手動|手动)"
+    r"|ログイン[^。！？!?\n]{0,24}(?:ください|お願い|いただけ)"
+    r"|(?:どなたか|手動で)[^。！？!?\n]{0,30}(?:ください|お願い|いただけ)"
+    r"|(?:로그인|수동|手動)[^.!?\n]{0,25}(?:주세요|부탁|주시)"
+    r"|\b(?:please|(?:could|can|would) (?:you|someone|somebody|anyone|a \w+|any \w+))\b[^.!?\n]{0,80}"
+    r"\b(?:log(?:ging)? ?in|sign(?:ing)? ?in|by hand|manually|clear the flag)\b",
+    re.IGNORECASE,
+)
+# Signing in to use a feature, or once more after an update, is no work handed over.
+_SIGN_IN_AGAIN_RE = re.compile(
+    r"(?:重新|再次|再度)(?:登入|登錄|登录)|(?:登入|登錄|登录)(?:後|后|以後|以后)?(?:即可|就能|就可以|便可)"
+    r"|(?:再度|もう一度)ログイン|다시 ?로그인|\b(?:log|sign) ?in (?:again|to (?:see|view|read|use|try))\b",
+    re.IGNORECASE,
+)
+_CANNOT_RE = re.compile(
+    r"(?:我們|我们|我|本鯨|本鲸|程式|程序|工具(?![欄栏列條条])|目前|暫時|暂时)[^。！？!?\n]{0,12}"
+    r"(?:[改加動动刪删寫写存讀读打看辦办做]不(?:了|到|開|开|進|进|動|动)|無法|无法|沒辦法|没办法)(?![^。！？!?\n]{0,16}的?(?:問題|问题|錯誤|错误))"
+    r"|(?:こちら|私たち|現在)[^。！？!?\n]{0,24}(?:できません|開けません)"
+    r"|(?:저희|現在|현재)[^.!?\n]{0,24}(?:할 수 없|못 ?합니다)"
+    r"|\b(?:we|I|the publisher|the tool) (?:can(?:'|’)?t|cannot|could(?:n(?:'|’)?t| not)|(?:are|am|is|was|were) unable|ha(?:ve|s) no way)\b"
+    r"|\bit (?:cannot|can(?:'|’)?t) be (?:done|fixed|changed|opened)\b",
+    re.IGNORECASE,
+)
+_QUESTION_RE = re.compile(
+    r"[嗎吗呢][？?]|(?<![「『（(\"'\s])(?:？(?![」』）)\"']|ヘルプ|アイコン|マーク)|\?(?=\s|$))|(?:でしょう|です|ます)か[。\s]"
+    r"|(?:對不對|对不对|是不是|好不好|可不可以)[：:。\s]*$"
+    r"|(?:請|请)(?:您|各位|大家|老師|老师)?[^。！？!?\n]{0,6}(?:核對|核对|確認一下|确认一下|看看|認一|认一)",
+)
+_CROP_WORD_RE = re.compile(
+    r"標字|标字|字頭|字头|切圖|切图|裁切|切框|切字|紅框|红框|書影|书影|切り抜き|\bcrops?\b", re.IGNORECASE
+)
+_ITEM_RE = re.compile(
+    r"(?m)^[ \t・•*\-]*(?:(?:[A-Z]|\d{1,4}|[①-⑳])[ \t]*(?:[.．、:：)）]|號|号)|[（(](?:[A-Z]|\d{1,3})[)）]|[①-⑳])"
+    r"|(?m:^[ \t]*[・•*\-][ \t]*\d{1,4}[ \t]*$)"
+)
+_COUNT = r"[\d〇零一二三四五六七八九十百千]+"
+_PLACE_PARTS = (
+    ("book", re.compile(r"[《『“][^》』”\n]+[》』”]|[\u3400-\u9fff]{2,}(?<![這这那哪本每各該该整一])[卷冊册]")),
+    ("卷", re.compile(rf"[卷冊册]\s*(?:{_COUNT}|[上中下首末])|{_COUNT}\s*[卷冊册]|不分卷|\b(?:juan|vol(?:ume)?)\b\.?\s*\w", re.IGNORECASE)),
+    ("page", re.compile(rf"{_COUNT}\s*[頁页葉叶]|[頁页葉叶]\s*\d|\b(?:pages?|pp?\.|folio|f\.)\s*\d", re.IGNORECASE)),
+    # A crop's id finds the character as well as its line does.
+    ("line", re.compile(rf"第\s*{_COUNT}\s*[行列]|\d\s*行|\b(?:line|column)\s*\d|\b(?!img|dsc)[a-z]{{1,4}}\d{{4,}}\b", re.IGNORECASE)),
+    ("link", re.compile(r"https?://")),
+)
+
+
+def find_member_asks(text: str) -> list[tuple[str, str]]:
+    """Return (kind, matched text) for what a post asks of chat members or says cannot be done."""
+    cleaned = _URL_RE.sub(" ", text)
+    asked = _SIGN_IN_AGAIN_RE.sub(" ", cleaned)
+    found = []
+    for kind, pattern in (("handover", _HANDOVER_RE), ("cannot", _CANNOT_RE), ("question", _QUESTION_RE)):
+        source = asked if kind == "handover" else cleaned
+        match = pattern.search(source)
+        if match:
+            start = max(0, match.start() - 12) if kind == "question" else match.start()
+            found.append((kind, " ".join(source[start : match.end()].split())))
+    return found
+
+
+def unlocated_crops(text: str) -> list[str]:
+    """For a question about pictured crops, say which items lack a book, 卷, page, line or link.
+
+    The book and its 卷 may stand once above a list. Page, line and link belong to each item."""
+    if not _CROP_WORD_RE.search(_URL_RE.sub(" ", text)):
+        return []
+    starts = [m.start() for m in _ITEM_RE.finditer(text)]
+    head = text[: starts[0]] if starts else ""
+    ends = [*starts[1:], len(text)]
+    items = [text[a:b] for a, b in zip(starts, ends, strict=True)] if starts else [text]
+    out = []
+    for item in items:
+        missing = [
+            name for name, pattern in _PLACE_PARTS
+            if not pattern.search(item if name == "link" else _URL_RE.sub(" ", item)) and not (name in ("book", "卷") and pattern.search(head))
+        ]
+        if missing:
+            label = item.strip()[:8].split("\n")[0] if starts else "the crop"
+            out.append(f"{label}: {', '.join(missing)}")
+    return out
 
 
 class MatrixClient:
@@ -560,6 +817,7 @@ class MatrixClient:
         conn = getattr(self._tls, "conn", None)
         if conn is not None and conn.sock is not None:
             conn.timeout = timeout
+            conn.sock.settimeout(timeout)
             return conn
         if self.use_tls:
             conn = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self._ssl_ctx)
@@ -688,19 +946,22 @@ class MatrixClient:
             sys.exit(f"missing image: {path}")
         raw = path.read_bytes()
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        q = urllib.parse.urlencode({"filename": path.name})
+        return self.upload(path.name, mime, raw), mime, len(raw), _image_size(raw)
+
+    def upload(self, name: str, mime: str, raw: bytes) -> str:
+        """Upload bytes under a name and return their mxc address."""
+        q = urllib.parse.urlencode({"filename": name})
         status, resp_raw = self.request(
             "POST",
             f"/_matrix/media/v3/upload?{q}",
             data=raw,
             content_type=mime,
-            timeout=30.0,
+            timeout=30.0 + len(raw) / 200_000,
         )
         if status >= 400:
             detail = resp_raw.decode("utf-8", errors="replace")
             sys.exit(f"HTTP {status} POST media upload: {detail}")
-        uri = json.loads(resp_raw.decode("utf-8"))["content_uri"]
-        return uri, mime, len(raw), _image_size(raw)
+        return json.loads(resp_raw.decode("utf-8"))["content_uri"]
 
 
 def linked_mentions(body: str, user_ids: list[str], members: Mapping[str, str]) -> str | None:
@@ -818,8 +1079,41 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def bot_answer(client: MatrixClient, rid: str, event_id: str, own: str) -> tuple[str, str] | None:
+    """The newest reply of the chat bot itself to a message, as its event ID and text. Posts of the tabs carry a mark and
+    do not count, nor does a line that only says a tab will answer. The post goes out when the room cannot be read."""
+    newest = None
+    if not own:
+        return newest
+    rq, eq = urllib.parse.quote(rid, safe=""), urllib.parse.quote(event_id, safe="")
+    only = urllib.parse.quote(json.dumps({"types": ["m.room.message"], "senders": [own]}, separators=(",", ":")), safe="")
+    with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+        seen = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/context/{eq}?limit=0", allow_error=True) or {}
+        token = seen.get("end")
+        for _ in range(ANSWER_PAGES):
+            if not token:
+                break
+            page = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?dir=f&limit=100&filter={only}&from={urllib.parse.quote(token, safe='')}",
+                              allow_error=True) or {}
+            for event in page.get("chunk") or []:
+                content = event.get("content") or {}
+                relates = content.get("m.relates_to")
+                above = relates.get("m.in_reply_to") if isinstance(relates, dict) else None
+                if (event.get("type") == "m.room.message" and event.get("sender") == own and not any(content.get(mark) is True for mark in (fish_replies.RELAY_KEY, PLACEHOLDER_KEY))
+                        and isinstance(above, dict) and above.get("event_id") == event_id and "m.new_content" not in content):
+                    newest = (str(event.get("event_id") or ""), _said(content, own, own)[:300])
+            token = page.get("end")
+    return newest
+
+
+def _said(content: dict, sender: str, bot_id: str) -> str:
+    """What a message says: of the bot's own the plain line, which alone is worth reading by a program."""
+    plain = content.get(PLAIN_KEY) if bot_id and sender == bot_id else None
+    return plain if isinstance(plain, str) else str(content.get("body") or "")
+
+
 # 100 messages a page. A busy room passes 2,500 messages in two days.
-MAX_SINCE_PAGES = 400
+MAX_SINCE_PAGES = 500
 
 
 def _fetch_room_messages(
@@ -831,14 +1125,17 @@ def _fetch_room_messages(
     since_ms: int | None,
     sender_q: str | None,
     match_q: str | None,
+    whole: bool = False,
 ) -> list[dict]:
+    """A room's messages, newest first. With `whole`, a page that fails or a history that goes on past every page is an
+    error, where a search takes what it got."""
     rq = urllib.parse.quote(rid, safe="")
     names = client.room_members(rid)
 
     msg_filter = urllib.parse.quote(json.dumps({"types": ["m.room.message"]}, separators=(",", ":")), safe="")
     collected: list[dict] = []
     from_token: str | None = None
-    max_pages = max(10, (limit + 99) // 100 + 4) if since_ms is None else MAX_SINCE_PAGES
+    max_pages = MAX_SINCE_PAGES if whole or since_ms is not None else max(10, (limit + 99) // 100 + 4)
     scanned = 0
     complete = since_ms is None
 
@@ -847,12 +1144,11 @@ def _fetch_room_messages(
         qs = f"dir=b&limit={page_limit}&filter={msg_filter}"
         if from_token:
             qs += f"&from={urllib.parse.quote(from_token, safe='')}"
-        data = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?{qs}", allow_error=True)
+        data = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/messages?{qs}", allow_error=not whole)
         if not data:
             break
         chunk = data.get("chunk", [])
-        if not chunk:
-            complete = True
+        if not chunk and since_ms is None:
             break
         hit_cutoff = False
         for ev in chunk:
@@ -866,11 +1162,11 @@ def _fetch_room_messages(
             sender = ev.get("sender", "")
             dname = names.get(sender, sender)
             content = ev.get("content") or {}
-            body = str(content.get("body") or "")
+            body, shown = _said(content, sender, client.cfg.bot_user_id), str(content.get("body") or "")
             filename = str(content.get("filename") or "")
             if sender_q and sender_q not in sender.casefold() and sender_q not in dname.casefold():
                 continue
-            if match_q and match_q not in body.casefold() and match_q not in filename.casefold():
+            if match_q and match_q not in body.casefold() and match_q not in shown.casefold() and match_q not in filename.casefold():
                 continue
             relates = content.get("m.relates_to") or {}
             reply_to = (relates.get("m.in_reply_to") or {}).get("event_id") if isinstance(relates, dict) else None
@@ -884,6 +1180,7 @@ def _fetch_room_messages(
                     "display_name": dname,
                     "body": body,
                     "reply_to": reply_to,
+                    **({"shown": shown} if shown != body else {}),
                 }
             )
         if hit_cutoff or (since_ms is None and scanned >= limit):
@@ -894,6 +1191,9 @@ def _fetch_room_messages(
             complete = True
             break
         from_token = next_token
+    else:
+        if whole:
+            sys.exit(f"{room_label} has more messages than one read takes")
 
     if not complete:
         print(f"{room_label}: reading stopped after {scanned} messages; older ones may be missing",
@@ -905,6 +1205,16 @@ def cmd_rooms(args: argparse.Namespace, cfg: Config) -> None:
     client = MatrixClient(cfg)
     for rid, alias, name in client.list_rooms():
         print(f"{rid}\t{alias or '-'}\t{name}")
+
+
+def cmd_models(args: argparse.Namespace, cfg: Config) -> None:
+    rows = [{"key": key, "name": fish_models.MODELS[key].name if key in fish_models.MODELS else key, "sign": sign}
+            for key, sign in cfg.model_emojis.items() if sign]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        for row in rows:
+            print(f"{row['sign']}\t{row['name']}")
 
 
 def cmd_find(args: argparse.Namespace, cfg: Config) -> None:
@@ -964,16 +1274,119 @@ def cmd_find(args: argparse.Namespace, cfg: Config) -> None:
             print(f"{r['event_id']}\t{ts}\t{r['display_name']}\t{body}{reply_tag}")
 
 
-def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
+def cmd_inbox(args: argparse.Namespace, cfg: Config) -> None:
+    fish_replies.cmd_inbox(args, cfg)
+
+
+def cmd_listen(args: argparse.Namespace, cfg: Config) -> None:
+    fish_replies.cmd_listen(args, cfg, MatrixClient(cfg), _messages_since(cfg))
+
+
+def _messages_since(cfg: Config) -> Callable[[int], list[dict]]:
+    """Every joined room's messages since a time. It has a connection of its own beside the listener's sync."""
     client = MatrixClient(cfg)
+
+    def read(since_ms: int) -> list[dict]:
+        try:
+            rows: list[dict] = []
+            for rid, alias, name in client.list_rooms():
+                label = alias.split(":", 1)[0] if alias else (name or rid)
+                try:
+                    rows += _fetch_room_messages(client, rid, label, limit=0, since_ms=since_ms, sender_q=None, match_q=None, whole=True)
+                except SystemExit as error:
+                    # A room that is closed to this account stays closed; any other failure is worth another try.
+                    if not str(error).startswith("HTTP 403 "):
+                        raise
+                    print(f"findings: {fish_replies.clean_line(label)} may not be read", file=sys.stderr)
+            return rows
+        except (SystemExit, http.client.HTTPException) as error:
+            raise OSError(f"the rooms could not be read: {error}") from None
+
+    return read
+
+
+def cmd_findings(args: argparse.Namespace, cfg: Config) -> None:
+    fish_findings.cmd_findings(args, cfg, _messages_since(cfg), lambda spec: parse_since(spec, cfg.tz))
+
+
+def cmd_ask_merge(args: argparse.Namespace, cfg: Config) -> None:
+    client = MatrixClient(cfg)
+    person = None
+    if args.to:
+        person, args.to = _resolve_mention(args.to, client.room_members(client.resolve_room(args.room)))
+        if not args.to or args.to.startswith("@"):
+            sys.exit("not asked: that member has no display name to address")
+
+    def post(room_id: str, body: str, images: list[str], notify_tab: str | None, sent: Callable[[str], None]) -> None:
+        cmd_send(argparse.Namespace(
+            room=room_id, message=[body], image=images, notify_tab=notify_tab, reply_to=args.reply_to, mention=[person] if person else None, model=None,
+            no_model_emoji=False, dry_run=False, allow_cantonese=False, allow_yuxi=False, allow_terms=False,
+            single_lang=person is not None, force=False, topic=None, no_notify=False, cards_seen=getattr(args, "cards_seen", None)), cfg, client, sent)
+
+    fish_votes.cmd_ask_merge(args, cfg, client, post)
+
+
+def cmd_job(args: argparse.Namespace, cfg: Config) -> None:
+    """The bot reads the line of a job out in the room, so its words are those of a post."""
+    for text in (args.title or "", args.line):
+        refuse_taiwan_wording(text, cfg)
+    fish_progress.cmd_job(args, cfg)
+
+
+PLACES_KEY = "io.github.mkpoli.fish_say.places"
+PLACE_FIELDS = ("page", "line", "nth", "id", "reading", "gloss")
+MAX_PLACE_ITEMS = 64
+MAX_PLACES_BYTES = 40_000  # a Matrix event may hold 64 KiB
+
+
+def read_places(path: Path) -> list[dict]:
+    """The sources of a picture's items, from the list the review sheet was drawn from, with only what says where
+    each character stands. Raises ValueError when a reader could not be told the place of an item."""
+    try:
+        listed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{path}: {error}") from None
+    if not isinstance(listed, list) or not listed:
+        raise ValueError(f"{path}: expected a list of items")
+    if len(listed) > MAX_PLACE_ITEMS:
+        raise ValueError(f"{path}: {len(listed)} items; at most {MAX_PLACE_ITEMS} fit in one post, so send the sheets separately")
+    items = []
+    for item in listed:
+        places = item.get("places") if isinstance(item, dict) else None
+        if not isinstance(places, list) or not places or item.get("n") is None:
+            raise ValueError(f"{path}: every item needs its label `n` and its `places`")
+        kept = [{key: place[key] for key in PLACE_FIELDS if place.get(key)} if isinstance(place, dict) else {} for place in places]
+        if not all(place.get("page") or place.get("id") for place in kept):
+            raise ValueError(f"{path}: item {item['n']} has a place with neither a page nor a crop id")
+        items.append({"n": str(item["n"]), "places": kept})
+    if len(json.dumps(items, ensure_ascii=False).encode()) > MAX_PLACES_BYTES:
+        raise ValueError(f"{path}: too long for one post; send the sheets separately")
+    return items
+
+
+def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None = None,
+             sent: Callable[[str], None] | None = None) -> None:
+    client = client or MatrixClient(cfg)
     rid = client.resolve_room(args.room)
     if args.message == ["-"] or (not args.message and not sys.stdin.isatty()):
         body = sys.stdin.read().strip()
     else:
         body = " ".join(args.message).strip()
     image_paths = [Path(p).expanduser() for p in (args.image or [])]
-    if not body and not image_paths:
+    try:
+        documents = [fish_files.read_document(Path(p).expanduser()) for p in (getattr(args, "file", None) or [])]
+    except fish_files.FileError as error:
+        sys.exit(f"not sent: {error}")
+    if not body and not image_paths and not documents:
         sys.exit("empty message")
+    places: list[dict] = []
+    if getattr(args, "places", None):
+        if not image_paths:
+            sys.exit("--places describes a picture; pass it with --image")
+        try:
+            places = read_places(Path(args.places).expanduser())
+        except ValueError as error:
+            sys.exit(str(error))
 
     if body and not args.force:
         whale_count = find_repeated_persona_emoji(body)
@@ -982,6 +1395,12 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
                 f"refusing to send repeated whale emoji {_PERSONA_WHALE} (found {whale_count}) — "
                 "use at most one 🐳 (or omit it and let fish-say append the single model emoji), or pass --force"
             )
+    # Not lifted by --force: the user has asked never to be called so.
+    if body and not getattr(args, "other_site", False):
+        runners = find_runner_words(body)
+        if runners:
+            sys.exit(f"not sent: {', '.join(repr(word) for word in runners)}. The user is never called that. Write {RUNNER_HINT}. "
+                     "Put a member's own words in quotation marks. Pass --other-site only when it means somebody at another site or is part of another word")
     if cfg.forbidden_terms and body and not args.allow_terms and not args.force:
         bad_terms = find_forbidden_terms(body, cfg.forbidden_terms)
         if bad_terms:
@@ -996,7 +1415,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
     if body and model_emoji:
         body = apply_model_emoji(body, model_emoji, known_emojis=cfg.model_emojis.values())
 
-    excluded = find_excluded_project(body, cfg)
+    excluded = find_excluded_project("\n".join([body, *(document.name for document in documents)]), cfg)
     if excluded and not args.force:
         sys.exit(f"refusing to post via fish-say: {excluded} — {cfg.exclude_reason}")
     if cfg.max_length > 0 and len(body) > cfg.max_length and not args.force:
@@ -1008,12 +1427,23 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
                 f"refusing to send Cantonese phrasing ({', '.join(hits)}) — rewrite in standard written Chinese "
                 "(標準書面語 / 现代汉语), or pass --allow-cantonese"
             )
+    if body and not args.force:
+        refuse_taiwan_wording(body, cfg, ", or pass --force")
     if body and not args.allow_yuxi and not args.force:
         yuxi_hits = find_locale_yuxi(body)
         if yuxi_hits:
             sys.exit(
                 f"refusing to send 語系/语系 for locale/language ({', '.join(yuxi_hits)}) — "
-                "語系 means language family (e.g. 漢藏語系); use 語言/語種/介面語言/語言版本 instead, or pass --allow-yuxi"
+                "語系 means language family (e.g. 漢藏語系); use 語言/語種/界面語言/語言版本 instead, or pass --allow-yuxi"
+            )
+    # Not lifted by --force: 集字淵藪｜Glyphotheca is strictly the community space name, never han.mkpo.li.
+    if body and not args.allow_terms:
+        glyphotheca_hits = find_glyphotheca_site_misuse(body)
+        if glyphotheca_hits:
+            sys.exit(
+                f"refusing to send 集字淵藪/Glyphotheca as a site name ({', '.join(glyphotheca_hits)}) — "
+                "集字淵藪｜Glyphotheca is ONLY the community group/space name, NEVER han.mkpo.li; "
+                "use 漢字苑/汉字苑 (略稱「字苑」、俗稱「字苑網」) / Han Input / han.mkpo.li, or pass --allow-terms"
             )
     if cfg.require_multilingual_announcements and body and not args.reply_to and not args.single_lang and not args.force:
         if not client.is_single_lang_room(args.room, rid):
@@ -1023,6 +1453,36 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
                     f"unidirectional report in non-language room is missing: {', '.join(missing)} — "
                     "include Chinese, English, Japanese, and Korean, or pass --single-lang"
                 )
+
+    # A post written by another command, such as a merge question, has no --checked and is not held.
+    guarded = cfg.check_member_asks and body and hasattr(args, "checked")
+    if guarded and not (args.checked or "").strip():
+        asks = find_member_asks(body)
+        if asks:
+            detail = "; ".join(f"{kind}: {found!r}" for kind, found in asks)
+            sys.exit(
+                f"not sent, because it leaves work or a question to chat members ({detail}). "
+                "Try to do or answer it yourself first: use the project's own API, publisher or data, and fix the tool "
+                "if it refuses. Before a question, let two other models answer it and check each other. Then post what "
+                'was done, or pass --checked "what was tried and what stays open"'
+            )
+    if (guarded and image_paths and not args.no_location
+            and any(kind == "question" for kind, _ in find_member_asks(body))):
+        unlocated = unlocated_crops(body)
+        if unlocated:
+            sys.exit(
+                "not sent, because members cannot look these crops up. Missing: " + "; ".join(unlocated[:8]) + ". "
+                "Give each item its book, 卷, page, line and a link to the page or crop; "
+                "pass --no-location only for a picture that comes from no book"
+                + (f". {cfg.crop_place_hint}" if cfg.crop_place_hint else "")
+            )
+
+    # Not lifted by --force: members would be shown the wrong drawing.
+    if cfg.cards is not None and body:
+        try:
+            fish_cards.Gate(cfg.cards).check(body, getattr(args, "cards_seen", None) or "")
+        except fish_cards.CardError as error:
+            sys.exit(f"not sent: {error}")
 
     relates = None
     mention_user_ids: list[str] = []
@@ -1036,6 +1496,11 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
         target_ev = client.api("GET", f"/_matrix/client/v3/rooms/{rq}/event/{eq}", allow_error=True)
         if target_ev is None and not args.force:
             sys.exit(f"reply target {args.reply_to} not found in {rid} (pass --force to send anyway)")
+        # Not lifted by --force: the member would get two answers. A post by another command has no such option.
+        if hasattr(args, "bot_answer_seen") and (answered := bot_answer(client, rid, args.reply_to, cfg.bot_user_id)) and answered[0] != args.bot_answer_seen:
+            sys.exit(f"not sent: the chat bot has answered this message by itself. It said: {answered[1]!r}. "
+                     "Send only what adds to that or corrects it; a line that you are on it would be a second answer. "
+                     f"Then pass --bot-answer-seen '{answered[0]}'")
         relates = {"m.in_reply_to": {"event_id": args.reply_to}}
         if isinstance(target_ev, dict):
             reply_sender = str(target_ev.get("sender") or "")
@@ -1091,23 +1556,78 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> None:
             "url": uri,
             "info": info,
         }
-        if relates and not body and idx == 0:
+        if places:
+            img_payload[PLACES_KEY] = places
+        if relates and idx == 0 and (not body or getattr(args, "reply_image", False)):
             img_payload["m.relates_to"] = relates
         payloads.append(img_payload)
+    for document in documents:
+        file_payload: dict = {
+            "msgtype": "m.file",
+            "body": document.name,
+            "filename": document.name,
+            "url": f"mxc://dry-run/{document.name}" if args.dry_run else client.upload(document.name, document.mime, document.data),
+            "info": {"mimetype": document.mime, "size": document.size},
+        }
+        if relates and not payloads:
+            file_payload["m.relates_to"] = relates
+        payloads.append(file_payload)
+
+    origin: fish_replies.Origin | None = None
+    store: fish_replies.Store | None = None
+    topic = " ".join((args.topic or "").split())
+    if topic and len(topic) < 2:
+        sys.exit("--topic needs at least two characters")
+    if not args.no_notify:
+        try:
+            origin = fish_replies.origin_of(os.environ, fish_replies.Herdr(), args.notify_tab or "")
+        except ValueError as error:
+            sys.exit(str(error))
+        if origin is None and topic:
+            sys.exit("--topic needs a herdr tab to notify; run from one or pass --notify-tab")
+    relay = False
+    if origin is not None:
+        # The record is a convenience; the post goes out whether or not it can be kept.
+        try:
+            store = fish_replies.Store(fish_replies.state_dir() / "replies.db")
+            relay = store.taking_replies()
+        except (OSError, sqlite3.Error, ValueError) as error:
+            print(f"answers to this post will not be reported: {error}", file=sys.stderr)
+    if relay:
+        for payload in payloads:
+            payload[fish_replies.RELAY_KEY] = True
+
+    if getattr(args, "scheduled", False):
+        for payload in payloads:
+            payload[fish_replies.SCHEDULED_KEY] = True
 
     if args.dry_run:
         preview: dict = {"room_id": rid, "payloads": payloads}
+        if origin is not None:
+            preview["answers_to"] = origin.tab or origin.pane
         if model:
             preview["model"] = model
             preview["model_emoji"] = model_emoji
         print(json.dumps(preview, ensure_ascii=False, indent=2))
         return
     rq = urllib.parse.quote(rid, safe="")
+    room_name = args.room
+    if store is not None:
+        with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+            _, alias, name = client.room_meta(rid)
+            room_name = name or alias or args.room
     for payload in payloads:
         txn = uuid.uuid4().hex
         res = client.api("PUT", f"/_matrix/client/v3/rooms/{rq}/send/m.room.message/{txn}", payload) or {}
         eid = res.get("event_id", "")
         print(f"https://matrix.to/#/{rid}/{eid}")
+        if store is not None and origin is not None and eid:
+            try:
+                store.add_post(eid, rid, room_name, origin, topic, str(payload["body"]), relay)
+            except (OSError, sqlite3.Error) as error:
+                print(f"answers to this post will not be reported: {error}", file=sys.stderr)
+        if sent is not None and eid:
+            sent(eid)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1117,6 +1637,10 @@ def main(argv: list[str] | None = None) -> None:
 
     p_rooms = sub.add_parser("rooms", help="List joined Matrix rooms")
     p_rooms.set_defaults(func=cmd_rooms)
+
+    p_models = sub.add_parser("models", help="Show the sign of each model")
+    p_models.add_argument("--json", action="store_true")
+    p_models.set_defaults(func=cmd_models)
 
     p_find = sub.add_parser("find", help="Find recent messages and their event IDs")
     p_find.add_argument("room", nargs="?", help="Room ID, #alias/alias, name substring, or 'all'")
@@ -1129,21 +1653,143 @@ def main(argv: list[str] | None = None) -> None:
     p_find.add_argument("--json", action="store_true", help="Output JSON")
     p_find.set_defaults(func=cmd_find)
 
-    p_send = sub.add_parser("send", help="Send a text and/or image message to a Matrix room")
+    p_send = sub.add_parser("send", help="Send a text, pictures and/or documents to a Matrix room")
     p_send.add_argument("room", help="Room ID, #alias/alias, or name substring")
     p_send.add_argument("--reply-to", help="Matrix event ID ($...) to reply to (auto-populates m.mentions)")
     p_send.add_argument("--mention", action="append", help="User display name or Matrix ID to include in m.mentions (repeatable)")
     p_send.add_argument("--image", action="append", help="Path to an image file to upload and send as m.image (repeatable)")
+    p_send.add_argument("--file", action="append", metavar="PATH", help=f"A plain document ({', '.join(sorted(fish_files.KINDS))}; "
+                        f"at most {fish_files.MAX_BYTES // 1_000_000} MB) to send as m.file (repeatable)")
+    p_send.add_argument("--places", metavar="ITEMS_JSON", help="The items of the picture with their page, line, crop id, 反切 and 釋文, "
+                        "kept in the post so that the bot can say where an item comes from")
     p_send.add_argument("--model", help="Override detected caller model for emoji tag (e.g. deepseek, gemini, gpt, claude, or 'none')")
     p_send.add_argument("--no-model-emoji", action="store_true", help="Do not append a model emoji tag")
     p_send.add_argument("--dry-run", action="store_true", help="Resolve room and print payload without sending")
     p_send.add_argument("--allow-cantonese", action="store_true", help="Allow Cantonese phrasing when reject_cantonese is enabled")
     p_send.add_argument("--allow-yuxi", action="store_true", help="Allow 語系/语系 when genuinely discussing language families")
     p_send.add_argument("--allow-terms", action="store_true", help="Allow terms matching [guardrails.forbidden_terms]")
+    p_send.add_argument("--other-site", action="store_true", help="站長, owner, 管理人 and the like mean somebody at another site, never the user")
+    p_send.add_argument("--checked", metavar="TEXT", help="What was tried before asking members or saying it cannot be done (not posted)")
+    p_send.add_argument("--no-location", action="store_true", help="The pictured items come from no book, so they have no page to name")
+    p_send.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
+    p_send.add_argument("--scheduled", action="store_true", help="The post comes by timer, such as a daily report; it gets no translation on QQ")
+    p_send.add_argument("--bot-answer-seen", metavar="EVENT", help="You have read the chat bot's own answer to the message, and this post adds to it or corrects it")
     p_send.add_argument("--single-lang", action="store_true", help="Bypass multilingual requirement for non-language-room announcements")
     p_send.add_argument("--force", action="store_true", help="Bypass length, language, exclusion, courtesy, and reply-target checks")
+    p_send.add_argument("--reply-image", action="store_true", help="Let the first picture answer the post too")
+    p_send.add_argument("--topic", help="Also report messages in the room that contain this phrase, for three days")
+    p_send.add_argument("--notify-tab", metavar="TAB", help="Report answers to another herdr tab (label, agent name, pane or session ID)")
+    p_send.add_argument("--no-notify", action="store_true", help="Do not record this post or report answers to it")
     p_send.add_argument("message", nargs="*", help="Message text, or '-' / stdin")
     p_send.set_defaults(func=cmd_send)
+
+    p_job = sub.add_parser("job", help="Write one line on how far your job is; the chat bot answers members from it")
+    p_job.add_argument("job", help="Name of the job; REPO#NUMBER when it has an issue or a pull request")
+    p_job.add_argument("line", help=f"What is done, what comes next, what it waits for: up to {fish_progress.MAX_LINE} characters, in plain Chinese as to a member, without names of members")
+    p_job.add_argument("--state", choices=fish_progress.STATES, help="ready: made or merged, not yet live or sent. sent: live or handed over")
+    p_job.add_argument("--issue", metavar="REPO#N", help="Its issue or pull request")
+    p_job.add_argument("--title", help="What the job is, in a few words")
+    p_job.add_argument("--reply-to", metavar="EVENT", help="The member's message it began with")
+    p_job.add_argument("--answers", metavar="EVENT", help="The question that no job was known for")
+    p_job.set_defaults(func=cmd_job)
+
+    p_jobs = sub.add_parser("jobs", help="Show the jobs and their lines")
+    p_jobs.add_argument("--all", action="store_true", help="Also those that were sent or stopped, and those whose issue was closed")
+    p_jobs.add_argument("--json", action="store_true", help="Output JSON")
+    p_jobs.set_defaults(func=fish_progress.cmd_jobs)
+
+    p_inbox = sub.add_parser("inbox", help="Read chat answers to posts made with fish-say")
+    p_inbox.add_argument("ids", nargs="*", type=int, metavar="ITEM", help="Item numbers (default: unread answers for this tab)")
+    p_inbox.add_argument("--unread", action="store_true", help="Unread answers for every tab, left unread")
+    p_inbox.add_argument("--all", action="store_true", help="Every answer kept, read or not")
+    p_inbox.add_argument("--peek", action="store_true", help="Do not mark as read")
+    p_inbox.add_argument("--json", action="store_true", help="Output JSON")
+    p_inbox.set_defaults(func=cmd_inbox)
+
+    p_listen = sub.add_parser("listen", help="Follow the rooms and notify herdr tabs of answers")
+    p_listen.add_argument("--once", action="store_true", help="One pass, then stop")
+    p_listen.add_argument("--dry-run", action="store_true", help="One pass that prints what it would do and changes nothing")
+    p_listen.set_defaults(func=cmd_listen)
+
+    p_findings = sub.add_parser("findings", help="Failures of the chat bot and of agents, one entry per cause")
+    p_findings.add_argument("finding", nargs="?", type=int, metavar="FAILURE")
+    p_findings.add_argument("--all", action="store_true", help="Closed, ignored and outside failures too")
+    p_findings.add_argument("--scan", metavar="SPEC", help="First read the log and the rooms back to this time (e.g. 7d)")
+    p_findings.add_argument("--json", action="store_true", help="Output JSON")
+    step = p_findings.add_mutually_exclusive_group()
+    step.add_argument("--issue", metavar="URL", help="An issue or pull request covers it")
+    step.add_argument("--live", action="store_true", help="The fix is live; the members are to be told")
+    step.add_argument("--done", action="store_true", help="The members were told")
+    step.add_argument("--ignore", metavar="WHY", help="Not a failure")
+    step.add_argument("--limit", metavar="WHY", help="A limit that protects people; it stays")
+    p_findings.set_defaults(func=cmd_findings)
+
+    p_ask = sub.add_parser("ask-merge", help="Ask a room whether a finished pull request should be merged")
+    p_ask.add_argument("room", help="Room ID, #alias/alias, or name substring")
+    p_ask.add_argument("pr", help="Pull request, as owner/repository#number or its link")
+    p_ask.add_argument("--image", required=True, help="One picture of the change (PNG or JPEG)")
+    p_ask.add_argument("--link", help="A page that opens for members (default: the pull request, when it is public)")
+    p_ask.add_argument("--lang", choices=fish_votes.LANGUAGES, help="Language of the question (default: the room's)")
+    p_ask.add_argument("--to", metavar="NAME", help="Address one member, in their language only (others may still answer)")
+    p_ask.add_argument("--reply-to", metavar="EVENT", help="Post the question as a reply to this message ($...)")
+    p_ask.add_argument("--notify-tab", metavar="TAB", help="Tell another herdr tab the result")
+    p_ask.add_argument("--cards-seen", metavar="MARK", help="You have looked at the cards the IDS bot will post; the mark is printed with them")
+    p_ask.add_argument("--dry-run", action="store_true", help="Check everything and print the question without posting")
+    p_ask.add_argument("text", nargs="+", help="What changes for a reader, in one or two plain sentences; in a room without one language, "
+                       "four quoted sentences: Chinese, Korean, Japanese, English")
+    p_ask.set_defaults(func=cmd_ask_merge)
+
+    p_asks = sub.add_parser("asks", help="List open merge questions, or show one with its answers")
+    p_asks.add_argument("ask", nargs="?", type=int, metavar="QUESTION")
+    p_asks.add_argument("--all", action="store_true", help="Closed questions too")
+    p_asks.set_defaults(func=fish_votes.cmd_asks)
+
+    p_check = sub.add_parser("merge-check", help="Repeat every condition right before a merge approved by a vote")
+    p_check.add_argument("ask", metavar="QUESTION", help="Its number, or owner/repository#number for one that a member allowed unasked")
+    p_check.set_defaults(func=lambda args, cfg: fish_votes.cmd_merge_check(args, cfg, MatrixClient(cfg)))
+
+    p_settle = sub.add_parser("settle", help="Coordinator tab: decide a question the vote could not settle")
+    p_settle.add_argument("ask", type=int, metavar="QUESTION")
+    p_settle.add_argument("answer", choices=("yes", "no", "withdraw"), help="withdraw closes a question nobody answered; it may be asked again")
+    p_settle.set_defaults(func=lambda args, cfg: fish_votes.cmd_settle(args, cfg, MatrixClient(cfg)))
+
+    p_result = sub.add_parser("job-result", help="Show the result of a member's work, as a quote to check")
+    p_result.add_argument("number", type=int, metavar="WORK")
+    p_result.add_argument("draft", nargs="?", type=int, metavar="DRAFT")
+    p_result.set_defaults(func=fish_jobs.cmd_result)
+
+    p_answer = sub.add_parser("job-answer", help="Answer the member with a result you have checked, and end the work")
+    p_answer.add_argument("number", type=int, metavar="WORK")
+    p_answer.add_argument("text", help="Your own words, or - to read them from standard input")
+    p_answer.add_argument("--checked", required=True, metavar="HOW", help="What you compared with the files themselves")
+    p_answer.add_argument("--picture", action="store_true", help="Post the picture of the result too")
+    p_answer.set_defaults(func=fish_jobs.cmd_answer)
+
+    p_member_jobs = sub.add_parser("member-jobs", help="Work that chat members asked for: what runs and what waits")
+    p_member_jobs.add_argument("number", nargs="?", type=int, metavar="WORK")
+    p_member_jobs.set_defaults(func=fish_jobs.cmd_jobs)
+
+    p_allow = sub.add_parser("job-allow", help="Coordinator tab: let waiting work start, or refuse it")
+    p_allow.add_argument("number", type=int, metavar="WORK")
+    p_allow.add_argument("answer", choices=("yes", "no"))
+    p_allow.add_argument("--why", choices=fish_jobs.REFUSALS, help="With no: the reason the member is told")
+    p_allow.set_defaults(func=fish_jobs.cmd_allow)
+
+    p_stop = sub.add_parser("job-stop", help="End a member's work and close its tab")
+    p_stop.add_argument("number", type=int, metavar="WORK")
+    p_stop.set_defaults(func=fish_jobs.cmd_stop)
+
+    p_start = sub.add_parser("job-start", help="Used by the listener: open the session of one work")
+    p_start.add_argument("number", type=int, metavar="WORK")
+    p_start.set_defaults(func=fish_jobs.cmd_start)
+
+    p_tools = sub.add_parser("job-tools", help="Used by a session: its tools, over standard input and output")
+    p_tools.add_argument("number", type=int, metavar="WORK")
+    p_tools.set_defaults(func=lambda args, cfg: fish_jobs.cmd_tools(args, cfg, MatrixClient(cfg)))
+
+    p_votes = sub.add_parser("votes", help="Stop or restart voting, or show whether it is on")
+    p_votes.add_argument("action", choices=("stop", "start", "status"))
+    p_votes.set_defaults(func=fish_votes.cmd_votes)
 
     raw_argv = sys.argv[1:] if argv is None else argv
     config_override: str | None = None
@@ -1154,13 +1800,18 @@ def main(argv: list[str] | None = None) -> None:
         config_override = raw_argv[0].split("=", 1)[1]
         raw_argv = raw_argv[1:]
 
-    if raw_argv and raw_argv[0] in ("rooms", "find", "send"):
-        parsers = {"rooms": p_rooms, "find": p_find, "send": p_send}
+    if raw_argv and raw_argv[0] in ("rooms", "find", "send", "ask-merge"):
+        parsers = {"rooms": p_rooms, "find": p_find, "send": p_send, "ask-merge": p_ask}
         args = parsers[raw_argv[0]].parse_intermixed_args(raw_argv[1:])
     else:
         args = p.parse_args(raw_argv)
     cfg = load_config(Path(config_override).expanduser() if config_override else None)
-    args.func(args, cfg)
+    try:
+        args.func(args, cfg)
+    except fish_replies.SchemaError as error:
+        # The service is set not to restart after this status.
+        print(error, file=sys.stderr)
+        sys.exit(78)
 
 
 if __name__ == "__main__":
