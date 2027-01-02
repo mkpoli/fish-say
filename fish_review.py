@@ -44,7 +44,7 @@ NOTES, NOTE = 8, 1_000
 MESSAGE = 4_000
 MESSAGE_LINES = 120
 # What may stand in the line over a message that is not known when the parts are made.
-AROUND = 120
+AROUND = 60
 EXCERPT = 100
 CONTEXT = 300
 SIGNS = 10
