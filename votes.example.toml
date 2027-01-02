@@ -31,6 +31,9 @@ quiet_from = 0
 quiet_until = 8
 utc_offset_hours = 9
 remind_hours = 24
+# An opinion in favour that is not quite a yes ("looks good") decides after this many active hours without an objection; 0 turns it off.
+# An hour in which a member spoke in the room counts 1, a still one a quarter, the quiet hours nothing. No answer never decides.
+consent_hours = 0
 
 # Repositories whose own tab merges in its order, by pane, session or tab label.
 [by_hand]

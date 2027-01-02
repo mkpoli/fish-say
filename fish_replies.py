@@ -782,7 +782,7 @@ class Listener:
         if self.jobs and event.get("type") == "m.room.message":
             self.jobs.heard(room_id, event)
         if self.votes:
-            self.votes.talked(room_id, event)
+            self.votes.talked(room_id, event, self._name)
         rest = left_out(split_quote(str(content.get("body") or ""))[1]) if event.get("type") == "m.room.message" and "m.new_content" not in content else None
         said = spoken(event)
         # Of a line that is to be left alone only a refusal is still taken, since a merge must not pass over it.
@@ -1102,6 +1102,8 @@ class Listener:
         self.say(f"{len(ids)} item(s) to {pane}: {result}")
 
     def run(self, once: bool = False) -> None:
+        import fish_directions  # which needs this module first
+
         self.store.recover()
         failures = 0
         pruned = 0.0
@@ -1115,6 +1117,10 @@ class Listener:
                     # Only after a sync that succeeded, so a late objection has been read.
                     if self.votes.caught_up or self.votes.catch_up(self._name):
                         self.votes.tick()
+                        try:
+                            fish_directions.tick(self.store, self.votes.settings)
+                        except Exception as error:  # the answers of members go on without it
+                            self.say(f"directions: {type(error).__name__}: {error}")
                         if self.allowed:
                             self.allowed.tick()
             except (ListenError, sqlite3.OperationalError) as error:

@@ -1199,7 +1199,7 @@ class Course(Base):
     def test_after_a_start_the_room_is_watched_first(self):
         self.now += 25 * 60 * MINUTE
         self.make()
-        self.votes.talked(ROOM, {**message("$old", "早些時候說的"), "origin_server_ts": self.now - 60 * MINUTE})
+        self.votes.talked(ROOM, {**message("$old", "早些時候說的"), "origin_server_ts": self.now - 60 * MINUTE}, self.listener._name)
         self.tick()
         self.assertEqual(self.client.sent, [])
         self.tick(10)

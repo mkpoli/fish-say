@@ -44,6 +44,7 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 import fish_cards
+import fish_directions
 import fish_files
 import fish_findings
 import fish_issues
@@ -1346,6 +1347,10 @@ def cmd_review(args: argparse.Namespace, cfg: Config) -> None:
     fish_review.cmd_review(args, cfg, lambda: MatrixClient(cfg), lambda spec: parse_since(spec, cfg.tz))
 
 
+def cmd_direction(args: argparse.Namespace, cfg: Config) -> None:
+    fish_directions.cmd_direction(args, cfg, lambda: MatrixClient(cfg), lambda client, spec: client.resolve_room(spec))
+
+
 def cmd_ask_merge(args: argparse.Namespace, cfg: Config) -> None:
     client = MatrixClient(cfg)
     person = None
@@ -1790,6 +1795,18 @@ def main(argv: list[str] | None = None) -> None:
     r_tick.add_argument("--dry-run", action="store_true", help="Save nothing and tell nobody")
     r_tick.add_argument("--since", metavar="TIME", help="With --dry-run: as if the reading began here")
     r_tick.add_argument("--now", action="store_true", help="Make a batch of what there is, without waiting for the hours to pass")
+
+    p_way = sub.add_parser("direction", help="A member's answer about data, to be applied once nobody has objected for a while")
+    p_way.add_argument("direction", nargs="?", type=int)
+    p_way.add_argument("--room", help="With --event: the room it stands in")
+    p_way.add_argument("--event", metavar="EVENT", help="The member's answer. With a number: a later answer that changes the direction; the time runs anew from it")
+    p_way.add_argument("--what", help="What will be done, in a few words")
+    p_way.add_argument("--notify-tab", help="Who applies it, when it is another tab")
+    p_way.add_argument("--all", action="store_true", help="Closed ones too")
+    ends = p_way.add_mutually_exclusive_group()
+    ends.add_argument("--done", action="store_true", help="It was applied")
+    ends.add_argument("--drop", action="store_true", help="It will not be applied, or the owner decided")
+    p_way.set_defaults(func=cmd_direction)
 
     p_ask = sub.add_parser("ask-merge", help="Ask a room whether a finished pull request should be merged")
     p_ask.add_argument("room", help="Room ID, #alias/alias, or name substring")

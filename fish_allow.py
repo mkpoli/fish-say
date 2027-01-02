@@ -406,6 +406,10 @@ class Allowed:
         with self.db:
             self.db.executemany("UPDATE allowed SET state='removed', say='', decided=? WHERE id=? AND state IN ('waiting','no','which','closed','again')",
                                 [(fr.now_ms(), row["id"]) for row in rows])
+            for number in {row["number"] for row in rows if row["state"] == "no"}:
+                # The end of an objection starts the time of the questions it held anew.
+                for ask in self.db.execute("SELECT id FROM asks WHERE number=? AND state IN ('open','approved','coordinator')", (number,)).fetchall():
+                    self.votes._stir(ask["id"])
             if reworded:
                 self.db.executemany("DELETE FROM allowed WHERE id=? AND state='removed'", [(row["id"],) for row in rows])
 

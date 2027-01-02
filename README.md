@@ -140,7 +140,7 @@ fish-say votes stop          # stops the whole thing; `votes start` resumes
 
 - **Language:** the room's own. A room without one language takes four quoted sentences, in Chinese, Korean, Japanese and English. `--to NAME --lang ja` addresses one member in one language.
 - **As a reply:** `--reply-to '$EVENT'` puts the question under an earlier message.
-- **What counts:** a reply or a 👍 / 👎 reaction to the question or its picture, by account. A message in any room with questions that names the pull request (`#464`, `site#464` or its address) and says a plain yes or no counts too, for each one it names, when the number fits one open question. Mixed, conditional or asking, it does not count and is asked about once. Written before the listener started, it counts from the start. Fixed phrases are read as yes, no or yes with a change; anything else is unclear and is asked about once. No language model takes part.
+- **What counts:** a reply or a 👍 / 👎 reaction to the question or its picture, by account. A message in any room with questions that names the pull request (`#464`, `site#464` or its address) and says a plain yes or no counts too, for each one it names, when the number fits one open question. Mixed, conditional or asking, it does not count and is asked about once. Written before the listener started, it counts from the start. Fixed phrases are read as yes, no or yes with a change; with `consent_hours` set, an opinion in favour that is not quite a yes ("looks good", 「我覺得可以」) is known as well; anything else is unclear and is asked about once. No language model takes part.
 - **Yes:** one member who has been in the rooms for `active_days` (`yes_needed`), with no open objection, and at once unless `objection_minutes` gives time for others to answer. An objection stays until its writer takes it back. An owner's answer decides at once.
 - **The version:** the vote belongs to the commit shown. Merging the main branch keeps it; any other commit needs a new question.
 - **An answer to an earlier posting:** when a question was asked again and only the main branch was merged in between, with the same added and removed lines, a yes, a no or an objection to the earlier posting counts for the new question. The time for objections runs from that answer, and `fish-say asks N` names the posting it was given to. When the change differs or could not be compared, the answer does not count and the coordinator is told.
@@ -149,9 +149,24 @@ fish-say votes stop          # stops the whole thing; `votes start` resumes
 - **Allowed unasked:** with `accounts` set, a member may allow any open pull request in a public repository of these accounts, in any public room: a plain line that names it (`#464和#471可以`), or a yes or 👍 under a post of the bot that asks about one. The listener merges the commit that stood there when it was said, answers under the message, and tells the tab to deploy. A number open in several repositories is asked back. An objection stops it, and it is not merged when it changed since. Repositories in `[by_hand]` are merged by their tab. Words in a quotation or in a forwarded record count for nothing.
 - **Outside a vote:** repositories not listed, pull requests by somebody else, and paths about sign-in, permissions, secrets, billing, licences, migrations, deployment settings, CI or the chat bots.
 - **The end:** when the pull request is merged or closed on GitHub, by whomever, its question ends as `merged` or `closed` within minutes. That is no vote and merges nothing. The question's post gets one line about it, by an edit that notifies nobody.
-- **Silence:** one reminder after a day, naming the question, once the room has been quiet for ten minutes (at most three hours late), then the coordinator tab.
+- **An opinion in favour:** with `consent_hours` set it decides like a yes once that many active hours have passed without an objection. An hour in which a member spoke in the room counts 1, a still one a quarter, and the quiet hours of the night nothing. Each later answer starts the time anew, and the merge keeps every other condition.
+- **Silence:** no answer at all is never a yes. One reminder after a day, naming the question, once the room has been quiet for ten minutes (at most three hours late), then the coordinator tab.
 
 Decisions are logged in `~/.local/state/fish-say/votes.jsonl`.
+
+### Answers about data
+
+A question that is not about a merge, such as whether two characters belong together, has no pull request to hold. The tab that asked writes down the answer that gives the direction, and the listener tells it when the same waiting time is over.
+
+```sh
+fish-say direction --room zh --event '$EVENT' --what "list the two apart"   # the member's answer
+fish-say direction                # what waits, and for how long
+fish-say direction 4              # one of them, with the command that shows what was said since
+fish-say direction 4 --room zh --event '$LATER' --what "keep them together"   # a later answer changed it: the time runs anew
+fish-say direction 4 --done       # applied; --drop when it will not be, or the owner decided
+```
+
+Nothing is judged or applied by the program: the tab reads what was said, answers an objection with evidence, and applies the direction itself.
 
 ## Work for chat members
 
