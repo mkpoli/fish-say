@@ -263,11 +263,11 @@ class CollectTests(Case):
 
 
     def test_old_messages_handed_in_together_do_not_hide_the_beginning(self):
-        for n in range(150):
-            self.server.say("long ago", ts=START - 90 * rv.HOUR)
+        for n in range(1500):
+            self.server.say("long ago", ts=START - 90 * rv.HOUR + n)
         self.server.say("the first")
-        for n in range(120):
-            self.server.say("held back", ts=START - rv.HOUR)
+        for n in range(300):
+            self.server.say("held back", ts=START - 50 * rv.HOUR)
         self.collect()
         self.assertEqual(self.bodies(), ["the first"])
 
@@ -346,11 +346,21 @@ class BatchTests(Case):
 
     def test_what_an_unread_message_answers_stays_with_it(self):
         old = self.server.say("the old question", ts=START - rv.HOUR)
-        self.server.say("the answer", **{"m.relates_to": {"m.in_reply_to": {"event_id": old}}})
+        self.tick(at_once=True)
+        answered = self.server.say("as it was asked")
+        self.server.say("*", **{"m.new_content": {"body": "as it was corrected"}, "m.relates_to": {"rel_type": "m.replace", "event_id": answered}})
+        self.tick(at_once=True)
+        with self.archive.db:
+            self.archive.db.execute("UPDATE batches SET closed=?", (self.now,))
+        self.now += 35 * 24 * rv.HOUR
+        for event in (old, answered):
+            self.server.say("the answer", **{"m.relates_to": {"m.in_reply_to": {"event_id": event}}})
         self.tick(at_once=True)
         self.now += 40 * 24 * rv.HOUR
         self.archive.prune()
-        self.assertIn("the old question", self.shown(1))
+        text = self.shown(self.archive.last(rv.HOURS) and max(row["id"] for row in self.archive.open()))
+        self.assertIn("the old question", text)
+        self.assertIn("as it was corrected", text)
 
 
 class TellTests(Case):
@@ -502,6 +512,27 @@ class ReadTests(Case):
             out.clear()
             rv.Reader(self.archive, bot_id=BOT, ignored=(), tz=UTC, out=out.append).show(self.archive.batch(1), part, "")
             self.assertLess(len("\n".join(out)), 30_000)
+
+    def test_a_shortening_edit_taken_back_still_fits(self):
+        edits = []
+        for _ in range(40):
+            event = self.server.say("長" * 3900)
+            edits.append(self.server.say("*", **{"m.new_content": {"body": "short"}, "m.relates_to": {"rel_type": "m.replace", "event_id": event}}))
+        self.tick(at_once=True)
+        for edit in edits:
+            self.server.say(kind="m.room.redaction", redacts=edit)
+        self.collect()
+        reader, out = self.reader()
+        reader.show(self.archive.batch(1), 1, "")
+        self.assertIn("長長", "\n".join(out))
+        self.assertLess(len("\n".join(out)), 30_000)
+
+    def test_the_last_edit_is_the_one_made_last(self):
+        event = self.server.say("x")
+        for body, ts in (("newest", NOW - 5), ("older, came late", NOW - 50)):
+            self.server.say("*", ts=ts, **{"m.new_content": {"body": body}, "m.relates_to": {"rel_type": "m.replace", "event_id": event}})
+        self.tick(at_once=True)
+        self.assertIn("│ Anna: newest", self.shown(1))
 
     def test_a_batch_stays_as_it_was_made_and_a_later_edit_stands_in_the_next(self):
         event = self.server.say("before")

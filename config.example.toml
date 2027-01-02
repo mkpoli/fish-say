@@ -88,7 +88,7 @@ enabled = false
 # Tabs to tell, in this order (pane, session ID, agent name or tab label), then every tab whose name or label matches.
 # tabs = ["Coordinator"]
 # others = "^Coordinator"
-# Tabs that are never told.
+# Tabs that are never told. The coordinator of [replies] may not be one of them, since it hears of what no other tab takes.
 # never = ["My own tab"]
 # The page with what to look for, printed at the head of each batch.
 # guide = "~/notes/chat-review.md"

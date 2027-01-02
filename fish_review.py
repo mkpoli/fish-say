@@ -50,6 +50,7 @@ CONTEXT = 300
 SIGNS = 10
 # How far before the beginning the search for it goes on, since a bridge may hand in old messages in a row.
 LATE_MS = 48 * HOUR
+OLD_PAGES = 5
 # After one reminder a batch goes to the next tab. A tab at work is waited for this long.
 REMIND_MS = 2 * HOUR
 BUSY_MS = HOUR
@@ -263,7 +264,7 @@ class Archive:
                 lines.clear()
                 if row["id"] not in echoes and not reader.merged(number, row):
                     reader.message(row, until=last)
-                takes = sum(len(line) + 1 for line in lines) + (AROUND if lines else 0)
+                takes = sum(len(line) + 1 for line in lines) + (AROUND + self._spare(row, last, bot_id) if lines else 0)
                 if places and takes and size + takes > PART:
                     part, size = part + 1, 0
                 size += takes
@@ -272,6 +273,15 @@ class Archive:
             self.db.execute("UPDATE batches SET parts=? WHERE id=?", (part, number))
             self._set(**settings)
         return number
+
+    def _spare(self, row: sqlite3.Row, until: int, bot_id: str) -> int:
+        """How much longer a message becomes when a shortening edit is taken back and an earlier text shows again."""
+        versions = [row, *self.db.execute("SELECT * FROM events WHERE target=? AND rel='edit' AND sender=? AND room_id=? AND id<=?",
+                                          (row["event_id"], row["sender"], row["room_id"], until))]
+        if len(versions) == 1:
+            return 0
+        sizes = {item["id"]: min(len(_body(item["type"], _json(item["content"]), item["sender"] == bot_id)), MESSAGE) for item in versions}
+        return max(sizes.values()) - sizes[max(versions[1:], key=lambda item: (item["ts"], item["id"]))["id"]]
 
     def echo(self, row: Mapping[str, Any]) -> bool:
         """Whether this is the copy a bridge hands back of an edit that another account made."""
@@ -303,10 +313,10 @@ class Archive:
         upto = min([self.last(HOURS), self.last(DAY), *([unread] if unread is not None else [])])
         with self.db:
             self.db.execute("DELETE FROM contents WHERE batch IN (SELECT id FROM batches WHERE closed>0 AND closed<?)", (before,))
-            # What a message still to be read points at stays with it.
+            # What a message still to be read points at stays with it, in its last version.
+            unread_targets = "SELECT target FROM events WHERE context=0 AND target<>'' AND (id>? OR id IN (SELECT event FROM contents))"
             self.db.execute("DELETE FROM events WHERE seen<? AND (id<=? OR context=1) AND id NOT IN (SELECT event FROM contents) "
-                            "AND event_id NOT IN (SELECT target FROM events WHERE context=0 AND (id>? OR id IN (SELECT event FROM contents)))",
-                            (before, upto, upto))
+                            f"AND event_id NOT IN ({unread_targets}) AND NOT (rel='edit' AND target IN ({unread_targets}))", (before, upto, upto, upto))
 
 
 def _marks(items: Iterable[Any]) -> str:
@@ -427,6 +437,7 @@ class Collector:
     def _first(self, room_id: str, start: int) -> str:
         """The place before the first message since a time, or nothing for the beginning of the room."""
         at: str | None = None
+        old = 0
         while True:
             page = self._messages(room_id, dir="b", **({"from": at} if at else {}))
             chunk = [event for event in page.get("chunk") or [] if isinstance(event, dict)]
@@ -436,7 +447,8 @@ class Collector:
             at = end
             times = [ts for ts in map(sent_at, chunk) if ts]
             # A bridge may hand in messages late under their old times, so the search goes well past the beginning.
-            if times and max(times) < start - LATE_MS:
+            old = old + 1 if times and max(times) < start - LATE_MS else 0
+            if old == OLD_PAGES:
                 return at
 
     def _about(self, room_id: str) -> dict[str, str]:
@@ -749,7 +761,7 @@ class Reader:
 
     def _edit(self, row: sqlite3.Row, until: int | None) -> sqlite3.Row | None:
         """The last version its own writer made of a message, up to the end of a batch: what comes later stands in a later one."""
-        return self.archive.db.execute("SELECT * FROM events WHERE target=? AND rel='edit' AND sender=? AND room_id=? AND removed=0 AND id<=? ORDER BY id DESC LIMIT 1",
+        return self.archive.db.execute("SELECT * FROM events WHERE target=? AND rel='edit' AND sender=? AND room_id=? AND removed=0 AND id<=? ORDER BY ts DESC, id DESC LIMIT 1",
                                        (row["event_id"], row["sender"], row["room_id"], until or sys.maxsize)).fetchone()
 
     def text(self, row: sqlite3.Row, until: int | None = None) -> str:
