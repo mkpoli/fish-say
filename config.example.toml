@@ -19,6 +19,8 @@ max_length = 1800
 reject_cantonese = false
 # Ask for the words of the mainland in Chinese text, such as 項目 and 支持 in place of 專案 and 支援.
 reject_taiwan_wording = false
+# Refuse posts that tell a member their opinion was noted as a vote ("記一票", "counted as one vote").
+reject_vote_counting = false
 require_multilingual_announcements = false
 single_lang_aliases = ["zh", "ja", "ko", "vi", "en"]
 enforce_chinese_reply_courtesy = false
