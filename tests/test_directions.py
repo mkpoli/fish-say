@@ -37,7 +37,7 @@ class Opinions(Base):
             self.assertEqual(fv.read_answer(text), "favour", text)
         for text in ("可以", "好的，謝謝", "ok", "👍"):
             self.assertEqual(fv.read_answer(text), "yes", text)
-        for text in ("謝謝", "辛苦了 🎉", "Thank you!", "cảm ơn", "還謝謝", "這是什麼", "可以嗎", "我覺得可以嗎", "隨便", "準備加更多資料", "我看", "應該", "應該是", "好像是的"):
+        for text in ("謝謝", "辛苦了 🎉", "Thank you!", "cảm ơn", "還謝謝", "這是什麼", "可以嗎", "我覺得可以嗎", "隨便", "準備加更多資料", "我看", "應該", "應該是", "我想好了", "我想好了，謝謝", "好像是的"):
             self.assertEqual(fv.read_answer(text), "unclear", text)
         for text in ("我覺得不好", "看起來不行", "感覺還是不要"):
             self.assertEqual(fv.read_answer(text), "no", text)
@@ -207,6 +207,32 @@ class Opinions(Base):
         self.talk(2)
         self.assertEqual(self.tick(1), "approved")
 
+    def test_going_back_to_an_earlier_wording_is_a_change_too(self):
+        self.make(consent_hours=4, yes_needed=2)
+        self.hear(message("$a", "可以", to="$q"), message("$b", "挺好", to="$q", sender=SECOND))
+        self.talk(2)
+        self.hear(edit("$a", "好的，謝謝"))
+        self.talk(3)
+        self.hear(edit("$a", "可以"))
+        self.talk(2)
+        self.assertEqual(self.tick(1), "open")
+
+    def test_second_thoughts_that_name_the_number_end_an_opinion(self):
+        self.hear(message("$a", "looks good", to="$q"))
+        self.talk(3)
+        self.hear(message("$b", "#7 我再想想"))
+        self.talk(6)
+        self.assertEqual(self.tick(1), "open")
+
+    def test_talk_of_others_about_the_number_gives_more_time(self):
+        self.hear(message("$a", "looks good", to="$q"))
+        self.talk(3)
+        self.hear(message("$b", "#7 這裏有一個字", sender=SECOND))
+        self.talk(3)
+        self.assertEqual(self.tick(1), "open")
+        self.talk(1)
+        self.assertEqual(self.tick(2), "approved")
+
     def test_an_opinion_may_name_the_number(self):
         self.hear(message("$a", "#7 looks good"))
         self.talk(3)
@@ -312,7 +338,7 @@ class Data(Base):
 
         def meanwhile(*args):
             passed = count(*args)
-            fd.Directions(self.store.db).again(1, "$later", self.now, "")
+            (found := fd.Directions(self.store.db)).again(found.get(1), "$later", self.now, "")
             return passed
         with mock.patch.object(fv, "active_hours", meanwhile):
             self.pass_hours(25)
@@ -323,10 +349,14 @@ class Data(Base):
         self.pass_hours(25)
         found = fd.Directions(self.store.db)
         row = found.get(1)
-        found.again(1, "$later", self.now, "")
+        found.again(row, "$later", self.now, "")
         with self.assertRaises(SystemExit):
             found.close(row, "done")
         self.assertEqual(self.state(), "waiting")
+        found.close(found.get(1), "dropped")
+        with self.assertRaises(SystemExit):
+            found.again(row, "$last", self.now, "")
+        self.assertEqual(self.state(), "dropped")
 
     def test_a_fault_here_does_not_stop_the_listener(self):
         said = []

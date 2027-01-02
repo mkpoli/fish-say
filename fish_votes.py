@@ -162,7 +162,7 @@ _THANKS = frozenset("""謝謝 谢谢 多謝 多谢 辛苦 辛苦了 很好 真�
 _ONLY_THANKS = frozenset("""謝謝 谢谢 多謝 多谢 辛苦 辛苦了 thanks thankyou thx ありがとう ありがとうございます お疲れ様 감사합니다 고마워요 cảmơn
     🐳 🎉 🙏 😄 😊""".split())
 # Said before a yes, it makes the yes an opinion.
-_HEDGE = re.compile(r"^(?:我(?:個人|个人)?也?(?:覺得|觉得|感覺|感觉|認爲|認為|认为|看|想)|(?:個人|个人)(?:覺得|觉得|認爲|認為|认为)?|感覺|感觉|應該|应该|大概|好像|似乎|看起來|看起来|看來|看来"
+_HEDGE = re.compile(r"^(?:我(?:個人|个人)?也?(?:覺得|觉得|感覺|感觉|認爲|認為|认为|看|想(?!好))|(?:個人|个人)(?:覺得|觉得|認爲|認為|认为)?|感覺|感觉|應該|应该|大概|好像|似乎|看起來|看起来|看來|看来"
                     r"|傾向於?|倾向于?|偏向於?|偏向于|比較|比较|也許|也许|挺|蠻|蛮|還|还|更|都|也|ithink|iguess|isuppose|probably|maybe|seems|looks|たぶん|多分|아마)+")
 _FAVOUR = frozenset("""好看 合適 合适 合理 沒問題 没问题 沒意見 没意见 可行 有道理 支持 贊成 赞成 同意 fine reasonable
     いいと思う いいと思います 良いと思います 良さそう よさそう よさそうです 괜찮아요 괜찮습니다 좋을것같아요 좋은것같아요""".split())
@@ -1160,6 +1160,16 @@ class Votes:
             for ask in self._named(content["body"], states=("withdrawn",))[0]:
                 if ts >= ask["asked"] and not self.db.execute("SELECT 1 FROM asks WHERE repo=? AND number=? AND id>?", (ask["repo"], ask["number"], ask["id"])).fetchone():
                     return self._late(ask, room_id, event_id, sender, name_of(room_id, sender, content if sender.startswith("@discord_") else {}))
+        if value == "talk" and asks and not skip and self.settings.consent_hours:
+            # While an opinion waits for objections, what its writer adds makes it unclear, and what others say gives more time.
+            waiting = [ask for ask in asks if self.favour(ask)]
+            person = self.settings.person(sender)
+            asks = [ask for ask in waiting if self.standing(ask["id"]).get(person, ("",))[0] in AGREES]
+            if self._human(sender, name_of(room_id, sender, content if sender.startswith("@discord_") else {})):
+                with self.db:
+                    for ask in waiting:
+                        self._stir(ask["id"])
+            value = "unclear" if asks else value
         if not asks or value == "talk" or (skip and value == "unclear"):
             return ""
         known = {row[0] for row in self.db.execute("SELECT ask FROM votes WHERE event_id=?", (event_id,))}
@@ -1344,6 +1354,7 @@ class Votes:
             if value == vote["value"] == "yes" and text != vote["text"]:
                 # A yes stands since it was first given, but others may need the time to read its new wording.
                 with self.db:
+                    self.db.execute("UPDATE votes SET text=? WHERE event_id=? AND ask=?", (text, target, vote["ask"]))
                     self._stir(vote["ask"])
             if value != vote["value"] or value != "yes":
                 with self.db:

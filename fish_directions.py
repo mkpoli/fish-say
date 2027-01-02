@@ -50,11 +50,13 @@ class Directions:
                                    (state, fr.now_ms(), row["id"], row["state"], row["event_id"], row["since"])).rowcount:
                 sys.exit(f"not closed: direction {row['id']} changed meanwhile, look at it again")
 
-    def again(self, number: int, event_id: str, since: int, what: str) -> None:
+    def again(self, row: sqlite3.Row, event_id: str, since: int, what: str) -> None:
         """A later answer gave another direction, so the time runs from that one."""
         with self.db:
-            self.db.execute("UPDATE directions SET event_id=?, since=?, what=CASE ? WHEN '' THEN what ELSE ? END, state='waiting', changed=? WHERE id=?",
-                            (event_id, since, what, fr.clean_line(what, 200), fr.now_ms(), number))
+            if not self.db.execute("UPDATE directions SET event_id=?, since=?, what=CASE ? WHEN '' THEN what ELSE ? END, state='waiting', changed=? "
+                                   "WHERE id=? AND event_id=? AND since=? AND state IN ('waiting','told')",
+                                   (event_id, since, what, fr.clean_line(what, 200), fr.now_ms(), row["id"], row["event_id"], row["since"])).rowcount:
+                sys.exit(f"not changed: direction {row['id']} changed meanwhile, look at it again")
 
 
 def tick(store: fr.Store, settings: fv.Settings) -> None:
@@ -132,7 +134,7 @@ def cmd_direction(args: Any, cfg: Any, client: Callable[[], Any], room: Callable
     if at is not None:
         if at[0] != row["room_id"]:
             sys.exit("the later answer stands in another room")
-        found.again(row["id"], args.event, at[1], args.what or "")
+        found.again(row, args.event, at[1], args.what or "")
     elif args.done:
         if row["state"] != "told":
             sys.exit("not closed: the waiting time is not over. If the owner has decided meanwhile, close it with --drop and apply the decision")
