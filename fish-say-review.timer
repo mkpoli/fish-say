@@ -1,0 +1,10 @@
+[Unit]
+Description=Collect what was said in the chat every ten minutes
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
