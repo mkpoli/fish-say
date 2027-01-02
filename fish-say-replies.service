@@ -8,7 +8,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Restart=on-failure
 RestartSec=30
 RestartPreventExitStatus=78
-MemoryMax=128M
+MemoryMax=256M
 NoNewPrivileges=true
 
 [Install]
