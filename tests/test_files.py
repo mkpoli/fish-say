@@ -181,5 +181,88 @@ class SendTests(Folder):
         self.assertEqual((sent, uploads), ([], []))
 
 
+class BrokenOffTests(Folder):
+    """A server that posts one message for each transaction ID, and whose answer can get lost."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.posted: dict[str, dict] = {}
+        self.lost: set[int] = set()
+        self.calls = self.uploads = 0
+        state = mock.patch.dict("os.environ", {"FISH_SAY_STATE": str(self.folder / "state")})
+        state.start()
+        self.addCleanup(state.stop)
+
+    def send(self, *argv: str) -> str:
+        config = self.put("config.toml", b'[matrix]\nhomeserver = "https://matrix.example.org"\ntoken = "x"\n[model_emoji]\nenabled = false\n')
+
+        def api(client, method, path, body=None, **_):
+            self.assertEqual(method, "PUT")
+            self.calls += 1
+            txn = path.rpartition("/")[2]
+            self.posted.setdefault(txn, body)
+            if self.calls in self.lost:
+                raise TimeoutError("timed out")
+            return {"event_id": f"${list(self.posted).index(txn)}"}
+
+        def upload(client, name, mime, raw):
+            self.uploads += 1
+            return f"mxc://example.org/{self.uploads}"
+
+        with (mock.patch.object(fish_say.MatrixClient, "resolve_room", return_value="!r:example.org"), mock.patch.object(fish_say.MatrixClient, "api", api),
+              mock.patch.object(fish_say.MatrixClient, "upload", upload), mock.patch.object(sys, "stdin", io.StringIO()),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            try:
+                fish_say.main(["--config", str(config), "send", "zh", "--no-notify", *argv])
+            except SystemExit as error:
+                return str(error.code)
+        return out.getvalue()
+
+    def bodies(self) -> list[str]:
+        return [body["body"] for body in self.posted.values()]
+
+    def test_a_second_run_after_a_lost_answer_posts_nothing_twice(self) -> None:
+        argv = ["--file", str(self.put("a.txt", b"abc")), "新頁已上線"]
+        self.lost = {1}
+        self.assertIn("Run the same command again", self.send(*argv))
+        self.assertEqual(self.bodies(), ["新頁已上線"])
+        self.assertIn("$0", self.send(*argv))
+        self.assertEqual(self.bodies(), ["新頁已上線", "a.txt"])
+
+    def test_the_text_is_not_posted_again_when_only_the_file_failed(self) -> None:
+        argv = ["--file", str(self.put("a.txt", b"abc")), "x"]
+        self.lost = {2}
+        self.send(*argv)
+        self.send(*argv)
+        self.assertEqual(self.bodies(), ["x", "a.txt"])
+
+    def test_the_same_words_after_a_finished_send_are_a_new_post(self) -> None:
+        self.send("x")
+        self.send("x")
+        self.assertEqual(self.bodies(), ["x", "x"])
+
+    def test_a_changed_file_and_a_late_second_run_are_new(self) -> None:
+        self.lost = {1, 2}
+        self.send("--file", str(self.put("a.txt", b"abc")))
+        self.send("--file", str(self.put("a.txt", b"abd")))
+        self.assertEqual(self.bodies(), ["a.txt", "a.txt"])
+        now = fish_say.fish_replies.now_ms()
+        with mock.patch.object(fish_say.fish_replies, "now_ms", return_value=now + 1_260_000):
+            self.send("--file", str(self.put("a.txt", b"abd")))
+        self.assertEqual(len(self.posted), 3)
+
+    def test_two_equal_files_in_one_post_both_go(self) -> None:
+        path = str(self.put("a.txt", b"abc"))
+        self.send("--file", path, "--file", path)
+        self.assertEqual(self.bodies(), ["a.txt", "a.txt"])
+
+    def test_it_sends_when_the_record_cannot_be_kept(self) -> None:
+        with mock.patch.object(fish_say.fish_replies, "Store", side_effect=OSError("full")):
+            self.send("x")
+            self.lost = {2}
+            self.assertIn("Look in the room", self.send("y"))
+        self.assertEqual(self.bodies(), ["x", "y"])
+
+
 if __name__ == "__main__":
     unittest.main()

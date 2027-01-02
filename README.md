@@ -80,6 +80,8 @@ fish-say inbox --unread     # every tab's unread answers, left unread
 fish-say listen --dry-run   # one pass over the rooms that sends, types and saves nothing
 ```
 
+When the server gives no answer to a send, the message may have arrived all the same. Run the same command again within 20 minutes: what has arrived is not posted twice.
+
 - **What counts:** replies to the post, replies further down its thread, bridge replies that quote it as text, and `--topic` phrases. Edits, repeated copies, accounts in `ignored_senders` and names ending in `(bot)` do not. The first start begins from the present.
 - **When it is told:** once the tab has been idle for two looks with an empty input box, with all waiting answers in one notice, up to `per_hour`. A closed tab's answers go to `coordinator`, or stay in the inbox.
 - **Untrusted text:** the notice never contains chat text or member names. The inbox quotes them, without control characters or account IDs of the usual bridges (QQ, Discord, Telegram, IRC, WeCom, WeChat, Signal, WhatsApp, Slack).

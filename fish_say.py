@@ -25,6 +25,7 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import datetime
+import hashlib
 import html
 import http.client
 import json
@@ -1406,6 +1407,18 @@ def read_places(path: Path) -> list[dict]:
     return items
 
 
+def message_keys(room_id: str, payloads: list[dict], files: list[bytes]) -> list[str]:
+    """One key for each message of a send, the same when the command is run again: an upload gets a new address each time,
+    and the mark for the chat bot depends on whether the listener runs. `files` holds what the last messages carry."""
+    keys: list[str] = []
+    for payload, data in zip(payloads, [b""] * (len(payloads) - len(files)) + files, strict=True):
+        kept = {name: value for name, value in payload.items() if name not in ("url", fish_replies.RELAY_KEY)}
+        text = json.dumps([room_id, kept, hashlib.sha256(data).hexdigest()], sort_keys=True, ensure_ascii=False)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        keys.append(f"{digest}-{sum(key.startswith(digest) for key in keys)}")
+    return keys
+
+
 def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None = None,
              sent: Callable[[str], None] | None = None) -> None:
     client = client or MatrixClient(cfg)
@@ -1662,9 +1675,21 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
         with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
             _, alias, name = client.room_meta(rid)
             room_name = name or alias or args.room
-    for payload in payloads:
-        txn = uuid.uuid4().hex
-        res = client.api("PUT", f"/_matrix/client/v3/rooms/{rq}/send/m.room.message/{txn}", payload) or {}
+    # Also without a tab to notify, a second run must be recognised.
+    files = [*(path.read_bytes() for path in image_paths), *(document.data for document in documents)]
+    sends, messages, txns = store, message_keys(rid, payloads, files), [uuid.uuid4().hex for _ in payloads]
+    try:
+        sends = sends or fish_replies.Store(fish_replies.state_dir() / "replies.db")
+        txns = sends.begin_send(messages)
+    except (OSError, sqlite3.Error):
+        sends = None
+    for payload, txn in zip(payloads, txns, strict=True):
+        try:
+            res = client.api("PUT", f"/_matrix/client/v3/rooms/{rq}/send/m.room.message/{txn}", payload) or {}
+        except (OSError, http.client.HTTPException) as error:
+            sys.exit(f"no answer from the server ({type(error).__name__}); the message may have arrived. " + (
+                f"Run the same command again within {fish_replies.UNFINISHED_SECONDS // 60} minutes: what has arrived is not posted twice"
+                if sends else "Look in the room before you send it again"))
         eid = res.get("event_id", "")
         print(f"https://matrix.to/#/{rid}/{eid}")
         if store is not None and origin is not None and eid:
@@ -1674,6 +1699,9 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
                 print(f"answers to this post will not be reported: {error}", file=sys.stderr)
         if sent is not None and eid:
             sent(eid)
+    if sends is not None:
+        with contextlib.suppress(sqlite3.Error):
+            sends.end_send(messages)
 
 
 def main(argv: list[str] | None = None) -> None:
