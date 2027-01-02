@@ -20,12 +20,15 @@ class VoteCountingTest(unittest.TestCase):
     def test_an_opinion_told_to_be_a_vote_is_found_in_each_language(self):
         for text in ("收到，作／做记一票「分」，谢谢您！", "好的，這就算您一票", "記作一票", "已計入1票", "您這一票收到了", "1票として数えました", "한 표로 기록했습니다",
                      "I counted that as one vote", "Noted as your vote", "Your opinion counts as a vote.", "Your vote has been counted", "收到，您的意見已計入贊成票。",
-                     "不錯，這就記一票", "您的一票已記", "đã ghi một phiếu"):
+                     "不錯，這就記一票", "您的一票已記", "您的意見已記為支持票。",
+                     "I am noting your opinion as a vote.", "I counted your opinion as a vote for not merging.",
+                     "I counted your opinion as one vote but have not changed anything yet.", "您的意見已記作一票支持不同的方案。", "不同意見也記一票", "đã ghi một phiếu"):
             self.assertTrue(fish_say.find_counted_opinion(text), text)
 
     def test_other_words_pass(self):
         for text in ("知道了，這就按您說的分開", "她說「記一票」", "> 记一票\n知道了", "一票難求", "這張郵票是1票", "賛成は1人で十分", "a note about the vote", "投票還開着", "每人投一票。", "I did not count your opinion as a vote.", "您的意見不會記作一票", "1票として数えません", "計票還沒結束",
-                     "The listener counts one vote for each person", "投下您的一票", "記一下這個字",
+                     "The listener counts one vote for each person", "投下您的一票", "每人計一票。", "Each ballot counts as one vote.",
+                     "I no longer count your opinion as a vote.", "한 표로 기록하지 마세요.", "她說「先寫「分開」，再記一票」。", "記一下這個字",
                      "One yes from a member of 3 days or more is enough"):
             self.assertEqual(fish_say.find_counted_opinion(text), [], text)
 

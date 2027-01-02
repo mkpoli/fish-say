@@ -625,21 +625,30 @@ def refuse_taiwan_wording(text: str, cfg: Config, way_out: str = "") -> None:
 
 # An opinion counted aloud. What a question itself says of its votes is another matter: that is not about what somebody said.
 _COUNTED_RE = re.compile(
-    r"[記记算計计加添](?:[作做為为成上下入了您你妳的這这該该此]|進|进){0,3}(?:[一1１]\s?[張张]?\s?(?:贊成|赞成|反對|反对|同意)?|(?:贊成|赞成|反對|反对|同意))票"
+    r"[記记算計计加添](?:[作做為为成上下入了您你妳的這这該该此]|進|进){0,3}(?:[一1１]\s?[張张]?\s?(?:贊成|赞成|反對|反对|同意|支持)?|(?:贊成|赞成|反對|反对|同意|支持))票"
     r"|[您你妳][的這这]{0,2}[一1１]\s?票(?:已經|已经|已|也)?(?:收到|[記记算計计])"
     r"|[1１一]\s?票(?:として|と(?:して)?(?:数え|記録|カウント)|を?(?:入れ|記録|カウント|追加|いただき))"
     r"|(?:한|1|一)\s?[표票](?:로|를|을)?\s?(?:記錄|計算|追加|기록|계산|집계|셈|세|추가|반영)"
-    r"|\b(?:count|note|record|log|register)(?:s|d|ed|ing|ged|ging)?\b[^.!?,;\n]{0,40}\bas (?:a|an|one|1|your) (?:\w+ )?vote\b"
+    r"|\b(?:count(?:s|ed|ing)?|not(?:e|es|ed|ing)|record(?:s|ed|ing)?|log(?:s|ged|ging)?|register(?:s|ed|ing)?)\b[^.!?,;\n]{0,40}\bas (?:a|an|one|1|your) (?:\w+ )?vote\b"
     r"|\b(?:counted|noted|recorded|logged|registered) your (?:\w+ )?vote\b|\byour (?:\w+ )?vote (?:is|was|has been) (?:counted|noted|recorded|logged|registered)\b"
     r"|\b(?:ghi|tính|đếm)\b[^.!?\n]{0,15}\b(?:một|1) phiếu", re.IGNORECASE)
 _CLAUSE_RE = re.compile(r"[，,。.!！?？;；、\n]+")
-_NEGATED_RE = re.compile(r"[不沒没別别未勿]|ません|ない|않|안\s|\bnot\b|n['’]t\b|\bnever\b|không|đừng", re.IGNORECASE)
+# What stands before the counting and takes it back, or makes it a rule for everybody.
+_NOT_COUNTED_RE = re.compile(r"(?:不(?![同錯错])|沒(?!問)|没(?!问)|[別别未勿每]|\bnot\b|n['’]t\b|\bnever\b|\bno longer\b|\beach\b|\bevery\b|không|đừng|chưa|mỗi|各自|一人|1人|한\s?사람|마다)"
+                             r"(?:(?!\bbut\b|但|而是).)*$", re.IGNORECASE)
+# In Japanese and Korean the verb is taken back after it.
+_NOT_AFTER_RE = re.compile(r"^.{0,8}?(?:ません|ない|ず(?:に|、|$)|지\s?(?:않|마|못)|안\s)")
 
 
 def find_counted_opinion(text: str) -> list[str]:
     """Words that tell a member their opinion was taken down as a vote, outside quotations."""
-    clauses = _CLAUSE_RE.split(_SAID_RE.sub(" ", text))
-    return list(dict.fromkeys(match[0] for clause in clauses if not _NEGATED_RE.search(clause) for match in _COUNTED_RE.finditer(clause)))
+    for _ in range(8):  # a quotation may hold another
+        before, text = text, _SAID_RE.sub(" ", text)
+        if text == before:
+            break
+    return list(dict.fromkeys(
+        match[0] for clause in _CLAUSE_RE.split(text) for match in _COUNTED_RE.finditer(clause)
+        if not _NOT_COUNTED_RE.search(clause[:match.start()]) and not _NOT_AFTER_RE.search(clause[match.end():])))
 
 
 def find_locale_yuxi(text: str) -> list[str]:
