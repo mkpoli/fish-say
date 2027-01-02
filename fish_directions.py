@@ -43,10 +43,9 @@ class Directions:
     def rows(self, *states: str) -> list[sqlite3.Row]:
         return self.db.execute(f"SELECT * FROM directions WHERE state IN ({','.join('?' * len(states))}) ORDER BY id", states).fetchall()
 
-    def move(self, number: int, state: str, *, only: str = "") -> bool:
+    def move(self, number: int, state: str) -> None:
         with self.db:
-            return self.db.execute("UPDATE directions SET state=?, changed=? WHERE id=?" + (" AND state=?" if only else ""),
-                                   (state, fr.now_ms(), number, *([only] if only else []))).rowcount > 0
+            self.db.execute("UPDATE directions SET state=?, changed=? WHERE id=?", (state, fr.now_ms(), number))
 
     def again(self, number: int, event_id: str, since: int, what: str) -> None:
         """A later answer gave another direction, so the time runs from that one."""
@@ -63,11 +62,14 @@ def tick(store: fr.Store, settings: fv.Settings) -> None:
     for row in found.rows("waiting"):
         if fv.active_hours(store.db, row["room_id"], row["since"], fr.now_ms(), settings) < settings.consent_hours:
             continue
-        # Told before it is marked: after a crash between the two the tab hears it twice.
+        # The mark and the notice are kept together, by the end of `tell_tab`, and only for the answer whose time was counted.
+        if not store.db.execute("UPDATE directions SET state='told', changed=? WHERE id=? AND state='waiting' AND event_id=? AND since=?",
+                                (fr.now_ms(), row["id"], row["event_id"], row["since"])).rowcount:
+            store.db.commit()
+            continue
         store.tell_tab(fr.Origin(row["pane"], row["session"], row["tab"]), f"direction {row['id']}",
                        f"The waiting time of direction {row['id']} is over. Read what was said since: fish-say direction {row['id']} . If nobody objects, "
                        f"apply it, report it, and close it: fish-say direction {row['id']} --done . Answer an objection with evidence first.")
-        found.move(row["id"], "told", only="waiting")
 
 
 def _place(client: Any, own: str, event_id: str, room: str) -> tuple[str, int]:

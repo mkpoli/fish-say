@@ -38,6 +38,9 @@ import fish_replies as fr
 
 HOUR = 3_600_000
 DAY = 24 * HOUR
+QUARTER = HOUR // 4
+# Answers that may let a merge through, each only under the conditions of a yes.
+AGREES = ("yes", "favour")
 # What a waking hour counts in which nobody spoke.
 STILL = 0.25
 DEFAULT_SETTINGS = Path.home() / ".config" / "fish-say" / "votes.toml"
@@ -140,8 +143,7 @@ class Settings:
         return settings
 
     def quiet(self, ms: int) -> bool:
-        hour = datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).hour + self.utc_offset_hours
-        hour %= 24
+        hour = (ms / HOUR + self.utc_offset_hours) % 24
         if self.quiet_from <= self.quiet_until:
             return self.quiet_from <= hour < self.quiet_until
         return hour >= self.quiet_from or hour < self.quiet_until
@@ -211,8 +213,11 @@ def read_answer(text: str, names: tuple[str, ...] = ()) -> str:
         bare = _PARTICLES.sub("", _HEDGE.sub("", part))
         # 「應該是」 tells what somebody takes for a fact.
         return bare != "是" and any(word in table for word in (part, bare) for table in (_YES, _THANKS, _FAVOUR))
+
+    def thanks(part: str) -> bool:
+        return any(word in _ONLY_THANKS for word in (part, _PARTICLES.sub("", part), _PARTICLES.sub("", _HEDGE.sub("", part))))
     # Thanks alone may be for the work.
-    if (favours(whole) or all(map(favours, words))) and not all(known(word, _ONLY_THANKS) for word in [whole, *words][1:]):
+    if (favours(whole) or all(map(favours, words))) and not (thanks(whole) or all(map(thanks, words))):
         return "favour"
     return "unclear"
 
@@ -271,13 +276,14 @@ def talk_table(db: sqlite3.Connection) -> None:
 def active_hours(db: sqlite3.Connection, room_id: str, since: int, now: int, settings: Settings) -> float:
     """Waiting time as the people of a room live through it: an hour in which a member spoke counts whole, a still one a
     quarter, and the quiet hours of the night nothing."""
-    since = max(since, now - 30 * DAY)
     spoken = {row[0] for row in db.execute("SELECT hour FROM talk_hours WHERE room_id=? AND hour>=?", (room_id, since // HOUR))}
-    passed, hour = 0.0, since // HOUR
-    while hour * HOUR < now:
-        if not settings.quiet(hour * HOUR):
-            passed += (min(now, (hour + 1) * HOUR) - max(since, hour * HOUR)) / HOUR * (1 if hour in spoken else STILL)
-        hour += 1
+    # In quarters of an hour, since the night of some time zones begins within an hour of the clock.
+    passed, quarter = 0.0, since // QUARTER
+    while quarter * QUARTER < now:
+        if not settings.quiet(quarter * QUARTER):
+            part = min(now, (quarter + 1) * QUARTER) - max(since, quarter * QUARTER)
+            passed += part / HOUR * (1 if quarter // 4 in spoken else STILL)
+        quarter += 1
     return passed
 
 
@@ -652,6 +658,7 @@ class Votes:
                 event_id TEXT NOT NULL, ask INTEGER NOT NULL, posting INTEGER NOT NULL, account TEXT NOT NULL,
                 name TEXT NOT NULL, value TEXT NOT NULL, text TEXT NOT NULL, counted INTEGER NOT NULL,
                 PRIMARY KEY(event_id, ask));
+            CREATE TABLE IF NOT EXISTS stirred(ask INTEGER PRIMARY KEY, ts INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS sent_at(event_id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS known_since(account TEXT PRIMARY KEY, day INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS allowed(
@@ -908,7 +915,7 @@ class Votes:
             target = str(event.get("redacts") or content.get("redacts") or "")
             with self.db:
                 # As in `_removed`, only its writer takes an objection back.
-                shown = self.db.execute("DELETE FROM earlier_answers WHERE event_id=? AND counted=0 AND (account=? OR value='yes')",
+                shown = self.db.execute("DELETE FROM earlier_answers WHERE event_id=? AND counted=0 AND (account=? OR value IN ('yes','favour'))",
                                         (target, sender)).rowcount
             if not self._removed(sender, target) and not shown:
                 self._hold(room_id, event, name_of, target)
@@ -1097,7 +1104,7 @@ class Votes:
             return [ask for ask in self.asks(*states) if (ask["repo"], ask["number"]) in pulls
                     or (ask["state"] == "asking" and self._same(fr._plain(quoted).rstrip("…."), fr._plain(ask["text"])))], value
         asks = [ask for ask in self.asks(*states) if ask["id"] in fits and ask["state"] != "asking"]
-        return asks, "unclear" if value == "yes" and asks and len(fits) > 1 else value
+        return asks, "unclear" if value in AGREES and asks and len(fits) > 1 else value
 
     def _fits(self, quoted: str) -> set[int]:
         """The questions, also those that are over, whose post begins with the quoted text."""
@@ -1135,14 +1142,14 @@ class Votes:
                                     (event_id, sender, text)).fetchone()):
             # An answer that was edited into a refusal unheard holds every question it names, as in `_edited`.
             asks, value = self._named(content["body"], "no")
-        asks = [ask for ask in asks if ts >= ask["asked"] and (value != "yes" or self._seen(ask, ts)) and not (skip and skip(ask, value))]
+        asks = [ask for ask in asks if ts >= ask["asked"] and (value not in AGREES or self._seen(ask, ts)) and not (skip and skip(ask, value))]
         earlier = self._earlier(content)
         elsewhere = earlier if earlier and not self._carries(*earlier) else None
         if (elsewhere and value != "no" and elsewhere[1]["id"] in [ask["id"] for ask in asks] and not self.db.execute(
                 "SELECT 1 FROM votes WHERE event_id=? AND ask=?", (event_id, elsewhere[1]["id"])).fetchone()):
             asks = [ask for ask in asks if ask["id"] != elsewhere[1]["id"]]
             name = name_of(room_id, sender, content if sender.startswith("@discord_") else {})
-            if value == "yes" and self._human(sender, name) and not self._show_earlier(*elsewhere, event_id, sender, name, value, text):
+            if value in AGREES and self._human(sender, name) and not self._show_earlier(*elsewhere, event_id, sender, name, value, text):
                 return self._hear_named(room_id, event, name_of, skip)
         if not asks and not skip and not elsewhere and value in ("yes", "no"):
             # The number of a question that was withdrawn, and not asked again since.
@@ -1268,7 +1275,7 @@ class Votes:
             with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
                 self._hear_named(room_id, event, name_of,
                                  lambda ask, value, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
-                                 ts < answered.get((ask["id"], who, value), 0) + (value == "yes"))
+                                 ts < answered.get((ask["id"], who, "yes" if value in AGREES else value), 0) + (value in AGREES))
 
     def _hold(self, room_id: str, event: dict[str, Any], name_of: Callable[..., str], *about: Any) -> None:
         """Keep an event for ten minutes: it may concern a question on its way out, whose number is known only
@@ -1321,9 +1328,9 @@ class Votes:
                 if said in ("yes", "no") and vote["ask"] in [ask["id"] for ask in asks]:
                     value = said
             named = [ask["id"] for ask in self._named(body)[0]] if read_named(fr.split_quote(body)[1], self._repos(), self.names)[0] else []
-            if value == "yes" and not ((vote["may_agree"] or vote["ask"] in named) and self._seen(self.ask(vote["ask"]), ts)):
+            if value in AGREES and not ((vote["may_agree"] or vote["ask"] in named) and self._seen(self.ask(vote["ask"]), ts)):
                 value = "unclear"
-            if value == "yes" and vote["value"] != "yes" and not self._agreed_to(target, self.ask(vote["ask"])):
+            if value in AGREES and vote["value"] not in AGREES and not self._agreed_to(target, self.ask(vote["ask"])):
                 # The refusal held this question by its number; the post it replies to showed another change.
                 value = "unclear"
                 self._tell(self.ask(vote["ask"]), "had an objection, written as an answer to an earlier posting with another change, that "
@@ -1351,15 +1358,20 @@ class Votes:
                 self._record(more, target, sender, votes[0]["name"], said, text, self._sure(body))
         return "vote"
 
+    def _stir(self, ask: int) -> None:
+        """Something changed about the answers to a question, so the time for objections to an opinion runs anew."""
+        self.db.execute("INSERT OR REPLACE INTO stirred VALUES(?,?)", (ask, fr.now_ms()))
+
     def _removed(self, sender: str, target: str) -> bool:
         votes = self.db.execute("SELECT * FROM votes WHERE event_id=? AND removed=0", (target,)).fetchall()
         for vote in votes:
             # An objection stays until the person who made it takes it back; a moderator cannot do so for them.
-            if vote["value"] != "yes" and sender != vote["account"]:
+            if vote["value"] not in AGREES and sender != vote["account"]:
                 self.log("removal ignored", vote["ask"], account=vote["account"], value=vote["value"])
                 continue
             with self.db:
                 self.db.execute("UPDATE votes SET removed=1, text='' WHERE event_id=? AND ask=?", (target, vote["ask"]))
+                self._stir(vote["ask"])
             self.log("removed", vote["ask"], account=vote["account"], value=vote["value"])
         if votes:
             return True
@@ -1496,16 +1508,7 @@ class Votes:
         count = len(against) + len(self.refused_unasked(ask))
         if count:
             return "no", f"{count} open objection{'s' if count > 1 else ''}", 0
-        counted: list[tuple[str, int, set[str], set[str]]] = []
-        for entry in sorted(standing.values(), key=lambda entry: entry[1]):
-            if entry[0] != "yes" or not any(self.settled_member(account) for account in entry[2]):
-                continue
-            # One name on two platforms is most likely one person, so it does not make a second vote.
-            platforms = {account.split("_", 1)[0] if "_" in account else "@" for account in entry[2]}
-            if any(entry[3] & other[3] and platforms.isdisjoint(
-                    {account.split("_", 1)[0] if "_" in account else "@" for account in other[2]}) for other in counted):
-                continue
-            counted.append(entry)
+        counted = self._people(standing, ("yes",))
         first = min((entry[1] for entry in counted), default=0)
         if len(counted) >= self.settings.yes_needed:
             return "yes", f"{len(counted)} yes, no open objection", first
@@ -1518,14 +1521,30 @@ class Votes:
             return "open", f"an opinion in favour; {passed:.1f} of {hours:g} active hours passed without an objection", 0
         return "open", f"{len(counted)} of {self.settings.yes_needed} yes needed", first
 
+    def _people(self, standing: Mapping[str, tuple[str, int, set[str], set[str]]], values: tuple[str, ...]) -> list[tuple[str, int, set[str], set[str]]]:
+        """Those whose present answer is one of `values` and who have been in the rooms long enough."""
+        counted: list[tuple[str, int, set[str], set[str]]] = []
+        for entry in sorted(standing.values(), key=lambda entry: entry[1]):
+            if entry[0] not in values or not any(self.settled_member(account) for account in entry[2]):
+                continue
+            # One name on two platforms is most likely one person, so it does not make a second vote.
+            platforms = {account.split("_", 1)[0] if "_" in account else "@" for account in entry[2]}
+            if any(entry[3] & other[3] and platforms.isdisjoint(
+                    {account.split("_", 1)[0] if "_" in account else "@" for account in other[2]}) for other in counted):
+                continue
+            counted.append(entry)
+        return counted
+
     def favour(self, ask: sqlite3.Row, standing: Mapping[str, tuple[str, int, set[str], set[str]]] | None = None) -> int:
-        """Since when an opinion in favour waits for objections, or 0 without one. Every later answer starts the time anew,
-        also one that is not clear."""
-        standing = self.standing(ask["id"]) if standing is None else standing
-        if not self.settings.consent_hours or not any(
-                entry[0] in ("favour", "yes") and any(self.settled_member(account) for account in entry[2]) for entry in standing.values()):
+        """Since when opinions in favour, as many as yes votes are needed, wait for objections; 0 without them. Every later
+        answer starts the time anew, also one that is not clear, and so does the end of an objection."""
+        if not self.settings.consent_hours:
             return 0
-        return max(vote["ts"] for vote in self.votes(ask["id"]) if not vote["removed"])
+        standing = self.standing(ask["id"]) if standing is None else standing
+        if len(self._people(standing, AGREES)) < self.settings.yes_needed:
+            return 0
+        stirred = self.db.execute("SELECT ts FROM stirred WHERE ask=?", (ask["id"],)).fetchone()
+        return max([stirred["ts"] if stirred else 0, *(vote["ts"] for vote in self.votes(ask["id"]))])
 
     def same_version(self, ask: sqlite3.Row, pull: Pull) -> bool:
         return pull.head == ask["head"] or (pull.base == ask["base"] and self.github.carries(
@@ -1606,13 +1625,13 @@ class Votes:
                 del self._unmarked[number]
                 self.say(f"the post of question {number} does not say that it is over: {type(error).__name__}")
 
-    def talked(self, room_id: str, event: Mapping[str, Any]) -> None:
+    def talked(self, room_id: str, event: Mapping[str, Any], name_of: Callable[[str, str, Any], str]) -> None:
         """Note when somebody last wrote in a room, the bots too. An edit is no new talk."""
         ts = event.get("origin_server_ts")
         if event.get("type") in ("m.room.message", "m.sticker") and "m.new_content" not in event["content"] and isinstance(ts, int):
-            profile = event["content"].get("com.beeper.per_message_profile")
-            name = str(profile.get("displayname") or "") if isinstance(profile, dict) else ""
-            if 0 < ts <= fr.now_ms() and self._human(str(event.get("sender") or ""), name):
+            sender = str(event.get("sender") or "")
+            if (0 < ts <= fr.now_ms() and not self.db.execute("SELECT 1 FROM talk_hours WHERE room_id=? AND hour=?", (room_id, ts // HOUR)).fetchone()
+                    and self._human(sender) and self._human(sender, name_of(room_id, sender, event["content"]))):
                 with self.db:
                     self.db.execute("INSERT OR IGNORE INTO talk_hours VALUES(?,?)", (room_id, ts // HOUR))
             self._talk[room_id] = max(self._talk.get(room_id, 0), min(ts, fr.now_ms()))
@@ -1629,6 +1648,9 @@ class Votes:
         if time.monotonic() - self._tried.get(number, -1e9) < 120:
             return
         verdict, why, first = self.tally(ask)
+        if verdict == "no" and self.settings.consent_hours:
+            with self.db:
+                self._stir(number)
         if ask["state"] == "approved":
             if verdict == "no" or (verdict == "open" and ask["result"] != "settled by the coordinator"):
                 if self.move(number, "open", why):

@@ -36,7 +36,7 @@ class Opinions(Base):
             self.assertEqual(fv.read_answer(text), "favour", text)
         for text in ("可以", "好的，謝謝", "ok", "👍"):
             self.assertEqual(fv.read_answer(text), "yes", text)
-        for text in ("謝謝", "辛苦了 🎉", "這是什麼", "可以嗎", "我覺得可以嗎", "隨便", "準備加更多資料", "我看", "應該", "應該是", "好像是的"):
+        for text in ("謝謝", "辛苦了 🎉", "Thank you!", "cảm ơn", "還謝謝", "這是什麼", "可以嗎", "我覺得可以嗎", "隨便", "準備加更多資料", "我看", "應該", "應該是", "好像是的"):
             self.assertEqual(fv.read_answer(text), "unclear", text)
         for text in ("我覺得不好", "看起來不行", "感覺還是不要"):
             self.assertEqual(fv.read_answer(text), "no", text)
@@ -75,7 +75,7 @@ class Opinions(Base):
         self.hear(message("$a", "我覺得可以", to="$q"))
         self.talk(2)
         self.hear(message("$b", "不要", to="$q", sender=SECOND))
-        self.talk(6)
+        self.talk(4)
         self.assertEqual(self.votes.ask(self.q)["state"], "open")
         self.hear(removal("$b", SECOND))
         self.talk(4)
@@ -136,6 +136,66 @@ class Opinions(Base):
         self.hear(message("$m", "今天天氣"))
         self.assertEqual(fv.active_hours(self.store.db, ROOM, since, end, self.settings), 1)
         self.assertEqual(fv.active_hours(self.store.db, "!other:x", since, end, self.settings), 0.25)
+
+
+    def again(self, same):
+        """The question asked anew, with another change or the same."""
+        self.github.same = same
+        newer = self.question("$q2", diff="diff" if same else "other")
+        return newer
+
+    def test_an_objection_reworded_after_the_change_became_another_lets_nothing_through(self):
+        newer = self.again(False)
+        self.hear(message("$a", "#7 不要", to="$q"))
+        self.hear(edit("$a", "looks good"))
+        self.talk(8)
+        self.assertNotEqual(self.votes.ask(newer)["state"], "approved")
+
+    def test_a_quotation_that_fits_two_postings_lets_nothing_through(self):
+        newer = self.again(False)
+        with mock.patch.object(self.votes, "_fits", lambda quoted: {self.q, newer}):
+            asks, value = self.votes._quoted("新的頁面", "favour", ("open",))
+        self.assertEqual(([ask["id"] for ask in asks], value), ([newer], "unclear"))
+
+    def test_as_many_people_are_needed_as_for_a_yes(self):
+        self.make(consent_hours=4, yes_needed=2)
+        self.hear(message("$a", "可以", to="$q"))
+        self.talk(6, sender=MEMBER)
+        self.assertEqual(self.votes.ask(self.q)["state"], "open")
+        self.hear(message("$b", "我覺得可以", to="$q", sender=SECOND))
+        self.talk(4)
+        self.assertEqual(self.tick(1), "approved")
+
+    def test_the_time_runs_anew_from_the_end_of_an_objection(self):
+        self.hear(message("$a", "我覺得可以", to="$q"), message("$b", "不要", to="$q", sender=SECOND))
+        self.talk(5)
+        self.hear(removal("$b", SECOND))
+        self.assertEqual(self.tick(1), "open")
+        self.talk(3)
+        self.assertEqual(self.tick(1), "open")
+        self.talk(2)
+        self.assertEqual(self.tick(1), "approved")
+
+    def test_an_opinion_deleted_by_a_moderator_no_longer_counts(self):
+        self.hear(message("$a", "我覺得可以", to="$q"))
+        self.hear(removal("$a", "@moderator:example.org"))
+        self.talk(8)
+        self.assertEqual(self.votes.ask(self.q)["state"], "open")
+
+    def test_a_bot_known_by_its_name_in_the_room_is_no_talk(self):
+        self.client.answers["@helper:example.org"] = "Helper (bot)"
+        since = self.now
+        self.hear(message("$h", "今天天氣", sender="@helper:example.org"))
+        self.assertEqual(fv.active_hours(self.store.db, ROOM, since, since + fv.HOUR, self.settings), 0.25)
+
+    def test_the_night_begins_within_an_hour_where_the_time_zone_says_so(self):
+        india = dataclasses.replace(self.settings, utc_offset_hours=5.5)
+        start = self.now // fv.DAY * fv.DAY + 18 * fv.HOUR  # 23:30 there
+        self.assertEqual(fv.active_hours(self.store.db, ROOM, start, start + fv.HOUR, india), 0.125)
+
+    def test_a_long_wait_comes_to_its_end(self):
+        slow = dataclasses.replace(self.settings, quiet_from=20, quiet_until=8)
+        self.assertGreaterEqual(fv.active_hours(self.store.db, ROOM, self.now, self.now + 40 * fv.DAY, slow), 100)
 
 
 class Data(Base):
@@ -200,6 +260,26 @@ class Data(Base):
         self.assertEqual(len(self.notices()), 1)
         self.pass_hours(13)
         self.assertEqual(len(self.notices()), 2)
+
+    def test_an_answer_given_while_the_time_was_counted_is_not_told_as_over(self):
+        self.run_it(room="zh", event="$answer", what="split the two")
+        count = fv.active_hours
+
+        def meanwhile(*args):
+            passed = count(*args)
+            fd.Directions(self.store.db).again(1, "$later", self.now, "")
+            return passed
+        with mock.patch.object(fv, "active_hours", meanwhile):
+            self.pass_hours(25)
+        self.assertEqual((self.state(), self.notices()), ("waiting", []))
+
+    def test_a_fault_here_does_not_stop_the_listener(self):
+        said = []
+        self.listener.say = said.append
+        with mock.patch.object(fd, "tick", side_effect=fr.SchemaError("table directions lacks since")), \
+                mock.patch.object(self.listener, "cycle"), mock.patch.object(self.votes, "catch_up", return_value=True):
+            self.listener.run(once=True)
+        self.assertTrue(any("directions" in line for line in said), said)
 
     def test_what_is_refused(self):
         for given in ({"event": "$answer", "what": "x"}, {"event": "$answer", "room": "zh"}):
