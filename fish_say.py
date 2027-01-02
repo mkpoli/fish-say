@@ -132,6 +132,7 @@ class Config:
     # Optional guardrails (all off by default for generic open-source use)
     reject_cantonese: bool = False
     reject_taiwan_wording: bool = False
+    reject_vote_counting: bool = False
     require_multilingual_announcements: bool = False
     single_lang_aliases: frozenset[str] = frozenset({"zh", "ja", "ko", "vi", "en"})
     enforce_chinese_reply_courtesy: bool = False
@@ -224,6 +225,7 @@ def load_config(config_path: Path | None = None, env: Mapping[str, str] | None =
         max_length=max_length,
         tz=tz,
         reject_cantonese=bool(guard_cfg.get("reject_cantonese", False)),
+        reject_vote_counting=bool(guard_cfg.get("reject_vote_counting", False)),
         reject_taiwan_wording=bool(guard_cfg.get("reject_taiwan_wording", False)),
         require_multilingual_announcements=bool(guard_cfg.get("require_multilingual_announcements", False)),
         single_lang_aliases=single_lang,
@@ -619,6 +621,20 @@ def refuse_taiwan_wording(text: str, cfg: Config, way_out: str = "") -> None:
             f"refusing Taiwan wording ({'; '.join(f'{found} -> {instead}' for found, instead in hits)}): Chinese posts use the "
             f"words of the mainland, in Traditional too. Put a name or a member's own words in quotation marks or 《》{way_out}"
         )
+
+
+# An opinion counted aloud. What a question itself says of its votes is another matter: that is not about what somebody said.
+_COUNTED_RE = re.compile(
+    r"(?:[記记算計计投加添][作做為为成上下入了您你妳的這这該该此]{0,3}|[您你妳][的這这]?)[一1１]\s?[票]"
+    r"|[1１一]\s?票(?:として|と(?:して)?(?:数え|記録|カウント)|を?(?:入れ|記録|カウント|追加|いただき))"
+    r"|(?:한|1|一)\s?[표票](?:로|를|을)?\s?(?:記錄|計算|追加|기록|계산|집계|셈|세|추가|반영)"
+    r"|\b(?:count|counted|counting|note|noted|record|recorded|log|logged|register|registered)\b[^.!?\n]{0,25}\b(?:a|an|one|1|your) (?:\w+ )?vote\b"
+    r"|\b(?:ghi|tính|đếm)\b[^.!?\n]{0,15}\b(?:một|1) phiếu", re.IGNORECASE)
+
+
+def find_counted_opinion(text: str) -> list[str]:
+    """Words that tell a member their opinion was taken down as a vote, outside quotations."""
+    return list(dict.fromkeys(match[0] for match in _COUNTED_RE.finditer(_SAID_RE.sub(" ", text))))
 
 
 def find_locale_yuxi(text: str) -> list[str]:
@@ -1436,6 +1452,10 @@ def cmd_send(args: argparse.Namespace, cfg: Config, client: MatrixClient | None 
             )
     if body and not args.force:
         refuse_taiwan_wording(body, cfg, ", or pass --force")
+    counted = find_counted_opinion(body) if cfg.reject_vote_counting and not args.force else []
+    if counted:
+        sys.exit(f"refusing {', '.join(counted)}: an opinion is not one vote among others. Say 知道了 and what is done with it now, such as "
+                 "知道了，這就按您說的分開; say what happens next only when it is true. --force lets a quotation through")
     if body and not args.allow_yuxi and not args.force:
         yuxi_hits = find_locale_yuxi(body)
         if yuxi_hits:

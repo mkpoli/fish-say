@@ -15,6 +15,19 @@ import state_folder  # noqa: F401
 import fish_say
 
 
+
+class VoteCountingTest(unittest.TestCase):
+    def test_an_opinion_told_to_be_a_vote_is_found_in_each_language(self):
+        for text in ("收到，作／做记一票「分」，谢谢您！", "好的，這就算您一票", "記作一票", "已計入1票", "您這一票收到了", "1票として数えました", "한 표로 기록했습니다",
+                     "I counted that as one vote", "Noted as your vote", "đã ghi một phiếu"):
+            self.assertTrue(fish_say.find_counted_opinion(text), text)
+
+    def test_other_words_pass(self):
+        for text in ("知道了，這就按您說的分開", "她說「記一票」", "> 记一票\n知道了", "一票難求", "這張郵票是1票", "賛成は1人で十分", "a note about the vote", "投票還開着", "記一下這個字",
+                     "One yes from a member of 3 days or more is enough"):
+            self.assertEqual(fish_say.find_counted_opinion(text), [], text)
+
+
 class TestModelDetection(unittest.TestCase):
     def test_explicit_overrides(self) -> None:
         self.assertEqual(fish_say.detect_model(explicit="ds"), "deepseek")
