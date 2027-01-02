@@ -672,14 +672,17 @@ class Watch:
         if time.monotonic() < self._next:
             return
         self._next = time.monotonic() + WATCH_SECONDS
-        try:
-            self._tick()
-        except Exception as error:  # Replies and votes go on whatever happens here.
-            self.say(f"review: {type(error).__name__}: {fr.clean_line(str(error), 120)}")
+        for check in (self._reading, self._owners):
+            try:
+                check()
+            except Exception as error:  # Replies and votes go on whatever happens here.
+                self.say(f"review: {type(error).__name__}: {fr.clean_line(str(error), 120)}")
 
-    def _tick(self) -> None:
-        gone = self.gone()
+    def _reading(self) -> None:
         self._report("review_told", self.wrong(), SEEN_SECONDS, "The regular reading of the chat needs a hand:", " Look: fish-say review status .")
+
+    def _owners(self) -> None:
+        gone = self.gone()
         if gone is not None:
             self._report("owners_told", gone, GONE_SECONDS, "Failures and work of members for these repositories come to you:",
                          " Name another tab in config.toml ([findings.owners], [member_jobs.projects]) and have the fish-say tab restart the listener.")
@@ -690,7 +693,7 @@ class Watch:
             return {}
         try:
             agents = self.herdr.agents()
-            return {f"owner:{tab}": f"{', '.join(repos)} (no tab {tab})." for tab, repos in self.owners.items()
+            return {f"owner:{tab}": f"{', '.join(repos)} (no single tab {tab} with an agent)." for tab, repos in self.owners.items()
                     if fr.find_agent(tab, agents, self.herdr.tab_labels) is None}
         except fr.HerdrError:
             return None
@@ -705,10 +708,11 @@ class Watch:
             able = []
             with contextlib.suppress(fr.HerdrError):
                 able = coordinators(self.settings, self.herdr)
-            if not able:
-                return  # It is told once one of them is there.
-            self.store.tell_tab(fr.Origin(str(able[0].get("pane_id") or ""), fr._session_of(able[0]), "review"), "review", text)
-            self.say(f"review: {text}")
+            if able:
+                self.store.tell_tab(fr.Origin(str(able[0].get("pane_id") or ""), fr._session_of(able[0]), "review"), "review", text)
+                self.say(f"review: {text}")
+            else:
+                new = []  # It is told once one of them is there.
         self.store.set(**{setting: json.dumps(sorted(told | set(new)))})
 
     def wrong(self) -> dict[str, str]:

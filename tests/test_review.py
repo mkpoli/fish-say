@@ -651,7 +651,7 @@ class WatchTests(Case):
         self.assertEqual(self.owned(50), [])
         told = self.owned(30)
         self.assertEqual(len(told), 1)
-        self.assertIn("site, tool (no tab gone-tab)", told[0])
+        self.assertIn("site, tool (no single tab gone-tab with an agent)", told[0])
         self.assertNotIn("here", told[0])
         self.assertEqual(len(self.owned(300)), 1)
         # While the tabs cannot be listed nothing is known, and nothing is said again afterwards.
@@ -662,6 +662,20 @@ class WatchTests(Case):
         self.owned(10)
         self.watch.owners = {"gone-tab": ["site"]}
         self.assertEqual(len(self.owned(90)), 2)
+
+    def test_one_that_came_back_while_nobody_could_be_told_is_told_again_later(self):
+        self.watch.owners = {"a": ["first"]}
+        self.assertEqual(len(self.owned(90)), 1)
+        self.watch.owners = {"b": ["second"]}  # a is back, b is gone
+        with mock.patch.object(rv, "coordinators", return_value=[]):
+            self.owned(90)
+        self.watch.owners = {"a": ["first"]}
+        self.assertEqual(len(self.owned(90)), 2)
+
+    def test_owners_are_looked_at_when_the_record_of_the_reading_is_broken(self):
+        self.watch.owners = {"a": ["first"]}
+        with mock.patch.object(self.watch, "wrong", side_effect=rv.sqlite3.DatabaseError("malformed")):
+            self.assertEqual(len(self.owned(90)), 1)
 
     def test_quiet_while_all_is_well_or_nothing_was_started(self):
         self.assertEqual(self.look(20), [])
