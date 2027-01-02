@@ -60,6 +60,8 @@ DEAD_MS = HOUR
 ROOM_MS = HOUR
 OPEN_MS = 12 * HOUR
 SEEN_SECONDS = 15 * 60
+# A tab may be closed for a while and come back under its name.
+GONE_SECONDS = 3600
 LISTENER_MS = 30 * MINUTE
 WATCH_SECONDS = 5 * 60
 DAY, HOURS = "day", "hours"
@@ -655,39 +657,63 @@ def tick(archive: Archive, settings: Settings, client: Any, store: fr.Store, her
 
 
 class Watch:
-    """Run by the listener: says once for each cause that the timer is dead, a room fails or a batch lies unread."""
+    """Run by the listener: says once for each cause that the timer is dead, a room fails or a batch lies unread, and that the tab
+    which owns a repository is gone, so that its failures and work fall to the coordinator."""
 
     def __init__(self, store: fr.Store, settings: Settings, herdr: fr.Herdr, *, path: Path | None = None,
-                 say: Callable[[str], None] = lambda text: print(text, flush=True)) -> None:
+                 owners: Mapping[str, Iterable[str]] | None = None, say: Callable[[str], None] = lambda text: print(text, flush=True)) -> None:
+        """`owners` holds the repositories of each tab."""
         self.store, self.settings, self.herdr, self.path, self.say = store, settings, herdr, path or file(), say
+        self.owners = {tab: sorted(set(repos)) for tab, repos in (owners or {}).items()}
         self._next = 0.0
-        self._first: dict[str, float] = {}
+        self._first: dict[str, dict[str, float]] = {}
 
     def tick(self) -> None:
         if time.monotonic() < self._next:
             return
         self._next = time.monotonic() + WATCH_SECONDS
-        try:
-            self._tick()
-        except Exception as error:  # Replies and votes go on whatever happens here.
-            self.say(f"review: {type(error).__name__}: {fr.clean_line(str(error), 120)}")
+        for check in (self._reading, self._owners):
+            try:
+                check()
+            except Exception as error:  # Replies and votes go on whatever happens here.
+                self.say(f"review: {type(error).__name__}: {fr.clean_line(str(error), 120)}")
 
-    def _tick(self) -> None:
-        wrong = self.wrong()
+    def _reading(self) -> None:
+        self._report("review_told", self.wrong(), SEEN_SECONDS, "The regular reading of the chat needs a hand:", " Look: fish-say review status .")
+
+    def _owners(self) -> None:
+        gone = self.gone()
+        if gone is not None:
+            self._report("owners_told", gone, GONE_SECONDS, "Failures and work of members for these repositories come to you:",
+                         " Name another tab in config.toml ([findings.owners], [member_jobs.projects]) and have the fish-say tab restart the listener.")
+
+    def gone(self) -> dict[str, str] | None:
+        """The owning tabs that are not there, or None when that cannot be told now."""
+        if not self.owners:
+            return {}
+        try:
+            agents = self.herdr.agents()
+            return {f"owner:{tab}": f"{', '.join(repos)} (no single tab {tab} with an agent)." for tab, repos in self.owners.items()
+                    if fr.find_agent(tab, agents, self.herdr.tab_labels) is None}
+        except fr.HerdrError:
+            return None
+
+    def _report(self, setting: str, wrong: Mapping[str, str], wait: float, before: str, after: str) -> None:
         now = time.monotonic()
-        self._first = {cause: self._first.get(cause, now) for cause in wrong}
-        told = set(json.loads(self.store.setting("review_told") or "[]")) & set(wrong)
-        new = [cause for cause in wrong if cause not in told and now - self._first[cause] >= SEEN_SECONDS]
+        first = self._first[setting] = {cause: self._first.get(setting, {}).get(cause, now) for cause in wrong}
+        told = set(json.loads(self.store.setting(setting) or "[]")) & set(wrong)
+        new = [cause for cause in wrong if cause not in told and now - first[cause] >= wait]
         if new:
-            text = "The regular reading of the chat needs a hand: " + " ".join(wrong[cause] for cause in new) + " Look: fish-say review status ."
+            text = f"{before} {' '.join(wrong[cause] for cause in new)}{after}"
             able = []
             with contextlib.suppress(fr.HerdrError):
                 able = coordinators(self.settings, self.herdr)
-            if not able:
-                return  # It is told once one of them is there.
-            self.store.tell_tab(fr.Origin(str(able[0].get("pane_id") or ""), fr._session_of(able[0]), "review"), "review", text)
-            self.say(f"review: {text}")
-        self.store.set(review_told=json.dumps(sorted(told | set(new))))
+            if able:
+                self.store.tell_tab(fr.Origin(str(able[0].get("pane_id") or ""), fr._session_of(able[0]), "review"), "review", text)
+                self.say(f"review: {text}")
+            else:
+                new = []  # It is told once one of them is there.
+        self.store.set(**{setting: json.dumps(sorted(told | set(new)))})
 
     def wrong(self) -> dict[str, str]:
         """What is wrong now, by cause. Nothing is, before the reading was ever started."""

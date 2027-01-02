@@ -643,6 +643,40 @@ class WatchTests(Case):
             self.now += 5 * rv.MINUTE
         return [row["notice"] for row in self.store.waiting()]
 
+    def owned(self, minutes):
+        return [text for text in self.look(minutes) if "repositories come to you" in text]
+
+    def test_a_tab_that_owns_something_and_is_gone_is_told_once_after_an_hour(self):
+        self.watch.owners = {"gone-tab": ["site", "tool"], "w1:p1": ["here"]}
+        self.assertEqual(self.owned(50), [])
+        told = self.owned(30)
+        self.assertEqual(len(told), 1)
+        self.assertIn("site, tool (no single tab gone-tab with an agent)", told[0])
+        self.assertNotIn("here", told[0])
+        self.assertEqual(len(self.owned(300)), 1)
+        # While the tabs cannot be listed nothing is known, and nothing is said again afterwards.
+        with mock.patch.object(self.watch.herdr, "tab_labels", side_effect=fr.HerdrError("down")):
+            self.owned(120)
+        self.assertEqual(len(self.owned(120)), 1)
+        self.watch.owners = {"w1:p1": ["site"]}
+        self.owned(10)
+        self.watch.owners = {"gone-tab": ["site"]}
+        self.assertEqual(len(self.owned(90)), 2)
+
+    def test_one_that_came_back_while_nobody_could_be_told_is_told_again_later(self):
+        self.watch.owners = {"a": ["first"]}
+        self.assertEqual(len(self.owned(90)), 1)
+        self.watch.owners = {"b": ["second"]}  # a is back, b is gone
+        with mock.patch.object(rv, "coordinators", return_value=[]):
+            self.owned(90)
+        self.watch.owners = {"a": ["first"]}
+        self.assertEqual(len(self.owned(90)), 2)
+
+    def test_owners_are_looked_at_when_the_record_of_the_reading_is_broken(self):
+        self.watch.owners = {"a": ["first"]}
+        with mock.patch.object(self.watch, "wrong", side_effect=rv.sqlite3.DatabaseError("malformed")):
+            self.assertEqual(len(self.owned(90)), 1)
+
     def test_quiet_while_all_is_well_or_nothing_was_started(self):
         self.assertEqual(self.look(20), [])
         self.path = Path(self.folder.name) / "none.db"

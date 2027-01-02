@@ -122,7 +122,7 @@ fish-say review tick --dry-run --since 6h --now    # a run that saves nothing an
 - **Collecting:** every ten minutes, forward from a stored position in each room, with no limit on the number of messages. A page and the position after it are written in one transaction, so a crash leaves neither a hole nor a second copy. A room that fails keeps its position and holds up no other. A room joined later begins at the last good run.
 - **Telling:** one idle tab gets the number and size of the batch, and no word from the chat. Two hours later it is reminded, and two hours after that the next tab is told; a closed tab's batch goes on at once. Nothing new means no notice, and nothing is ever posted to a room.
 - **Closing:** `done` is refused until every part was printed and the note names every room. An open batch is never dropped.
-- **Watching:** the listener tells a coordinator once for each cause when no run has succeeded for an hour, a room has failed for an hour, or a batch has been open for twelve. The timer does the same for a listener that has stopped.
+- **Watching:** the listener tells a coordinator once for each cause when no run has succeeded for an hour, a room has failed for an hour, or a batch has been open for twelve. The timer does the same for a listener that has stopped. A tab named in `[findings.owners]` or `[member_jobs.projects]` that has been gone for an hour is told as well, with its repositories.
 - **Keeping:** the text lies in `~/.local/state/fish-say/review.db` for 30 days after it was read. What a member takes back is removed at the next run.
 
 ## Asking members about a merge
