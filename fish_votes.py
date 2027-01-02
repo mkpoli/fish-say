@@ -38,6 +38,8 @@ import fish_replies as fr
 
 HOUR = 3_600_000
 DAY = 24 * HOUR
+# What a waking hour counts in which nobody spoke.
+STILL = 0.25
 DEFAULT_SETTINGS = Path.home() / ".config" / "fish-say" / "votes.toml"
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 PR_RE = re.compile(r"(?:https://github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/pull/|#)(\d+)/?")
@@ -99,6 +101,8 @@ class Settings:
     quiet_until: int = 8
     utc_offset_hours: float = 9
     remind_hours: float = 24
+    # Active hours after which an opinion in favour that nobody objects to decides. 0: never.
+    consent_hours: float = 0
     names: tuple[str, ...] = ()
     accounts: frozenset[str] = frozenset()
     by_hand: Mapping[str, str] = dataclasses.field(default_factory=dict)
@@ -129,6 +133,8 @@ class Settings:
         settings = cls(**raw)
         if not settings.server or any(not REPO_RE.fullmatch(repo) for repo in {*settings.repos, *settings.by_hand}):
             raise ValueError(f"{path.name}: server and owner/name repositories are required")
+        if not 0 <= settings.consent_hours <= 100:
+            raise ValueError(f"{path.name}: consent_hours is a number of hours, up to 100")
         if settings.yes_needed < 1 or settings.active_days < 1 or settings.objection_minutes < 0:
             raise ValueError(f"{path.name}: yes_needed and active_days start at 1")
         return settings
@@ -151,6 +157,13 @@ _YES = frozenset("""可以 可 好 好的 行 同意 贊成 赞成 支持 合 �
     네 예 좋아 좋아요 좋습니다 찬성 찬성합니다 được đồngý ok的 okok""".split())
 _THANKS = frozenset("""謝謝 谢谢 多謝 多谢 辛苦 辛苦了 很好 真好 不錯 不错 厲害 厉害 太好了 棒 很棒 讚 赞 thanks thankyou thx great nice good
     goodwork ありがとう ありがとうございます お疲れ様 감사합니다 고마워요 cảmơn 🐳 🎉 🙏 😄 😊""".split())
+_ONLY_THANKS = frozenset("""謝謝 谢谢 多謝 多谢 辛苦 辛苦了 thanks thankyou thx ありがとう ありがとうございます お疲れ様 감사합니다 고마워요 cảmơn
+    🐳 🎉 🙏 😄 😊""".split())
+# Said before a yes, it makes the yes an opinion.
+_HEDGE = re.compile(r"^(?:我(?:個人|个人)?也?(?:覺得|觉得|感覺|感觉|認爲|認為|认为|看|想)|(?:個人|个人)(?:覺得|觉得|認爲|認為|认为)?|感覺|感觉|應該|应该|大概|好像|似乎|看起來|看起来|看來|看来"
+                    r"|傾向於?|倾向于?|偏向於?|偏向于|比較|比较|也許|也许|挺|蠻|蛮|還|还|更|都|也|ithink|iguess|isuppose|probably|maybe|seems|looks|たぶん|多分|아마)+")
+_FAVOUR = frozenset("""好看 合適 合适 合理 沒問題 没问题 沒意見 没意见 可行 有道理 支持 贊成 赞成 同意 fine reasonable
+    いいと思う いいと思います 良いと思います 良さそう よさそう よさそうです 괜찮아요 괜찮습니다 좋을것같아요 좋은것같아요""".split())
 _NO = re.compile(r"^\W*[不否](?:\W|$)|不要(?!緊|紧)|不用|不必|不了|先停|暫停|暂停|停止|駁回|驳回|異議|异议|否決|否决|拒絕|拒绝|不可以|不行|不好|不同意|不贊成|不赞成|不支持|不合|不是|不能|不想|不該|不该|(?<![特分區区識识類类性個个])[別别](?!的)|先等|等等|暫緩|暂缓|反對|反对|勿"
                  r"|[👎❌🛑⛔🚫🙅✋]|\bno\b|\bnope\b|\bnot\b|\bdon.?t\b|\bwait\b|\bnever\b|\bhold\b|\bstop\b|\breject|\bveto|\bpause\b|\bcan.?t\b|\bcannot\b|\bwon.?t\b|\bagainst\b|\bobject|いいえ|待って|ストップ|いらない|だめ|ダメ|駄目|反対|やめ|しない|안돼|안\s돼|반대|보류|중단|아뇨|dừng|chờ|đừng|아니|không", re.IGNORECASE)
 _NOT_NO = re.compile(r"不錯|不错|不是問題|不是问题|\bno problem\b|\bwhy not\b", re.IGNORECASE)
@@ -166,8 +179,8 @@ _PARTICLES = re.compile(r"(?<=.)[啦吧呀啊的哦喔噢呢了哈嗯]+$")
 
 
 def read_answer(text: str, names: tuple[str, ...] = ()) -> str:
-    """`yes`, `no`, `change` (a yes with a condition) or `unclear`. A yes needs every part of the message
-    to be a known yes or thanks; anything that sounds like a refusal is a no."""
+    """`yes`, `no`, `change` (a yes with a condition), `favour` (an opinion for it that is not quite a yes) or `unclear`.
+    A yes needs every part of the message to be a known yes or thanks; anything that sounds like a refusal is a no."""
     rest = fr.left_out(text)
     if rest is not None:
         # A line the fish need not read agrees to nothing, and its note is no refusal.
@@ -193,6 +206,14 @@ def read_answer(text: str, names: tuple[str, ...] = ()) -> str:
         return "yes"
     if any(known(word, _YES) or word.startswith(("可以", "同意", "好的")) for word in words) and _CHANGE.search(text):
         return "change"
+
+    def favours(part: str) -> bool:
+        bare = _PARTICLES.sub("", _HEDGE.sub("", part))
+        # 「應該是」 tells what somebody takes for a fact.
+        return bare != "是" and any(word in table for word in (part, bare) for table in (_YES, _THANKS, _FAVOUR))
+    # Thanks alone may be for the work.
+    if (favours(whole) or all(map(favours, words))) and not all(known(word, _ONLY_THANKS) for word in [whole, *words][1:]):
+        return "favour"
     return "unclear"
 
 
@@ -238,6 +259,26 @@ def read_named(text: str, repos: frozenset[str], names: tuple[str, ...] = ()) ->
 def read_reaction(key: str) -> str:
     plain = re.sub(r"[\ufe00-\ufe0f\U0001f3fb-\U0001f3ff]", "", key)
     return {"👍": "yes", **dict.fromkeys("👎❌🛑⛔🚫🙅✋", "no")}.get(plain, "")
+
+
+# --- active hours --------------------------------------------------------------------------------
+
+
+def talk_table(db: sqlite3.Connection) -> None:
+    fr.make_tables(db, "CREATE TABLE IF NOT EXISTS talk_hours(room_id TEXT NOT NULL, hour INTEGER NOT NULL, PRIMARY KEY(room_id, hour)) WITHOUT ROWID;")
+
+
+def active_hours(db: sqlite3.Connection, room_id: str, since: int, now: int, settings: Settings) -> float:
+    """Waiting time as the people of a room live through it: an hour in which a member spoke counts whole, a still one a
+    quarter, and the quiet hours of the night nothing."""
+    since = max(since, now - 30 * DAY)
+    spoken = {row[0] for row in db.execute("SELECT hour FROM talk_hours WHERE room_id=? AND hour>=?", (room_id, since // HOUR))}
+    passed, hour = 0.0, since // HOUR
+    while hour * HOUR < now:
+        if not settings.quiet(hour * HOUR):
+            passed += (min(now, (hour + 1) * HOUR) - max(since, hour * HOUR)) / HOUR * (1 if hour in spoken else STILL)
+        hour += 1
+    return passed
 
 
 # --- what is said in the room --------------------------------------------------------------------
@@ -620,6 +661,7 @@ class Votes:
                 result TEXT NOT NULL DEFAULT '', told TEXT NOT NULL DEFAULT '', decided INTEGER NOT NULL DEFAULT 0,
                 say TEXT NOT NULL DEFAULT '', UNIQUE(event_id, repo, number));
         """)
+        talk_table(self.db)
         self._widen_votes()
         # Those that ended shortly before a restart: writing the same line twice changes nothing.
         self._unmarked = {row["id"]: time.monotonic() for row in self.db.execute(
@@ -793,7 +835,7 @@ class Votes:
 
     def _says(self, words: str, ask: sqlite3.Row) -> str:
         """What words said to one question mean for it, also when they name it by a number that no open question has."""
-        value = read_answer(words, self.names)
+        value = self.reads(words)
         if value != "unclear":
             return value
         named, said = read_named(words, self._repos(), self.names)
@@ -929,7 +971,7 @@ class Votes:
             if kind == "m.reaction":
                 value = read_reaction(str(relates.get("key") or ""))
             else:
-                value = read_answer(fr.split_quote(str(content.get("body") or ""))[1], self.names) if content.get("msgtype") == "m.text" else ""
+                value = self.reads(fr.split_quote(str(content.get("body") or ""))[1]) if content.get("msgtype") == "m.text" else ""
             if value not in ("yes", "no", "change"):
                 return ""
             return self._late(ask, room_id, ask["event_id"] if kind == "m.reaction" else event_id, sender,
@@ -945,7 +987,7 @@ class Votes:
                 return ""
         else:
             _, body = fr.split_quote(str(content.get("body") or ""))
-            value = read_answer(body, self.names) if content.get("msgtype") == "m.text" else "unclear"
+            value = self.reads(body) if content.get("msgtype") == "m.text" else "unclear"
             text = fr.clean_text(body)
             if value == "unclear" and (heard := self._hear_named(room_id, event, name_of)):
                 return heard
@@ -973,8 +1015,12 @@ class Votes:
                 self.db.execute("INSERT OR IGNORE INTO clarified VALUES(?,?)", once)
         return "vote"
 
+    def reads(self, text: str) -> str:
+        value = read_answer(text, self.names)
+        return "unclear" if value == "favour" and not self.settings.consent_hours else value
+
     def refuses(self, text: str) -> bool:
-        return read_answer(text, self.names) == "no"
+        return self.reads(text) == "no"
 
     def _moment(self) -> int:
         """Now, and later than every moment given before, so that answers keep the order they were heard in."""
@@ -1028,7 +1074,7 @@ class Votes:
         quoted, words = fr.split_quote(body)
         named, said = read_named(words, self._repos(), self.names)
         if not named and quoted:
-            return self._quoted(quoted, value or read_answer(words, self.names), states)
+            return self._quoted(quoted, value or self.reads(words), states)
         value = value or said
         asks: dict[int, sqlite3.Row] = {}
         waiting = self.asks(*states) if named else []
@@ -1084,7 +1130,7 @@ class Votes:
             return ""
         asks, value = self._named(content["body"])
         text = fr.clean_text(fr.split_quote(content["body"])[1])
-        if (skip and value == "unclear" and read_answer(fr.split_quote(content["body"])[1], self.names) == "no"
+        if (skip and value == "unclear" and self.reads(fr.split_quote(content["body"])[1]) == "no"
                 and self.db.execute("SELECT 1 FROM votes WHERE event_id=? AND account=? AND (text<>? OR value='no') AND removed<>1",
                                     (event_id, sender, text)).fetchone()):
             # An answer that was edited into a refusal unheard holds every question it names, as in `_edited`.
@@ -1269,7 +1315,7 @@ class Votes:
         plain = isinstance(fresh, dict) and fresh.get("msgtype") == "m.text"
         text = fr.clean_text(fr.split_quote(body)[1])
         for vote in votes:
-            value = read_answer(fr.split_quote(body)[1], self.names) if plain else "unclear"
+            value = self.reads(fr.split_quote(body)[1]) if plain else "unclear"
             if value == "unclear" and plain:
                 asks, said = self._named(body)
                 if said in ("yes", "no") and vote["ask"] in [ask["id"] for ask in asks]:
@@ -1295,7 +1341,7 @@ class Votes:
                     self._pass_on(self.ask(vote["ask"]), vote, passed, text)
         if plain and isinstance(ts, int) and all(vote["removed"] != 1 for vote in votes):
             # A refusal holds every question it names, as it does in a new message.
-            whole = "no" if read_answer(fr.split_quote(body)[1], self.names) == "no" else ""
+            whole = "no" if self.reads(fr.split_quote(body)[1]) == "no" else ""
             asks, said = self._named(body, whole)
             taken, shown = ({row[0] for row in self.db.execute(f"SELECT ask FROM {table} WHERE event_id=?", (target,))}
                             for table in ("votes", "earlier_answers"))
@@ -1366,8 +1412,8 @@ class Votes:
     # -- counting
 
     def standing(self, ask: int) -> dict[str, tuple[str, int, set[str], set[str]]]:
-        """Each person's present answer: (`yes` or `no`, since when, accounts, names). Unclear words after a
-        yes suspend it; after a no they change nothing."""
+        """Each person's present answer: (`yes`, `no` or `favour`, since when, accounts, names). Unclear words
+        after a yes suspend it; after a no they change nothing. An opinion in favour changes neither."""
         now: dict[str, tuple[str, int, set[str], set[str]]] = {}
         for vote in self.votes(ask):
             if vote["removed"]:
@@ -1376,7 +1422,9 @@ class Votes:
             before, since, accounts, names = now.get(person, ("", 0, set(), set()))
             value = "no" if vote["value"] == "change" else vote["value"]
             if value == "unclear":
-                value = "" if before == "yes" else before
+                value = before if before == "no" else ""
+            elif value == "favour" and before in ("yes", "no"):
+                value = before
             accounts, names = accounts | {vote["account"]}, names | ({vote["name"].casefold()} if vote["name"] else set())
             now[person] = (value, since if value == before else vote["ts"], accounts, names)
         return now
@@ -1440,7 +1488,7 @@ class Votes:
     def tally(self, ask: sqlite3.Row) -> tuple[str, str, int]:
         """(`yes`, `no` or `open`, why, when the first counted yes came)."""
         standing = self.standing(ask["id"])
-        owners = [entry for entry in standing.values() if entry[2] & self.settings.owners and entry[0]]
+        owners = [entry for entry in standing.values() if entry[2] & self.settings.owners and entry[0] in ("yes", "no")]
         if owners:
             decided = max(owners, key=lambda entry: entry[1])
             return decided[0], "the owner decided", 0
@@ -1461,7 +1509,23 @@ class Votes:
         first = min((entry[1] for entry in counted), default=0)
         if len(counted) >= self.settings.yes_needed:
             return "yes", f"{len(counted)} yes, no open objection", first
+        favour = self.favour(ask, standing)
+        if favour:
+            hours = self.settings.consent_hours
+            passed = active_hours(self.db, ask["room_id"], favour, fr.now_ms(), self.settings)
+            if passed >= hours:
+                return "yes", f"an opinion in favour, and no objection in {hours:g} active hours", favour
+            return "open", f"an opinion in favour; {passed:.1f} of {hours:g} active hours passed without an objection", 0
         return "open", f"{len(counted)} of {self.settings.yes_needed} yes needed", first
+
+    def favour(self, ask: sqlite3.Row, standing: Mapping[str, tuple[str, int, set[str], set[str]]] | None = None) -> int:
+        """Since when an opinion in favour waits for objections, or 0 without one. Every later answer starts the time anew,
+        also one that is not clear."""
+        standing = self.standing(ask["id"]) if standing is None else standing
+        if not self.settings.consent_hours or not any(
+                entry[0] in ("favour", "yes") and any(self.settled_member(account) for account in entry[2]) for entry in standing.values()):
+            return 0
+        return max(vote["ts"] for vote in self.votes(ask["id"]) if not vote["removed"])
 
     def same_version(self, ask: sqlite3.Row, pull: Pull) -> bool:
         return pull.head == ask["head"] or (pull.base == ask["base"] and self.github.carries(
@@ -1546,6 +1610,11 @@ class Votes:
         """Note when somebody last wrote in a room, the bots too. An edit is no new talk."""
         ts = event.get("origin_server_ts")
         if event.get("type") in ("m.room.message", "m.sticker") and "m.new_content" not in event["content"] and isinstance(ts, int):
+            profile = event["content"].get("com.beeper.per_message_profile")
+            name = str(profile.get("displayname") or "") if isinstance(profile, dict) else ""
+            if 0 < ts <= fr.now_ms() and self._human(str(event.get("sender") or ""), name):
+                with self.db:
+                    self.db.execute("INSERT OR IGNORE INTO talk_hours VALUES(?,?)", (room_id, ts // HOUR))
             self._talk[room_id] = max(self._talk.get(room_id, 0), min(ts, fr.now_ms()))
 
     def _may_remind(self, ask: sqlite3.Row, now: int) -> bool:
@@ -1590,6 +1659,9 @@ class Votes:
                 self._tell(ask, "is approved by the members' vote under the owner's rules. "
                                 f"Run fish-say merge-check {number} and merge exactly the commit it names, then deploy, check "
                                 "the live site, report with a screenshot as a reply to the question, clean up and take your next item.")
+            return
+        if verdict == "open" and self.favour(ask):
+            # Somebody has answered, and the time for others runs.
             return
         waited = self.settings.remind_hours * HOUR
         if not ask["reminded"]:

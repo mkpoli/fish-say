@@ -1102,6 +1102,8 @@ class Listener:
         self.say(f"{len(ids)} item(s) to {pane}: {result}")
 
     def run(self, once: bool = False) -> None:
+        import fish_directions  # which needs this module first
+
         self.store.recover()
         failures = 0
         pruned = 0.0
@@ -1115,6 +1117,7 @@ class Listener:
                     # Only after a sync that succeeded, so a late objection has been read.
                     if self.votes.caught_up or self.votes.catch_up(self._name):
                         self.votes.tick()
+                        fish_directions.tick(self.store, self.votes.settings)
                         if self.allowed:
                             self.allowed.tick()
             except (ListenError, sqlite3.OperationalError) as error:
