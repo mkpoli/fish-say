@@ -224,7 +224,7 @@ def read_answer(text: str, names: tuple[str, ...] = ()) -> str:
 
 def read_named(text: str, repos: frozenset[str], names: tuple[str, ...] = ()) -> tuple[set[tuple[str, int]], str]:
     """The pull requests a message names, as (repository or nothing, number), and what it says of all of them:
-    a plain `yes` or `no`, `unclear` when such words come mixed, with a condition or as a question, or `talk`."""
+    a plain `yes` or `no`, `favour`, `unclear` when such words come mixed, with a condition or as a question, or `talk`."""
     text = unicodedata.normalize("NFKC", fr.clean_text(text)).casefold()
     for repo in sorted(repos):
         owner, name = (re.escape(part) for part in repo.casefold().split("/"))
@@ -254,9 +254,9 @@ def read_named(text: str, repos: frozenset[str], names: tuple[str, ...] = ()) ->
     agrees = any(word in _YES or _PARTICLES.sub("", word) in _YES or word.startswith(("可以", "同意", "好的")) for word in words)
     if _ASKING.search(rest):
         return named, "unclear" if agrees or value == "no" else "talk"
-    if value == "yes" and any(glued):
+    if value in AGREES and any(glued):
         return named, "talk"
-    if value == "yes" or (value == "no" and not agrees):
+    if value in AGREES or (value == "no" and not agrees):
         return named, value
     return named, "unclear" if value in ("no", "change") else "talk"
 
@@ -845,9 +845,9 @@ class Votes:
         value = self.reads(words)
         if value != "unclear":
             return value
-        named, said = read_named(words, self._repos(), self.names)
+        named, said = self._reads_named(words)
         ours = {("", ask["number"]), (ask["repo"].casefold(), ask["number"]), (ask["repo"].casefold().split("/")[1], ask["number"])}
-        return said if said in ("yes", "no") and named & ours else value
+        return said if said in ("no", *AGREES) and named & ours else value
 
     def _show_earlier(self, old: sqlite3.Row, new: sqlite3.Row, event_id: str, sender: str, name: str, value: str, text: str) -> bool:
         """Keep an answer to an earlier posting that showed another change, for the coordinator. It is no vote. False
@@ -1026,6 +1026,10 @@ class Votes:
         value = read_answer(text, self.names)
         return "unclear" if value == "favour" and not self.settings.consent_hours else value
 
+    def _reads_named(self, words: str) -> tuple[set[tuple[str, int]], str]:
+        named, said = read_named(words, self._repos(), self.names)
+        return named, "talk" if said == "favour" and not self.settings.consent_hours else said
+
     def refuses(self, text: str) -> bool:
         return self.reads(text) == "no"
 
@@ -1079,7 +1083,7 @@ class Votes:
         fits another question as well, since it may never be posted. It takes no yes, which can be for the version before.
         `value` is the answer when it is known already."""
         quoted, words = fr.split_quote(body)
-        named, said = read_named(words, self._repos(), self.names)
+        named, said = self._reads_named(words)
         if not named and quoted:
             return self._quoted(quoted, value or self.reads(words), states)
         value = value or said
@@ -1251,12 +1255,13 @@ class Votes:
                 target = relates["event_id"] if relates.get("rel_type") == "m.replace" else event["event_id"]
                 key = (target, event["sender"])
                 written[key] = max(ts, written.get(key, 0))
-        # When each person last answered: any answer outdates an earlier yes, but unclear and deleted words leave an earlier no.
+        # When each person last answered: any answer outdates an earlier yes, but unclear and deleted
+        # words and an opinion in favour leave an earlier no.
         answered: dict[tuple[int, str, str], int] = {}
         for ask in waiting:
             for vote in self.votes(ask["id"]):
                 said = written.get((vote["event_id"], vote["account"]), vote["ts"])
-                for value in ("yes",) if vote["value"] == "unclear" or vote["removed"] == 1 else ("yes", "no"):
+                for value in ("yes",) if vote["value"] in ("unclear", "favour") or vote["removed"] == 1 else ("yes", "no"):
                     whose = (ask["id"], self.settings.person(vote["account"]), value)
                     answered[whose] = max(said, answered.get(whose, 0))
         # Each message once, in its last wording and at the time of that wording. Newest first within a room, so
@@ -1325,7 +1330,7 @@ class Votes:
             value = self.reads(fr.split_quote(body)[1]) if plain else "unclear"
             if value == "unclear" and plain:
                 asks, said = self._named(body)
-                if said in ("yes", "no") and vote["ask"] in [ask["id"] for ask in asks]:
+                if said in ("no", *AGREES) and vote["ask"] in [ask["id"] for ask in asks]:
                     value = said
             named = [ask["id"] for ask in self._named(body)[0]] if read_named(fr.split_quote(body)[1], self._repos(), self.names)[0] else []
             if value in AGREES and not ((vote["may_agree"] or vote["ask"] in named) and self._seen(self.ask(vote["ask"]), ts)):
@@ -1336,6 +1341,10 @@ class Votes:
                 self._tell(self.ask(vote["ask"]), "had an objection, written as an answer to an earlier posting with another change, that "
                                                   "was reworded into a yes. It does not count. The coordinator decides whether it matters.",
                            coordinator=True)
+            if value == vote["value"] == "yes" and text != vote["text"]:
+                # A yes stands since it was first given, but others may need the time to read its new wording.
+                with self.db:
+                    self._stir(vote["ask"])
             if value != vote["value"] or value != "yes":
                 with self.db:
                     # A rewritten objection stands again after the coordinator overruled the earlier wording.
@@ -1352,9 +1361,9 @@ class Votes:
             asks, said = self._named(body, whole)
             taken, shown = ({row[0] for row in self.db.execute(f"SELECT ask FROM {table} WHERE event_id=?", (target,))}
                             for table in ("votes", "earlier_answers"))
-            more = [ask for ask in asks if ts >= ask["asked"] and (said != "yes" or self._seen(ask, ts)) and ask["id"] not in taken
+            more = [ask for ask in asks if ts >= ask["asked"] and (said not in AGREES or self._seen(ask, ts)) and ask["id"] not in taken
                     and (said == "no" or (ask["id"] not in shown and self._agreed_to(target, ask)))]
-            if more and said in ("yes", "no"):
+            if more and said in ("no", *AGREES):
                 self._record(more, target, sender, votes[0]["name"], said, text, self._sure(body))
         return "vote"
 

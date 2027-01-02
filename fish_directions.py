@@ -43,9 +43,12 @@ class Directions:
     def rows(self, *states: str) -> list[sqlite3.Row]:
         return self.db.execute(f"SELECT * FROM directions WHERE state IN ({','.join('?' * len(states))}) ORDER BY id", states).fetchall()
 
-    def move(self, number: int, state: str) -> None:
+    def close(self, row: sqlite3.Row, state: str) -> None:
+        """Only as it was looked at: another answer may have changed it meanwhile."""
         with self.db:
-            self.db.execute("UPDATE directions SET state=?, changed=? WHERE id=?", (state, fr.now_ms(), number))
+            if not self.db.execute("UPDATE directions SET state=?, changed=? WHERE id=? AND state=? AND event_id=? AND since=?",
+                                   (state, fr.now_ms(), row["id"], row["state"], row["event_id"], row["since"])).rowcount:
+                sys.exit(f"not closed: direction {row['id']} changed meanwhile, look at it again")
 
     def again(self, number: int, event_id: str, since: int, what: str) -> None:
         """A later answer gave another direction, so the time runs from that one."""
@@ -133,9 +136,9 @@ def cmd_direction(args: Any, cfg: Any, client: Callable[[], Any], room: Callable
     elif args.done:
         if row["state"] != "told":
             sys.exit("not closed: the waiting time is not over. If the owner has decided meanwhile, close it with --drop and apply the decision")
-        found.move(row["id"], "done")
+        found.close(row, "done")
     elif args.drop:
-        found.move(row["id"], "dropped")
+        found.close(row, "dropped")
     print(line(found.get(row["id"])))
     row = found.get(row["id"])
     later = store.db.execute("SELECT DISTINCT r.id FROM replies r JOIN links l ON l.post_id=r.post_id WHERE l.event_id=? AND r.ts>=? AND r.event_id<>? ORDER BY r.id",

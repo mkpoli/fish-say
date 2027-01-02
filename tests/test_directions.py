@@ -8,6 +8,7 @@ from unittest import mock
 
 from test_replies import BOT, IDS, ROOM, SESSION
 from test_votes import MEMBER, OWNER, SECOND, Base, edit, message, reaction, removal
+import fish_allow
 import fish_directions as fd
 import fish_replies as fr
 import fish_votes as fv
@@ -176,6 +177,50 @@ class Opinions(Base):
         self.talk(2)
         self.assertEqual(self.tick(1), "approved")
 
+    def test_an_older_objection_read_late_is_kept_beside_an_opinion(self):
+        old = message("$old", "#7 不要")
+        old["origin_server_ts"] = self.now + 10
+        self.now += 60_000
+        self.hear(message("$a", "looks good", to="$q"))
+        self.client.earlier = [old]
+        self.votes.catch_up(self.listener._name)
+        self.assertEqual(self.verdict(), "no")
+
+    def test_an_objection_outside_the_question_taken_back_starts_the_time_anew(self):
+        self.hear(message("$a", "我覺得可以", to="$q"))
+        allowed = fish_allow.Allowed(self.votes, mock.Mock(), self.herdr)
+        allowed._against({("", 7)}, ROOM, "$no", SECOND, "zh-Hant", self.now, "")
+        self.assertEqual(self.verdict(), "no")
+        self.now += 7 * fv.HOUR  # nobody looked meanwhile
+        allowed._take_back("$no", SECOND)
+        self.assertEqual(self.tick(1), "open")
+        self.talk(4)
+        self.assertEqual(self.tick(2), "approved")
+
+    def test_a_reworded_yes_starts_the_time_anew(self):
+        self.make(consent_hours=4, yes_needed=2)
+        self.hear(message("$a", "可以", to="$q"), message("$b", "挺好", to="$q", sender=SECOND))
+        self.talk(3)
+        self.hear(edit("$a", "好的，謝謝"))
+        self.talk(2)
+        self.assertEqual(self.votes.ask(self.q)["state"], "open")
+        self.talk(2)
+        self.assertEqual(self.tick(1), "approved")
+
+    def test_an_opinion_may_name_the_number(self):
+        self.hear(message("$a", "#7 looks good"))
+        self.talk(3)
+        self.hear(message("$b", "#7 挺好", sender=SECOND))
+        self.talk(3)
+        self.assertEqual(self.tick(1), "open")
+        self.talk(1)
+        self.assertEqual(self.tick(1), "approved")
+
+    def test_switched_off_an_opinion_with_the_number_is_talk(self):
+        self.make(consent_hours=0)
+        self.hear(message("$a", "#7 looks good"))
+        self.assertEqual(self.votes.votes(self.q), [])
+
     def test_an_opinion_deleted_by_a_moderator_no_longer_counts(self):
         self.hear(message("$a", "我覺得可以", to="$q"))
         self.hear(removal("$a", "@moderator:example.org"))
@@ -272,6 +317,16 @@ class Data(Base):
         with mock.patch.object(fv, "active_hours", meanwhile):
             self.pass_hours(25)
         self.assertEqual((self.state(), self.notices()), ("waiting", []))
+
+    def test_one_changed_meanwhile_is_not_closed(self):
+        self.run_it(room="zh", event="$answer", what="split the two")
+        self.pass_hours(25)
+        found = fd.Directions(self.store.db)
+        row = found.get(1)
+        found.again(1, "$later", self.now, "")
+        with self.assertRaises(SystemExit):
+            found.close(row, "done")
+        self.assertEqual(self.state(), "waiting")
 
     def test_a_fault_here_does_not_stop_the_listener(self):
         said = []
