@@ -1371,7 +1371,13 @@ def _review(store: Store, cfg: Any) -> Any:
     """What looks whether the regular reading of the chat still runs, or None when it is off."""
     import fish_review
 
-    return None if cfg.review is None else fish_review.Watch(store, cfg.review, Herdr())
+    if cfg.review is None:
+        return None
+    owners: dict[str, list[str]] = {}
+    for repo, tab in [*cfg.job_owners.items(), *((project.name, project.tab) for project in (cfg.member_jobs.projects if cfg.member_jobs else ()))]:
+        if tab:
+            owners.setdefault(tab, []).append(repo)
+    return fish_review.Watch(store, cfg.review, Herdr(), owners=owners)
 
 
 def cmd_listen(args: Any, cfg: Any, client: Any, rooms: Callable[[int], list[Any]] | None = None) -> None:

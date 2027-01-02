@@ -643,6 +643,26 @@ class WatchTests(Case):
             self.now += 5 * rv.MINUTE
         return [row["notice"] for row in self.store.waiting()]
 
+    def owned(self, minutes):
+        return [text for text in self.look(minutes) if "repositories come to you" in text]
+
+    def test_a_tab_that_owns_something_and_is_gone_is_told_once_after_an_hour(self):
+        self.watch.owners = {"gone-tab": ["site", "tool"], "w1:p1": ["here"]}
+        self.assertEqual(self.owned(50), [])
+        told = self.owned(30)
+        self.assertEqual(len(told), 1)
+        self.assertIn("site, tool (no tab gone-tab)", told[0])
+        self.assertNotIn("here", told[0])
+        self.assertEqual(len(self.owned(300)), 1)
+        # While the tabs cannot be listed nothing is known, and nothing is said again afterwards.
+        with mock.patch.object(self.watch.herdr, "tab_labels", side_effect=fr.HerdrError("down")):
+            self.owned(120)
+        self.assertEqual(len(self.owned(120)), 1)
+        self.watch.owners = {"w1:p1": ["site"]}
+        self.owned(10)
+        self.watch.owners = {"gone-tab": ["site"]}
+        self.assertEqual(len(self.owned(90)), 2)
+
     def test_quiet_while_all_is_well_or_nothing_was_started(self):
         self.assertEqual(self.look(20), [])
         self.path = Path(self.folder.name) / "none.db"
