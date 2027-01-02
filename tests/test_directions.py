@@ -37,7 +37,7 @@ class Opinions(Base):
             self.assertEqual(fv.read_answer(text), "favour", text)
         for text in ("可以", "好的，謝謝", "ok", "👍"):
             self.assertEqual(fv.read_answer(text), "yes", text)
-        for text in ("謝謝", "辛苦了 🎉", "Thank you!", "cảm ơn", "還謝謝", "這是什麼", "可以嗎", "我覺得可以嗎", "隨便", "準備加更多資料", "我看", "應該", "應該是", "我想好了", "我想好了，謝謝", "好像是的"):
+        for text in ("謝謝", "辛苦了 🎉", "Thank you!", "cảm ơn", "還謝謝", "這是什麼", "可以嗎", "我覺得可以嗎", "隨便", "準備加更多資料", "我看", "應該", "應該是", "我想好了", "我想好了，謝謝", "我看好了", "應該好了", "應該對", "好像是的"):
             self.assertEqual(fv.read_answer(text), "unclear", text)
         for text in ("我覺得不好", "看起來不行", "感覺還是不要"):
             self.assertEqual(fv.read_answer(text), "no", text)
@@ -222,6 +222,44 @@ class Opinions(Base):
         self.talk(3)
         self.hear(message("$b", "#7 我再想想"))
         self.talk(6)
+        self.assertEqual(self.tick(1), "open")
+
+    def test_second_thoughts_count_before_enough_people_agree(self):
+        self.make(consent_hours=4, yes_needed=2)
+        self.hear(message("$a", "looks good", to="$q"), message("$b", "#7 我再想想"), message("$c", "looks good", to="$q", sender=SECOND))
+        self.talk(6)
+        self.assertEqual(self.tick(1), "open")
+
+    def test_second_thoughts_in_the_thread_count(self):
+        self.hear(message("$a", "looks good", to="$q"))
+        later = message("$b", "我再想想")
+        later["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$q", "is_falling_back": True, "m.in_reply_to": {"event_id": "$q"}}
+        self.hear(later)
+        self.talk(6)
+        self.assertEqual(self.tick(1), "open")
+
+    def test_second_thoughts_written_while_nobody_listened_count_and_are_taken_once(self):
+        old = [message("$a", "#7 looks good"), message("$b", "#7 我再想想")]
+        for number, event in enumerate(old):
+            event["origin_server_ts"] = self.now + 1000 * (number + 1)
+        self.now += 60_000
+        self.client.earlier = old
+        self.votes.catch_up(self.listener._name)
+        self.assertEqual([vote["value"] for vote in self.votes.votes(self.q)], ["favour", "unclear"])
+        self.hear(message("$c", "looks good", to="$q"))
+        self.votes.catch_up(self.listener._name)
+        self.assertEqual([vote["value"] for vote in self.votes.votes(self.q)], ["favour", "unclear", "favour"])
+        self.assertEqual(self.posts(), [])
+        self.talk(5)
+        self.assertEqual(self.tick(2), "approved")
+
+    def test_thanks_and_talk_of_others_do_not_undo_an_approval(self):
+        self.hear(message("$a", "looks good", to="$q"))
+        self.talk(4)
+        self.assertEqual(self.tick(1), "approved")
+        self.hear(message("$b", "#7 謝謝！"), message("$c", "#7 這裏有一個字", sender=SECOND))
+        self.assertEqual(self.tick(1), "approved")
+        self.hear(message("$d", "#7 我再想想"))
         self.assertEqual(self.tick(1), "open")
 
     def test_talk_of_others_about_the_number_gives_more_time(self):

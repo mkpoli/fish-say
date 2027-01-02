@@ -210,9 +210,10 @@ def read_answer(text: str, names: tuple[str, ...] = ()) -> str:
         return "change"
 
     def favours(part: str) -> bool:
-        bare = _PARTICLES.sub("", _HEDGE.sub("", part))
-        # 「應該是」 tells what somebody takes for a fact.
-        return bare != "是" and any(word in table for word in (part, bare) for table in (_YES, _THANKS, _FAVOUR))
+        said = _HEDGE.sub("", part)
+        bare = _PARTICLES.sub("", said)
+        # 「應該是」 tells what somebody takes for a fact, and 「我看好了」 that they are done.
+        return not (bare in ("是", "對", "对") or (said != part and said.startswith("好了"))) and any(word in table for word in (part, bare) for table in (_YES, _THANKS, _FAVOUR))
 
     def thanks(part: str) -> bool:
         return any(word in _ONLY_THANKS for word in (part, _PARTICLES.sub("", part), _PARTICLES.sub("", _HEDGE.sub("", part))))
@@ -220,6 +221,11 @@ def read_answer(text: str, names: tuple[str, ...] = ()) -> str:
     if (favours(whole) or all(map(favours, words))) and not (thanks(whole) or all(map(thanks, words))):
         return "favour"
     return "unclear"
+
+
+def only_thanks(text: str) -> bool:
+    words = [word for word in _SPLIT.split(_NAMED.sub(" ", unicodedata.normalize("NFKC", fr.clean_text(text)).casefold())) if word]
+    return bool(words) and all(word in _ONLY_THANKS or _PARTICLES.sub("", word) in _ONLY_THANKS for word in words)
 
 
 def read_named(text: str, repos: frozenset[str], names: tuple[str, ...] = ()) -> tuple[set[tuple[str, int]], str]:
@@ -999,7 +1005,10 @@ class Votes:
             if value == "unclear" and (heard := self._hear_named(room_id, event, name_of)):
                 return heard
         if not may_agree and value not in ("no", "change"):
-            return ""
+            # Said in the thread, it cannot agree, but it can take an opinion back.
+            if kind == "m.reaction" or not self._second_thoughts([ask], room_id, sender, content, name_of, value, text):
+                return ""
+            value = "unclear"
         if not self._record([ask], event_id, sender, name, value, text, may_agree, posting if posting["id"] != ask["id"] else None, ask["id"]):
             return self.hear(room_id, event, name_of)
         if value == "no" and kind == "m.room.message":
@@ -1128,6 +1137,23 @@ class Votes:
         at = quoted.find(text[:fr.QUOTE_MATCH]) if text else -1
         return at >= 0 and (quoted[at:].startswith(text) or text.startswith(quoted[at:]))
 
+    def _second_thoughts(self, asks: list[sqlite3.Row], room_id: str, sender: str, content: Mapping[str, Any],
+                         name_of: Callable[[str, str, Any], str], value: str, text: str, *, old: bool = False) -> list[sqlite3.Row]:
+        """The questions on which the writer's own opinion no longer stands, since they say something more that neither agrees nor
+        thanks. What others say about a question only gives more time to object, unless it is an `old` message."""
+        if not asks or not self.settings.consent_hours or value in ("no", "change", *AGREES) or only_thanks(text):
+            return []
+        person, own = self.settings.person(sender), []
+        for ask in asks:
+            mine = self.standing(ask["id"]).get(person, ("",))[0]
+            if mine == "favour" or (mine == "yes" and self.favour(ask)):
+                own.append(ask)
+            elif (not old and ask["state"] == "open" and self.favour(ask)
+                  and self._human(sender, name_of(room_id, sender, content if sender.startswith("@discord_") else {}))):
+                with self.db:
+                    self._stir(ask["id"])
+        return own
+
     def _hear_named(self, room_id: str, event: dict[str, Any], name_of: Callable[[str, str, Any], str],
                     skip: Callable[[sqlite3.Row, str], bool] | None = None) -> str:
         """Record a message that names pull requests asked about and says yes or no to them. One that mixes the
@@ -1140,6 +1166,7 @@ class Votes:
                 or not isinstance(content.get("body"), str) or room_id not in self._rooms()):
             return ""
         asks, value = self._named(content["body"])
+        quiet = skip is not None
         text = fr.clean_text(fr.split_quote(content["body"])[1])
         if (skip and value == "unclear" and self.reads(fr.split_quote(content["body"])[1]) == "no"
                 and self.db.execute("SELECT 1 FROM votes WHERE event_id=? AND account=? AND (text<>? OR value='no') AND removed<>1",
@@ -1160,16 +1187,8 @@ class Votes:
             for ask in self._named(content["body"], states=("withdrawn",))[0]:
                 if ts >= ask["asked"] and not self.db.execute("SELECT 1 FROM asks WHERE repo=? AND number=? AND id>?", (ask["repo"], ask["number"], ask["id"])).fetchone():
                     return self._late(ask, room_id, event_id, sender, name_of(room_id, sender, content if sender.startswith("@discord_") else {}))
-        if value == "talk" and asks and not skip and self.settings.consent_hours:
-            # While an opinion waits for objections, what its writer adds makes it unclear, and what others say gives more time.
-            waiting = [ask for ask in asks if self.favour(ask)]
-            person = self.settings.person(sender)
-            asks = [ask for ask in waiting if self.standing(ask["id"]).get(person, ("",))[0] in AGREES]
-            if self._human(sender, name_of(room_id, sender, content if sender.startswith("@discord_") else {})):
-                with self.db:
-                    for ask in waiting:
-                        self._stir(ask["id"])
-            value = "unclear" if asks else value
+        if doubted := self._second_thoughts(asks, room_id, sender, content, name_of, value, text, old=skip is not None):
+            asks, value, skip = doubted, "unclear", None
         if not asks or value == "talk" or (skip and value == "unclear"):
             return ""
         known = {row[0] for row in self.db.execute("SELECT ask FROM votes WHERE event_id=?", (event_id,))}
@@ -1191,7 +1210,8 @@ class Votes:
             return self._hear_named(room_id, event, name_of, skip)
         if value != "unclear":
             return "vote"
-        self._clarify([ask for ask in asks if ask["state"] == "open"], room_id, event_id, sender)
+        if not quiet:
+            self._clarify([ask for ask in asks if ask["state"] == "open"], room_id, event_id, sender)
         return "unclear"
 
     def _as_edited(self, room_id: str, event: dict[str, Any], wait: bool = False) -> dict[str, Any]:
@@ -1290,7 +1310,7 @@ class Votes:
             with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
                 self._hear_named(room_id, event, name_of,
                                  lambda ask, value, who=self.settings.person(event["sender"]), ts=event["origin_server_ts"]:
-                                 ts < answered.get((ask["id"], who, "yes" if value in AGREES else value), 0) + (value in AGREES))
+                                 ts < answered.get((ask["id"], who, "no" if value == "no" else "yes"), 0) + (value != "no"))
 
     def _hold(self, room_id: str, event: dict[str, Any], name_of: Callable[..., str], *about: Any) -> None:
         """Keep an event for ten minutes: it may concern a question on its way out, whose number is known only
