@@ -109,7 +109,9 @@ class Case(unittest.TestCase):
         return [json.loads(row[0]).get("body") for row in
                 self.archive.db.execute("SELECT content FROM events WHERE room_id=? AND context=0 ORDER BY id", (room,))]
 
-    def tick(self, herdr=None, settings=None, **more):
+    def tick(self, herdr=None, settings=None, listener=True, **more):
+        if listener:
+            self.store.set(alive=str(self.now))
         return rv.tick(self.archive, settings or rv.Settings(tabs=("w1:p1",)), self.server, self.store, herdr or FakeHerdr(), ignored=(), tz=UTC,
                        say=self.lines.append, sleep=lambda _: None, **more)
 
@@ -260,6 +262,35 @@ class CollectTests(Case):
         self.assertIn("reply to an older message", text)
 
 
+    def test_old_messages_handed_in_together_do_not_hide_the_beginning(self):
+        for n in range(150):
+            self.server.say("long ago", ts=START - 90 * rv.HOUR)
+        self.server.say("the first")
+        for n in range(120):
+            self.server.say("held back", ts=START - rv.HOUR)
+        self.collect()
+        self.assertEqual(self.bodies(), ["the first"])
+
+    def test_times_and_texts_that_cannot_be_true_stop_nothing(self):
+        self.server.rooms[DEV] = []
+        for ts in (2**53 - 1, 2**63, -5, "x", None, True):
+            self.server.say("odd", ts=ts)
+        self.server.say("half \ud800 letter", sender="@\ud800:example.org")
+        self.server.rooms[ZH].append({"type": "m.room.message", "event_id": "$odd", "sender": 5, "content": {"m.relates_to": "no", "body": ["x"]}})
+        self.server.say("fine", room=DEV)
+        self.tick(at_once=True)
+        self.assertEqual(len(self.bodies()), 8)
+        self.assertEqual(self.bodies(DEV), ["fine"])
+        self.assertEqual(self.shown(1).count(": odd"), 6)
+
+    def test_an_edit_that_comes_after_the_removal_is_not_kept(self):
+        event = self.server.say("x")
+        self.server.say(kind="m.room.redaction", redacts=event)
+        self.server.say("* late secret", **{"m.relates_to": {"rel_type": "m.replace", "event_id": event}})
+        self.collect()
+        self.assertNotIn("secret", str([tuple(row) for row in self.archive.db.execute("SELECT * FROM events")]))
+
+
 class BatchTests(Case):
     def test_waits_for_three_hours_and_never_comes_empty(self):
         self.tick()
@@ -311,6 +342,15 @@ class BatchTests(Case):
             self.archive.db.execute("UPDATE batches SET closed=?", (self.now - 31 * 24 * rv.HOUR,))
         self.archive.prune()
         self.assertEqual(self.bodies(), [])
+
+
+    def test_what_an_unread_message_answers_stays_with_it(self):
+        old = self.server.say("the old question", ts=START - rv.HOUR)
+        self.server.say("the answer", **{"m.relates_to": {"m.in_reply_to": {"event_id": old}}})
+        self.tick(at_once=True)
+        self.now += 40 * 24 * rv.HOUR
+        self.archive.prune()
+        self.assertIn("the old question", self.shown(1))
 
 
 class TellTests(Case):
@@ -373,6 +413,11 @@ class TellTests(Case):
         for one in self.herdr.list:
             one["agent_status"] = "blocked"
         self.assertEqual(self.tell(5), [])
+
+    def test_a_line_left_in_the_input_box_does_not_hold_the_batch_up(self):
+        self.herdr.screens = {"w1:p1": "half a sentence"}
+        self.assertEqual(self.tell(0.5), [])
+        self.assertEqual(self.tell(0.6), ["w1:p2"])
 
     def test_reading_a_part_puts_the_reminder_off(self):
         self.tell()
@@ -441,6 +486,30 @@ class ReadTests(Case):
             self.assertLess(len("\n".join(out)), 30_000)
             whole += "\n".join(out)
         self.assertEqual([whole.count(f"<{n}>") for n in range(300)], [1] * 300)
+
+    def test_edits_and_reactions_count_in_the_size_of_a_part(self):
+        events = [self.server.say("short") for _ in range(60)]
+        for event in events:
+            self.server.say("*", **{"m.new_content": {"body": "長" * 3900}, "m.relates_to": {"rel_type": "m.replace", "event_id": event}})
+            for n in range(30):
+                self.server.say(kind="m.reaction", **{"m.relates_to": {"rel_type": "m.annotation", "event_id": event, "key": f"k{n}"}})
+        self.tick(at_once=True)
+        self.assertGreater(self.archive.batch(1)["parts"], 9)
+        out = []
+        for part in range(1, self.archive.batch(1)["parts"] + 1):
+            out.clear()
+            rv.Reader(self.archive, bot_id=BOT, ignored=(), tz=UTC, out=out.append).show(self.archive.batch(1), part, "")
+            self.assertLess(len("\n".join(out)), 30_000)
+
+    def test_a_batch_stays_as_it_was_made_and_a_later_edit_stands_in_the_next(self):
+        event = self.server.say("before")
+        self.tick(at_once=True)
+        self.server.say("*", **{"m.new_content": {"body": "after"}, "m.relates_to": {"rel_type": "m.replace", "event_id": event}})
+        self.tick(at_once=True)
+        self.assertIn("│ Anna: before", self.shown(1))
+        self.assertNotIn("after", self.shown(1))
+        self.assertIn("new text of #1", self.shown(2))
+        self.assertIn("│ after", self.shown(2))
 
     def test_a_cut_message_says_so(self):
         self.server.say("字" * 9000)
@@ -573,6 +642,20 @@ class WatchTests(Case):
         self.assertIn("batch 1 has been open for 13 h", told[0])
         self.assertNotIn("#zh", told[0])
 
+    def test_only_the_tabs_of_the_reading_are_told_and_the_alarm_waits_for_one(self):
+        herdr, self.watch.herdr = self.watch.herdr, FakeHerdr()
+        self.now += 2 * rv.HOUR
+        self.assertEqual(self.look(60), [])
+        self.watch.herdr = herdr
+        self.assertEqual(len(self.look(5)), 1)
+
+    def test_a_listener_that_never_ran_is_told_too(self):
+        store, self.store = self.store, fr.Store(":memory:")
+        herdr = FakeHerdr(agent(pane="w1:p1", session="s1"))
+        self.tick(herdr, listener=False)
+        self.tick(herdr, listener=False)
+        self.assertIn("listen has not worked", herdr.typed[0][1])
+
     def test_nothing_that_breaks_here_reaches_the_listener(self):
         self.watch.path = Path(self.folder.name) / "broken.db"
         self.watch.path.write_bytes(b"no database at all, but a file of some length")
@@ -584,10 +667,10 @@ class WatchTests(Case):
         self.store.set(alive=str(self.now))
         self.tick(herdr)
         self.now += rv.HOUR
-        self.tick(herdr)
+        self.tick(herdr, listener=False)
         self.assertEqual(herdr.typed, [])
-        self.tick(herdr)
-        self.tick(herdr)
+        self.tick(herdr, listener=False)
+        self.tick(herdr, listener=False)
         self.assertEqual(len([text for _, text in herdr.typed if "listen has not worked" in text]), 1)
 
 

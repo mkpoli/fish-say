@@ -37,14 +37,19 @@ TYPES = ("m.room.message", "m.sticker", "m.reaction", "m.room.redaction", "m.roo
 # What a batch is made for. Reactions and removals wait for the next message.
 SAID = tuple(kind for kind in TYPES if kind not in ("m.reaction", "m.room.redaction"))
 PAGE = 100
-# An agent's tool prints about 30,000 characters before it cuts.
+# An agent's tool prints about 30,000 characters before it cuts. The rest is for the page on what to look for.
 PART = 24_000
+# On the first part of a morning batch: the notes of the day.
+NOTES, NOTE = 8, 1_000
 MESSAGE = 4_000
 MESSAGE_LINES = 120
-# What the lines around a message take.
-AROUND = 90
+# What may stand in the line over a message that is not known when the parts are made.
+AROUND = 120
 EXCERPT = 100
 CONTEXT = 300
+SIGNS = 10
+# How far before the beginning the search for it goes on, since a bridge may hand in old messages in a row.
+LATE_MS = 48 * HOUR
 # After one reminder a batch goes to the next tab. A tab at work is waited for this long.
 REMIND_MS = 2 * HOUR
 BUSY_MS = HOUR
@@ -94,6 +99,16 @@ def file() -> Path:
 def _json(text: str) -> dict[str, Any]:
     found = json.loads(text)
     return found if isinstance(found, dict) else {}
+
+
+def sent_at(event: Mapping[str, Any]) -> int | None:
+    """The time of an event, unless it is none that can be true."""
+    ts = event.get("origin_server_ts")
+    return ts if isinstance(ts, int) and not isinstance(ts, bool) and 0 < ts < 4_102_444_800_000 else None
+
+
+def _safe(value: Any) -> str:
+    return str(value or "").encode("utf-8", "replace").decode()
 
 
 # --- storage -------------------------------------------------------------------------------------
@@ -165,22 +180,25 @@ class Archive:
         self.db.execute("UPDATE rooms SET position=? WHERE room_id=?", (position, room_id))
 
     def _keep(self, room_id: str, event: Mapping[str, Any], names: Mapping[str, str], *, context: int) -> int:
-        event_id, sender = str(event.get("event_id") or ""), str(event.get("sender") or "")
+        event_id, sender = _safe(event.get("event_id")), _safe(event.get("sender"))
         content = event.get("content")
         if not event_id:
             return 0
         content = dict(content) if isinstance(content, dict) else {}
         rel, target = relation(event, content)
         content.pop("formatted_body", None)
-        ts = event.get("origin_server_ts")
+        target = _safe(target)
         unsigned = event.get("unsigned")
         removed = int(event.get("type") != "m.room.redaction" and isinstance(unsigned, dict) and bool(unsigned.get("redacted_because")))
-        if self.db.execute("SELECT 1 FROM events WHERE target=? AND rel='removal' AND room_id=?", (event_id, room_id)).fetchone():
+        # A removal may have come before what it removes, and before a later version of it.
+        gone = (event_id, target if rel == "edit" else event_id)
+        if self.db.execute("SELECT 1 FROM events WHERE room_id=? AND ((target IN (?,?) AND rel='removal') OR (event_id=? AND removed=1))",
+                           (room_id, *gone, gone[1])).fetchone():
             removed = 1
         profile = content.get("com.beeper.per_message_profile")
         name = profile.get("displayname") if isinstance(profile, dict) else ""
-        values = (event_id, room_id, str(event.get("type") or ""), sender, fr.clean_line(str(name or names.get(sender) or sender)),
-                  ts if isinstance(ts, int) else 0, fr.now_ms(), rel, target, "{}" if removed else json.dumps(content, ensure_ascii=False), removed, context)
+        values = (event_id, room_id, _safe(event.get("type")), sender, fr.clean_line(str(name or names.get(sender) or sender)),
+                  sent_at(event) or fr.now_ms(), fr.now_ms(), rel, target, "{}" if removed else json.dumps(content), removed, context)
         fresh = self.db.execute("INSERT OR IGNORE INTO events(event_id, room_id, type, sender, name, ts, seen, rel, target, content, removed, context) "
                                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", values).rowcount
         if not fresh and not context:
@@ -223,7 +241,7 @@ class Archive:
             return None
         return self.db.execute("SELECT max(id) FROM events WHERE context=0").fetchone()[0], oldest
 
-    def make(self, kind: str, last: int, **settings: Any) -> int:
+    def make(self, kind: str, last: int, bot_id: str = "", **settings: Any) -> int:
         """Put what came after the last batch of this kind up as a new one. Its parts are settled here, so that they stay as they are."""
         with self.db:
             first = self.last(kind)
@@ -233,18 +251,27 @@ class Archive:
             for row in rows:
                 said[row["room_id"]] = said.get(row["room_id"], 0) + (row["type"] in SAID and row["id"] not in echoes)
             order = {room_id: at for at, room_id in enumerate(sorted(said, key=lambda room_id: (-said[room_id], room_id)), 1)}
-            parts, size, contents = 1, 0, []
+            number = int(self.db.execute("INSERT INTO batches(kind, first, last, made, parts, messages, rooms) VALUES(?,?,?,?,1,?,?)",
+                                         (kind, first, last, fr.now_ms(), sum(said.values()), len(order))).lastrowid or 0)
+            self.db.executemany("INSERT INTO contents VALUES(?,?,1,?)", [(number, row["id"], order[row["room_id"]]) for row in rows])
+            # The size of a part is that of its lines as they will be printed.
+            lines: list[str] = []
+            reader = Reader(self, bot_id=bot_id, ignored=(), tz=datetime.timezone.utc, out=lines.append)
+            part, size = 1, NOTES * NOTE if kind == DAY else 0
+            places = []
             for row in sorted(rows, key=lambda row: (order[row["room_id"]], row["id"])):
-                takes = min(len(_body(row["type"], _json(row["content"]), False)), MESSAGE) + AROUND + (EXCERPT if row["rel"] else 0)
-                if size and size + takes > PART:
-                    parts, size = parts + 1, 0
-                size += takes if row["id"] not in echoes else 0
-                contents.append((row["id"], parts, order[row["room_id"]]))
-            number = self.db.execute("INSERT INTO batches(kind, first, last, made, parts, messages, rooms) VALUES(?,?,?,?,?,?,?)",
-                                     (kind, first, last, fr.now_ms(), parts, sum(said.values()), len(order))).lastrowid
-            self.db.executemany("INSERT INTO contents VALUES(?,?,?,?)", [(number, *row) for row in contents])
+                lines.clear()
+                if row["id"] not in echoes and not reader.merged(number, row):
+                    reader.message(row, until=last)
+                takes = sum(len(line) + 1 for line in lines) + (AROUND if lines else 0)
+                if places and takes and size + takes > PART:
+                    part, size = part + 1, 0
+                size += takes
+                places.append((part, number, row["id"]))
+            self.db.executemany("UPDATE contents SET part=? WHERE batch=? AND event=?", places)
+            self.db.execute("UPDATE batches SET parts=? WHERE id=?", (part, number))
             self._set(**settings)
-        return int(number or 0)
+        return number
 
     def echo(self, row: Mapping[str, Any]) -> bool:
         """Whether this is the copy a bridge hands back of an edit that another account made."""
@@ -276,7 +303,10 @@ class Archive:
         upto = min([self.last(HOURS), self.last(DAY), *([unread] if unread is not None else [])])
         with self.db:
             self.db.execute("DELETE FROM contents WHERE batch IN (SELECT id FROM batches WHERE closed>0 AND closed<?)", (before,))
-            self.db.execute("DELETE FROM events WHERE seen<? AND (id<=? OR context=1) AND id NOT IN (SELECT event FROM contents)", (before, upto))
+            # What a message still to be read points at stays with it.
+            self.db.execute("DELETE FROM events WHERE seen<? AND (id<=? OR context=1) AND id NOT IN (SELECT event FROM contents) "
+                            "AND event_id NOT IN (SELECT target FROM events WHERE context=0 AND (id>? OR id IN (SELECT event FROM contents)))",
+                            (before, upto, upto))
 
 
 def _marks(items: Iterable[Any]) -> str:
@@ -349,9 +379,9 @@ class Collector:
         for room_id in joined:
             try:
                 self.room(room_id)
-            except fr.ListenError as error:
-                self.archive.failed(room_id, str(error))
-                self.say(f"review: {self._label(room_id)} could not be read: {error}")
+            except (fr.ListenError, ValueError, TypeError, AttributeError, KeyError, OverflowError) as error:
+                self.archive.failed(room_id, str(error) if isinstance(error, fr.ListenError) else f"an answer out of shape: {type(error).__name__}")
+                self.say(f"review: {self._label(room_id)} could not be read: {type(error).__name__}: {error}")
             else:
                 self.archive.worked(room_id)
                 worked += 1
@@ -384,7 +414,7 @@ class Collector:
             end = page.get("end")
             if names is None and (chunk or not row["label"]):
                 names = self._about(room_id)
-            fresh = [event for event in chunk if not isinstance(event.get("origin_server_ts"), int) or event["origin_server_ts"] >= row["start"]]
+            fresh = [event for event in chunk if (sent_at(event) or row["start"]) >= row["start"]]
             following = end if isinstance(end, str) and end else position
             self.archive.keep(room_id, fresh, following, names or {})
             if following == position:
@@ -404,9 +434,9 @@ class Collector:
             if not chunk or not isinstance(end, str) or not end or end == at:
                 return ""
             at = end
-            times = [event["origin_server_ts"] for event in chunk if isinstance(event.get("origin_server_ts"), int)]
-            # A bridge may hand in a message late under its old time, so one old message does not end the search.
-            if times and max(times) < start:
+            times = [ts for ts in map(sent_at, chunk) if ts]
+            # A bridge may hand in messages late under their old times, so the search goes well past the beginning.
+            if times and max(times) < start - LATE_MS:
                 return at
 
     def _about(self, room_id: str) -> dict[str, str]:
@@ -475,6 +505,17 @@ class Teller:
     def __init__(self, archive: Archive, settings: Settings, herdr: fr.Herdr, *, dry_run: bool = False, say: Callable[[str], None] = print,
                  sleep: Callable[[float], None] = time.sleep) -> None:
         self.archive, self.settings, self.herdr, self.dry_run, self.say, self.sleep = archive, settings, herdr, dry_run, say, sleep
+        self._free: dict[str, bool] = {}
+
+    def _ready(self, agent: dict[str, Any]) -> bool:
+        """Whether a notice can be typed in: a half-written line in the input box counts as work."""
+        session = fr._session_of(agent)
+        if session not in self._free:
+            self._free[session] = False
+            if agent.get("agent_status") in fr.READY:
+                with contextlib.suppress(fr.HerdrError):
+                    self._free[session] = self.herdr.composer_empty(agent)
+        return self._free[session]
 
     def _receiver(self, batch: Mapping[str, Any], able: list[dict[str, Any]], now: int) -> dict[str, Any] | None:
         sessions = [fr._session_of(agent) for agent in able]
@@ -486,7 +527,7 @@ class Teller:
             at = sessions.index(batch["session"])
             at += batch["times"] >= 2
             able = able[at:] + able[:at]
-        ready = [agent for agent in able if agent.get("agent_status") in fr.READY]
+        ready = [agent for agent in able if self._ready(agent)]
         if ready and (ready[0] is able[0] or now - since >= BUSY_MS):
             return ready[0]
         return None
@@ -504,7 +545,7 @@ class Teller:
                 agent = self._receiver(batch, able, now)
                 if agent:
                     turns.setdefault(fr._session_of(agent), (agent, []))[1].append(batch)
-            ready = next((agent for agent in able if agent.get("agent_status") in fr.READY), None)
+            ready = next((agent for agent in able if self._ready(agent)), None)
             if extra and ready:
                 turns.setdefault(fr._session_of(ready), (ready, []))
             told = False
@@ -549,7 +590,7 @@ def batches_text(batches: list[Any]) -> str:
 # --- a run of the timer --------------------------------------------------------------------------
 
 
-def due(archive: Archive, settings: Settings, ignored: Iterable[str], tz: datetime.tzinfo, *, at_once: bool = False,
+def due(archive: Archive, settings: Settings, ignored: Iterable[str], tz: datetime.tzinfo, *, at_once: bool = False, bot_id: str = "",
         before: Callable[[int], None] = lambda after: None) -> list[int]:
     """Make the batches whose time has come. `before` gets the last message that the one before held."""
     now = fr.now_ms()
@@ -560,20 +601,20 @@ def due(archive: Archive, settings: Settings, ignored: Iterable[str], tz: dateti
         found = archive.waiting(DAY, ignored)
         if found:
             before(archive.last(DAY))
-            made.append(archive.make(DAY, found[0], day=today))
+            made.append(archive.make(DAY, found[0], bot_id, day=today))
         else:
             archive.set(day=today)
     found = archive.waiting(HOURS, ignored)
     if found and (at_once or now - found[1] >= settings.hours * HOUR):
         before(archive.last(HOURS))
-        made.append(archive.make(HOURS, found[0]))
+        made.append(archive.make(HOURS, found[0], bot_id))
     return made
 
 
 def _listener_silent(archive: Archive, store: fr.Store) -> str:
     """A line on a listener that has stopped, once until it runs again. Two looks are needed, since a computer wakes with old times."""
-    alive = int(store.setting("alive") or 0)
-    if not alive or fr.now_ms() - alive < LISTENER_MS:
+    alive = int(store.setting("alive") or archive.setting("started") or 0)
+    if fr.now_ms() - alive < LISTENER_MS:
         archive.set(listener="")
         return ""
     seen = archive.setting("listener")
@@ -585,10 +626,10 @@ def _listener_silent(archive: Archive, store: fr.Store) -> str:
 
 
 def tick(archive: Archive, settings: Settings, client: Any, store: fr.Store, herdr: fr.Herdr, *, ignored: Iterable[str], tz: datetime.tzinfo,
-         at_once: bool = False, dry_run: bool = False, say: Callable[[str], None] = print, sleep: Callable[[float], None] = time.sleep) -> bool:
+         bot_id: str = "", at_once: bool = False, dry_run: bool = False, say: Callable[[str], None] = print, sleep: Callable[[float], None] = time.sleep) -> bool:
     collector = Collector(archive, client, say=say, sleep=sleep)
     good = collector.run()
-    for number in due(archive, settings, ignored, tz, at_once=at_once, before=collector.context):
+    for number in due(archive, settings, ignored, tz, at_once=at_once, bot_id=bot_id, before=collector.context):
         row = archive.batch(number)
         say(f"review: batch {number} ({row['kind']}): {row['messages']} messages, {row['rooms']} rooms, {row['parts']} parts")
     silent = _listener_silent(archive, store)
@@ -627,12 +668,12 @@ class Watch:
         new = [cause for cause in wrong if cause not in told and now - self._first[cause] >= SEEN_SECONDS]
         if new:
             text = "The regular reading of the chat needs a hand: " + " ".join(wrong[cause] for cause in new) + " Look: fish-say review status ."
-            origin = None
+            able = []
             with contextlib.suppress(fr.HerdrError):
                 able = coordinators(self.settings, self.herdr)
-                if able:
-                    origin = fr.Origin(str(able[0].get("pane_id") or ""), fr._session_of(able[0]), "review")
-            self.store.tell_tab(origin or fr.Origin(), "review", text, coordinator=origin is None)
+            if not able:
+                return  # It is told once one of them is there.
+            self.store.tell_tab(fr.Origin(str(able[0].get("pane_id") or ""), fr._session_of(able[0]), "review"), "review", text)
             self.say(f"review: {text}")
         self.store.set(review_told=json.dumps(sorted(told | set(new))))
 
@@ -706,58 +747,60 @@ class Reader:
             return "the bot's account" + (f", posted from tab {tab or 'unnamed'}" if tab is not None else "")
         return "another bot" if row["sender"] in self.ignored or fr._BOT_NAME_RE.search(row["name"]) else "member"
 
-    def _edit(self, row: sqlite3.Row) -> sqlite3.Row | None:
-        """The last version its own writer made of a message."""
-        return self.archive.db.execute("SELECT * FROM events WHERE target=? AND rel='edit' AND sender=? AND room_id=? AND removed=0 ORDER BY id DESC LIMIT 1",
-                                       (row["event_id"], row["sender"], row["room_id"])).fetchone()
+    def _edit(self, row: sqlite3.Row, until: int | None) -> sqlite3.Row | None:
+        """The last version its own writer made of a message, up to the end of a batch: what comes later stands in a later one."""
+        return self.archive.db.execute("SELECT * FROM events WHERE target=? AND rel='edit' AND sender=? AND room_id=? AND removed=0 AND id<=? ORDER BY id DESC LIMIT 1",
+                                       (row["event_id"], row["sender"], row["room_id"], until or sys.maxsize)).fetchone()
 
-    def text(self, row: sqlite3.Row, *, latest: bool = True) -> str:
+    def text(self, row: sqlite3.Row, until: int | None = None) -> str:
         if row["removed"]:
             return "[taken back]"
-        row = (self._edit(row) if latest else None) or row
+        row = self._edit(row, until) or row
         return _body(row["type"], _json(row["content"]), row["sender"] == self.bot_id)
 
-    def _points(self, row: sqlite3.Row) -> tuple[str, str]:
+    def _points(self, row: sqlite3.Row, until: int | None) -> tuple[str, str]:
         """The number and time of the message another hangs on, and its words."""
         target = self.archive.event(row["target"]) if row["target"].startswith("$") else None
         if target is None or target["room_id"] != row["room_id"]:
             return "an older message", ""
-        return f"#{target['id']} {self.clock(target['ts'])}", f"{target['name']}: {fr.clean_line(self.text(target), EXCERPT)}"
+        return f"#{target['id']} {self.clock(target['ts'])}", f"{target['name']}: {fr.clean_line(self.text(target, until), EXCERPT)}"
 
-    def message(self, row: sqlite3.Row, limit: int = MESSAGE, lines: int = MESSAGE_LINES) -> None:
+    def message(self, row: sqlite3.Row, limit: int = MESSAGE, lines: int = MESSAGE_LINES, *, until: int | None = None) -> None:
         head = [f"#{row['id']}", self.clock(row["ts"]), self._who(row)]
         quoted = []
         if row["rel"] == "removal":
-            where, said = self._points(row)
+            where, said = self._points(row, until)
             head.append(f"took back {where}")
             quoted.append(said)
         elif row["rel"] == "edit":
-            where, said = self._points(row)
+            where, said = self._points(row, until)
             head.append(f"new text of {where}")
-            quoted.append(f"{row['name']}:\n{self.text(row)}")
+            quoted.append(f"{row['name']}:\n{self.text(row, until)}")
         elif row["rel"] == "reaction":
-            where, said = self._points(row)
+            where, said = self._points(row, until)
             head.append(f"reaction to {where}")
             relates = _json(row["content"]).get("m.relates_to")
             sign = relates.get("key") if isinstance(relates, dict) else ""
             quoted += [f"{row['name']}: {fr.clean_line(str(sign or ''), 20) if not row['removed'] else '[taken back]'}", f"> {said}"]
         else:
             if row["rel"] == "reply":
-                where, said = self._points(row)
+                where, said = self._points(row, until)
                 head.append(f"reply to {where}")
                 if said:
                     quoted.append(f"> {said}")
-            edit = self._edit(row)
+            edit = self._edit(row, until)
             if edit and not row["removed"]:
                 head.append(f"edited {self.clock(edit['ts'])}")
-            text = self.text(row)
+            text = self.text(row, until)
             quoted.append(f"{row['name']}:\n{text}" if "\n" in text else f"{row['name']}: {text}")
             signs: dict[str, list[str]] = {}
-            for item in self.archive.db.execute("SELECT * FROM events WHERE target=? AND rel='reaction' AND removed=0 AND room_id=? ORDER BY id",
-                                                (row["event_id"], row["room_id"])):
+            for item in self.archive.db.execute("SELECT * FROM events WHERE target=? AND rel='reaction' AND removed=0 AND room_id=? AND id<=? ORDER BY id",
+                                                (row["event_id"], row["room_id"], until or sys.maxsize)):
                 relates = _json(item["content"]).get("m.relates_to")
                 signs.setdefault(fr.clean_line(str((relates if isinstance(relates, dict) else {}).get("key") or "?"), 20), []).append(item["name"])
-            quoted += [f"reactions: {sign} {', '.join(names[:5])}" + (f" and {len(names) - 5} more" if len(names) > 5 else "") for sign, names in signs.items()]
+            quoted += [f"reactions: {sign} {', '.join(names[:5])}" + (f" and {len(names) - 5} more" if len(names) > 5 else "") for sign, names in list(signs.items())[:SIGNS]]
+            if len(signs) > SIGNS:
+                quoted.append(f"and {len(signs) - SIGNS} other reactions")
         if row["event_id"] in self.private or row["target"] in self.private:
             head.append("a private wish: repeat no name and no word of it anywhere")
         self.out(" · ".join(head))
@@ -785,7 +828,7 @@ class Reader:
         at = echoes = 0
         for row in self.archive.db.execute("SELECT e.*, c.room AS at FROM contents c JOIN events e ON e.id=c.event WHERE c.batch=? AND c.part=? ORDER BY c.room, e.id",
                                            (number, part)).fetchall():
-            if row["rel"] in ("edit", "reaction", "removal") and self._merged(number, row):
+            if row["rel"] in ("edit", "reaction", "removal") and self.merged(number, row):
                 continue
             if self.archive.echo(row):
                 echoes += 1
@@ -795,13 +838,13 @@ class Reader:
                 room = labels[at]
                 private = " · a private talk: repeat no name and no word of it elsewhere" if room["members"] <= PRIVATE_ROOM else ""
                 self.out(f"\n=== {fence} R{at} {room['label']}{private}")
-            self.message(row)
+            self.message(row, until=batch["last"])
         self.out(f"\n=== {fence} end of part {part}" + (f" · {echoes} copies left out that a bridge made of edits" if echoes else ""))
         with self.archive.db:
             self.archive.db.execute("INSERT OR IGNORE INTO shown VALUES(?,?)", (number, part))
             self.archive.db.execute("UPDATE batches SET looked=? WHERE id=?", (fr.now_ms(), number))
         if batch["closed"]:
-            self.out(f"Closed {self.clock(batch['closed'])}.")
+            self.out(f"Closed {self.clock(batch['closed'])}. Note: {fr.clean_text(batch['note'], 100_000, 10_000)}")
             return
         left = self._unread(batch)
         if left:
@@ -810,7 +853,7 @@ class Reader:
             self.out(f"Every part was shown. Close it: fish-say review done {number} --note \"R1 what was found and where it went. R2 ...\" --nothing R3 R4")
         self.out("Whole text, link and how to answer: fish-say review message NUMBER . To hand a finding to its owner: fish-say review found NUMBER --title \"...\" --repo NAME")
 
-    def _merged(self, number: int, row: sqlite3.Row) -> bool:
+    def merged(self, number: int, row: sqlite3.Row) -> bool:
         """Whether this is already shown with the message it belongs to, in the same batch."""
         target = self.archive.db.execute("SELECT e.* FROM contents c JOIN events e ON e.id=c.event WHERE c.batch=? AND e.event_id=? AND e.room_id=?",
                                          (number, row["target"], row["room_id"])).fetchone()
@@ -821,9 +864,11 @@ class Reader:
         notes = self.archive.db.execute("SELECT * FROM batches WHERE kind=? AND closed>0 AND last>? AND first<? ORDER BY id",
                                         (HOURS, batch["first"], batch["last"])).fetchall()
         if notes:
-            self.out("\nNotes on these messages from the reading of the day:")
-        for row in notes:
-            self.out(f"- Batch {row['id']}: {fr.clean_line(row['note'], 1500)}")
+            self.out("\nNotes on these messages from the reading of the day (whole at the end of: fish-say review show BATCH):")
+        if len(notes) > NOTES:
+            self.out(f"- and {len(notes) - NOTES} before these, from batch {notes[0]['id']} on")
+        for row in notes[-NOTES:]:
+            self.out(f"- Batch {row['id']}: {fr.clean_line(row['note'], NOTE - 100)}")
 
     def _unread(self, batch: sqlite3.Row) -> list[int]:
         shown = {row[0] for row in self.archive.db.execute("SELECT part FROM shown WHERE batch=?", (batch["id"],))}
@@ -963,7 +1008,7 @@ def cmd_review(args: Any, cfg: Any, client: Callable[[], Any], since: Callable[[
             if args.since or not archive.setting("start"):
                 archive.set(start=since(args.since or "3h"), day=datetime.datetime.now(cfg.tz).date().isoformat())
             tick(archive, settings, client(), fr.Store(directory / "replies.db").snapshot(), fr.Herdr(), ignored=cfg.replies.ignored_senders, tz=cfg.tz,
-                 at_once=args.now, dry_run=True)
+                 bot_id=cfg.bot_user_id, at_once=args.now, dry_run=True)
             print_status(archive, cfg.tz)
             print("dry run: nothing was saved and nobody was told")
             return
@@ -977,7 +1022,7 @@ def cmd_review(args: Any, cfg: Any, client: Callable[[], Any], since: Callable[[
                 print("review: another run is at work")
                 return
             good = tick(archive, settings, client(), fr.Store(directory / "replies.db"), fr.Herdr(), ignored=cfg.replies.ignored_senders, tz=cfg.tz,
-                        at_once=args.now)
+                        bot_id=cfg.bot_user_id, at_once=args.now)
         if not good:
             sys.exit("review: nothing could be read; the next run goes on from the same place")
         return
