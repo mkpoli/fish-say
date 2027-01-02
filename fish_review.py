@@ -549,8 +549,9 @@ def batches_text(batches: list[Any]) -> str:
 # --- a run of the timer --------------------------------------------------------------------------
 
 
-def due(archive: Archive, settings: Settings, ignored: Iterable[str], tz: datetime.tzinfo, *, at_once: bool = False) -> list[int]:
-    """Make the batches whose time has come."""
+def due(archive: Archive, settings: Settings, ignored: Iterable[str], tz: datetime.tzinfo, *, at_once: bool = False,
+        before: Callable[[int], None] = lambda after: None) -> list[int]:
+    """Make the batches whose time has come. `before` gets the last message that the one before held."""
     now = fr.now_ms()
     made = []
     here = datetime.datetime.fromtimestamp(now / 1000, tz)
@@ -558,11 +559,13 @@ def due(archive: Archive, settings: Settings, ignored: Iterable[str], tz: dateti
     if here.time() >= settings.day_at and archive.setting("day") != today:
         found = archive.waiting(DAY, ignored)
         if found:
+            before(archive.last(DAY))
             made.append(archive.make(DAY, found[0], day=today))
         else:
             archive.set(day=today)
     found = archive.waiting(HOURS, ignored)
     if found and (at_once or now - found[1] >= settings.hours * HOUR):
+        before(archive.last(HOURS))
         made.append(archive.make(HOURS, found[0]))
     return made
 
@@ -585,8 +588,7 @@ def tick(archive: Archive, settings: Settings, client: Any, store: fr.Store, her
          at_once: bool = False, dry_run: bool = False, say: Callable[[str], None] = print, sleep: Callable[[float], None] = time.sleep) -> bool:
     collector = Collector(archive, client, say=say, sleep=sleep)
     good = collector.run()
-    collector.context(min(archive.last(HOURS), archive.last(DAY)))
-    for number in due(archive, settings, ignored, tz, at_once=at_once):
+    for number in due(archive, settings, ignored, tz, at_once=at_once, before=collector.context):
         row = archive.batch(number)
         say(f"review: batch {number} ({row['kind']}): {row['messages']} messages, {row['rooms']} rooms, {row['parts']} parts")
     silent = _listener_silent(archive, store)
